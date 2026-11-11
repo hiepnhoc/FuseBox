@@ -8,11 +8,14 @@
 
 use std::collections::HashMap;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::{Buf, BytesMut};
 use chrono::{DateTime, Utc};
 use futures::{Stream, StreamExt};
+use parking_lot::RwLock;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -20,6 +23,7 @@ use crate::accounts::{Credential, OAuth};
 use crate::device::Signed;
 use crate::ir::{Event, Finish, Image, Part, Request, Role, Usage};
 use crate::quota::{Limit, Scope, Window};
+use crate::state::App;
 use crate::upstream::{Prepared, Target};
 
 /// Where sign-ins go by default; the data plane follows the profile.
@@ -33,7 +37,12 @@ const SCOPES: &[&str] = &[
     "codewhisperer:transformations",
     "codewhisperer:taskassist",
 ];
-const KIRO_VERSION: &str = "0.11.107";
+/// The Kiro IDE release the requests claim to come from. AWS rejects releases it
+/// has retired ("This version of Kiro is no longer supported"), so the running
+/// gateway keeps this current from Kiro's own update manifest.
+pub(crate) const FALLBACK_VERSION: &str = "1.4.154";
+const MANIFEST_URL: &str = "https://prod.download.desktop.kiro.dev/stable/metadata-darwin-arm64-stable.json";
+static VERSION: RwLock<String> = RwLock::new(String::new());
 const NODE_VERSION: &str = "22.22.0";
 const STREAM_SDK: &str = "1.0.34";
 const RUNTIME_SDK: &str = "1.0.0";
@@ -111,15 +120,51 @@ fn system_version() -> &'static str {
     }
 }
 
+/// The IDE release from Kiro's update manifest, or the built-in fallback.
+pub fn version() -> String {
+    let v = VERSION.read();
+    if v.is_empty() { FALLBACK_VERSION.to_string() } else { v.clone() }
+}
+
+/// Keeps the advertised IDE release current: AWS refuses retired ones.
+pub async fn version_updater(app: Arc<App>) {
+    loop {
+        if app.pool.all().iter().any(|a| a.provider == crate::accounts::Provider::Kiro) {
+            match fetch_version(&app).await {
+                Ok(v) => *VERSION.write() = v,
+                Err(e) => tracing::debug!("kiro version check failed: {e:#}"),
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(3 * 3600)).await;
+    }
+}
+
+async fn fetch_version(app: &App) -> Result<String> {
+    let text = app.http.client(None).get(MANIFEST_URL).timeout(Duration::from_secs(10)).send().await?.text().await?;
+    manifest_version(&text).ok_or_else(|| anyhow!("no currentRelease in manifest"))
+}
+
+/// `currentRelease` of Kiro's update manifest, when it is a plain `x.y.z`.
+fn manifest_version(text: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(text).ok()?;
+    let release = v["currentRelease"].as_str()?.trim();
+    let plain = !release.is_empty()
+        && release.len() <= 32
+        && release.split('.').count() == 3
+        && release.split('.').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    plain.then(|| release.to_string())
+}
+
 fn user_agent(api: &str, sdk: &str, flags: &str, machine: &str) -> String {
     format!(
-        "aws-sdk-js/{sdk} ua/2.1 os/{} lang/js md/nodejs#{NODE_VERSION} api/{api}#{sdk} m/{flags} KiroIDE-{KIRO_VERSION}-{machine}",
-        system_version()
+        "aws-sdk-js/{sdk} ua/2.1 os/{} lang/js md/nodejs#{NODE_VERSION} api/{api}#{sdk} m/{flags} KiroIDE-{}-{machine}",
+        system_version(),
+        version()
     )
 }
 
 fn short_agent(sdk: &str, machine: &str) -> String {
-    format!("aws-sdk-js/{sdk} KiroIDE-{KIRO_VERSION}-{machine}")
+    format!("aws-sdk-js/{sdk} KiroIDE-{}-{machine}", version())
 }
 
 /// Headers of the REST calls (profiles, models, usage).
@@ -1525,6 +1570,20 @@ pub fn account_creds(acct: &crate::accounts::Account) -> Option<(String, Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_ide_release_comes_from_the_manifest_and_falls_back_when_it_is_odd() {
+        let manifest = r#"{"currentRelease":"1.4.154","releases":[{"version":"1.4.154"}]}"#;
+        assert_eq!(manifest_version(manifest).as_deref(), Some("1.4.154"));
+        assert_eq!(manifest_version(r#"{"currentRelease":"1.4.154-beta"}"#), None);
+        assert_eq!(manifest_version(r#"{"releases":[]}"#), None);
+        assert_eq!(manifest_version("not json"), None);
+        assert!(
+            user_agent("codewhispererstreaming", STREAM_SDK, "E", "m1")
+                .contains(&format!("KiroIDE-{FALLBACK_VERSION}-m1"))
+        );
+        assert_eq!(short_agent(RUNTIME_SDK, "m1"), format!("aws-sdk-js/{RUNTIME_SDK} KiroIDE-{FALLBACK_VERSION}-m1"));
+    }
     use crate::ir::Message;
 
     fn frame(headers: &[(&str, &str)], payload: &[u8]) -> Vec<u8> {

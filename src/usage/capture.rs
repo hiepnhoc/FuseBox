@@ -504,7 +504,6 @@ pub fn observe(o: &mut Observation, v: &Value) {
                 invalid |= number(canonical) != number(alias);
             }
             let lifetime_details = d.get("cache_write_tokens_details");
-            let writes_omitted = o.provider == "openai" || (o.provider == "openai-compat" && t.cache_read.is_some());
             let writes_omitted = matches!(o.provider.as_str(), "openai" | "meta")
                 || (o.provider == "openai-compat" && t.cache_read.is_some());
             t.cache_write = write.map(number).unwrap_or_else(|| {

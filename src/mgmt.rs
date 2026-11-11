@@ -1375,7 +1375,8 @@ async fn apply_banked_reset(
 }
 async fn refresh_quota(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
     let Some(acct) = app.pool.get(&id) else { return err(StatusCode::NOT_FOUND, "unknown account") };
-    if !matches!(acct.provider, Provider::Codex | Provider::Claude | Provider::Meta | Provider::Kiro) || !acct.is_oauth()
+    if !matches!(acct.provider, Provider::Codex | Provider::Claude | Provider::Meta | Provider::Kiro)
+        || !acct.is_oauth()
     {
         return err(
             StatusCode::BAD_REQUEST,

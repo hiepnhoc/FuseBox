@@ -25,8 +25,8 @@ mod formats;
 mod golden_tests;
 mod inspect;
 mod ir;
-mod kiro;
 mod json_size;
+mod kiro;
 mod latency;
 mod media;
 mod metrics;
@@ -351,6 +351,7 @@ async fn serve(app: Arc<App>) -> Result<()> {
     let background = [
         tokio::spawn(oauth::refresher(app.clone())),
         tokio::spawn(antigravity::version_updater(app.clone())),
+        tokio::spawn(kiro::version_updater(app.clone())),
         tokio::spawn(quota::poller(app.clone())),
         tokio::spawn(window_starter::poller(app.clone())),
         tokio::spawn(push::watcher(app.clone())),
