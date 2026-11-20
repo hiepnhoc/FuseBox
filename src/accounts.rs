@@ -212,6 +212,7 @@ impl Provider {
     pub fn builtin_models(self) -> &'static [&'static str] {
         match self {
             Provider::Claude => &[
+                "claude-fable-5-2",
                 "claude-fable-5-1",
                 "claude-opus-5-5",
                 "claude-sonnet-5-5",
@@ -225,6 +226,8 @@ impl Provider {
                 "claude-haiku-4-5-20251001",
             ],
             Provider::Codex => &[
+                "gpt-6.2-astra",
+                "gpt-6.2-sol",
                 "gpt-6-astra",
                 "gpt-6.1-sol",
                 "gpt-6.1-terra",
@@ -294,9 +297,14 @@ impl Provider {
                 "grok-imagine-video-1.5",
                 "grok-imagine-video-1.5-lite",
             ],
-            Provider::Meta => {
-                &["muse-wonder-1.0", "muse-wonder-full-1.0", "muse-spark-1.3", "muse-spark-1.2", "muse-spark-1.1"]
-            }
+            Provider::Meta => &[
+                "muse-wonder-1.0",
+                "muse-wonder-full-1.0",
+                "muse-ember-1.0",
+                "muse-spark-1.3",
+                "muse-spark-1.2",
+                "muse-spark-1.1",
+            ],
             Provider::Devin => DEVIN_MODELS,
             Provider::Kiro => KIRO_MODELS,
             Provider::Compat => &[],
@@ -493,6 +501,18 @@ struct SavedHold {
     reason: String,
 }
 
+/// The subscription limit behind a pause, as Anthropic's refusal told it.
+#[derive(Debug, Clone, Copy)]
+pub struct LimitClaim {
+    /// The pause this refusal led to. It can end before the limit resets: a pause from
+    /// Retry-After is at most six hours long.
+    until: DateTime<Utc>,
+    /// Anthropic's name for the limit (`five_hour`, `seven_day`, ...).
+    claim: &'static str,
+    /// When Anthropic says the limit resets.
+    resets: DateTime<Utc>,
+}
+
 #[derive(Debug, Default)]
 pub struct AccountState {
     pub latency: HashMap<(String, crate::latency::Context), crate::latency::Sample>,
@@ -509,6 +529,9 @@ pub struct AccountState {
     /// The `cooldowns` deadlines a stalled upstream set (`stall`), kept like `limit_pauses`:
     /// a deadline counts only while it is the one recorded here.
     pub stall_pauses: HashMap<String, DateTime<Utc>>,
+    /// The limit Anthropic named when it refused a model, with the pause it led to. Kept
+    /// like `limit_pauses`: it counts only while that pause is the one keeping the model away.
+    pub limit_claims: HashMap<String, LimitClaim>,
     /// The refusal pausing the whole account, if one does (see [`Refusal`]).
     pub refusal: Option<Refusal>,
     /// Confirmed subscription exhaustion, distinct from temporary rate limits. A
@@ -1000,6 +1023,34 @@ impl Account {
             .copied()
     }
 
+    /// Remembers the limit Anthropic named, and its reset, when it refused `model` and that
+    /// paused it until `until`.
+    pub fn name_limit(&self, model: &str, until: DateTime<Utc>, claim: &'static str, resets: DateTime<Utc>) {
+        let mut st = self.state.lock();
+        let now = Utc::now();
+        st.limit_claims.retain(|_, named| named.until > now);
+        st.limit_claims.insert(model.to_string(), LimitClaim { until, claim, resets });
+    }
+
+    /// Which of Anthropic's limits keeps `model` off this Claude subscription until
+    /// `until`, by Anthropic's name for it, and when it resets: the one its refusal named,
+    /// else the used-up window of a usage reading, when that window's reset is what the
+    /// pause waits for. None when neither names a subscription limit (a burst rate limit,
+    /// a quota check, spent quota known only from an error text), and for API keys, which
+    /// have no such limits. The reset is never before `until`: the account is away till then.
+    pub fn spent_limit(&self, model: &str, until: DateTime<Utc>) -> Option<(&'static str, DateTime<Utc>)> {
+        if self.provider != Provider::Claude || !self.is_oauth() {
+            return None;
+        }
+        let named = self.state.lock().limit_claims.get(model).copied().filter(|named| named.until == until);
+        if let Some(named) = named {
+            return Some((named.claim, named.resets.max(until)));
+        }
+        self.exhausted_until(model).filter(|spent| *spent >= until)?;
+        let quota_model = self.resolve(model).unwrap_or_else(|| model.to_string());
+        self.state.lock().quota.spent_window(&quota_model).filter(|(_, resets)| *resets >= until)
+    }
+
     /// Records confirmed quota exhaustion, unless a banked reset is being applied.
     pub fn exhaust(&self, model: &str, until: DateTime<Utc>, reason: &str) {
         let epoch = self.quota_epoch();
@@ -1048,6 +1099,7 @@ impl Account {
         st.limit_pauses.retain(|_, t| *t > now);
         st.cooldowns.insert(model.to_string(), until);
         st.limit_pauses.insert(model.to_string(), until);
+        st.limit_claims.remove(model);
         st.pause_error(reason, false, model, until);
     }
 
@@ -3226,6 +3278,8 @@ oauth-model-alias:
         pool.reload(&cfg);
         assert_eq!(pool.canonical("gpt-6-1-sol", None), "gpt-6.1-sol");
         assert_eq!(pool.canonical("gpt-6-1-terra", None), "gpt-6.1-terra");
+        assert_eq!(pool.canonical("gpt-6-2-sol", None), "gpt-6.2-sol");
+        assert_eq!(pool.canonical("openai/gpt-6-2-astra", None), "gpt-6.2-astra");
         assert_eq!(pool.canonical("openai/gpt-6-astra", None), "gpt-6-astra");
         assert_eq!(pool.canonical("nothing-like-it", None), "nothing-like-it");
     }
@@ -3265,6 +3319,8 @@ oauth-model-alias:
     fn new_provider_models_keep_aggregator_variants_on_their_provider() {
         for (provider, model) in [
             (Provider::Codex, "gpt-6.1-terra"),
+            (Provider::Codex, "gpt-6.2-astra"),
+            (Provider::Codex, "gpt-6.2-sol"),
             (Provider::Codex, "gpt-image-2.5-sunburst"),
             (Provider::Codex, "gpt-image-2.5-flare"),
             (Provider::Claude, "claude-haiku-5-5"),

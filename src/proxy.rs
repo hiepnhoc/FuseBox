@@ -26,6 +26,9 @@ mod cache_diagnostic_tests;
 #[path = "diagnostic_tests.rs"]
 mod diagnostic_tests;
 #[cfg(test)]
+#[path = "speed_timing_tests.rs"]
+mod speed_timing_tests;
+#[cfg(test)]
 #[path = "stream_accounting_tests.rs"]
 mod stream_accounting_tests;
 
@@ -64,6 +67,8 @@ pub(crate) struct WireRequest {
     pub(crate) payload: bytes::Bytes,
     pub(crate) policy: crate::cache::Policy,
     pub(crate) names: HashMap<String, String>,
+    /// Whether the body sent asks for Claude fast mode (`speed: "fast"`).
+    pub(crate) fast: bool,
 }
 
 /// The same upstream value feeds accounting and sanitized cache diagnostics.
@@ -98,6 +103,19 @@ pub struct Tracker {
     cache_diagnostics: crate::cache::DiagnosticObserver,
     stream_error: Option<(u16, String)>,
     stream_finished: bool,
+    /// When generation started, for output speed: the first content or the start of
+    /// reasoning, whichever came first. Reasoning may stream nothing a client sees.
+    generation_ms: Option<u64>,
+    /// A parser marked where reasoning began, so its tokens fall inside the timed span.
+    /// Reasoning text alone doesn't count: a summary (Gemini, some Chat providers)
+    /// can arrive only after the thinking it sums up.
+    reasoning_start_seen: bool,
+    /// Generation began with reasoning that arrived only whole (Claude redacted
+    /// thinking), so its start is unknown and the call can't be timed.
+    start_unknown: bool,
+    /// When `bootstrap` saw the first reasoning start in the events it held back,
+    /// for the tracker to use when it replays them.
+    held_reasoning_at: Option<Instant>,
     load: Option<crate::accounts::RequestLoad>,
     done: bool,
     analytics: Option<crate::usage::capture::RequestUsage>,
@@ -142,6 +160,10 @@ impl Tracker {
             cache_diagnostics: crate::cache::DiagnosticObserver::default(),
             stream_error: None,
             stream_finished: false,
+            generation_ms: None,
+            reasoning_start_seen: false,
+            start_unknown: false,
+            held_reasoning_at: None,
             load: None,
             done: false,
             log: RequestLog {
@@ -168,6 +190,8 @@ impl Tracker {
                 status: 0,
                 latency_ms: 0,
                 ttft_ms: None,
+                speed: "standard",
+                stream_ms: None,
                 input_tokens: 0,
                 output_tokens: 0,
                 cache_tokens: 0,
@@ -190,6 +214,11 @@ impl Tracker {
         self.attempt_started = Instant::now();
         self.prepared_ms = None;
         self.headers_ms = None;
+        // Only the attempt that answers is timed.
+        self.generation_ms = None;
+        self.reasoning_start_seen = false;
+        self.start_unknown = false;
+        self.held_reasoning_at = None;
         if let Some(a) = &mut self.analytics {
             a.attempt(acct);
         }
@@ -384,6 +413,26 @@ impl Tracker {
         if self.log.ttft_ms.is_none() {
             self.log.ttft_ms = Some(self.started.elapsed().as_millis() as u64);
         }
+        self.generation_started();
+    }
+
+    fn generation_started(&mut self) {
+        self.generation_started_at(Instant::now());
+    }
+
+    fn generation_started_at(&mut self, at: Instant) {
+        if self.generation_ms.is_none() {
+            self.generation_ms = Some(at.saturating_duration_since(self.started).as_millis() as u64);
+        }
+    }
+
+    /// When the timed span of a call that ends with `status` and `usage` starts, when
+    /// it measures output speed: the call succeeded, and every output token it reports
+    /// came after that start. Reasoning that was never streamed nor announced, or that
+    /// came only whole before anything else, took time the span doesn't hold.
+    fn speed_start(&self, status: u16, usage: &Usage) -> Option<u64> {
+        let hidden = self.start_unknown || (usage.reasoning > 0 && !self.reasoning_start_seen);
+        self.generation_ms.filter(|_| status < 400 && !hidden)
     }
 
     /// Keep a local estimate of the prompt so a successful response whose provider
@@ -402,6 +451,13 @@ impl Tracker {
             // A client may stop reading immediately after the terminal event. Keep
             // consuming while it reads, since Chat can send usage after its finish reason.
             Event::Finish(_) => self.stream_finished = true,
+            Event::ReasoningStart => {
+                self.reasoning_start_seen = true;
+                // Held back by `bootstrap`, it began before this replay.
+                let at = self.held_reasoning_at.take().unwrap_or_else(Instant::now);
+                self.generation_started_at(at);
+            }
+            Event::RedactedReasoning(_) if self.generation_ms.is_none() => self.start_unknown = true,
             event if is_content(event) => self.first_token(),
             _ => {}
         }
@@ -436,10 +492,15 @@ impl Tracker {
         }
         self.done = true;
         self.log.cache_diagnostics = self.cache_diagnostics.snapshot();
+        // The usage database times the call from this start; the request log keeps
+        // the first content a client saw.
+        let speed_start = self.speed_start(status, if self.log.chunks > 0 { &self.stream_usage } else { usage });
+        // Read once: the usage record and the request log keep the same total.
+        let latency_ms = self.started.elapsed().as_millis() as u64;
         if let Some(c) = self.usage_tap() {
-            c.metadata("request_latency_ms", self.started.elapsed().as_millis() as u64);
-            if let Some(ttft) = self.log.ttft_ms {
-                c.metadata("request_ttft_ms", ttft);
+            c.metadata("request_latency_ms", latency_ms);
+            if let Some(start) = speed_start {
+                c.metadata("request_ttft_ms", start);
             }
             if let Some(ms) = self.prepared_ms {
                 c.metadata("prepare_ms", ms);
@@ -482,11 +543,13 @@ impl Tracker {
         let usage = if self.log.chunks > 0 { &self.stream_usage } else { usage };
         let (input, output, cache) = crate::state::usage_tokens(usage);
         self.log.status = status;
-        self.log.latency_ms = self.started.elapsed().as_millis() as u64;
+        self.log.latency_ms = latency_ms;
         self.log.input_tokens = input;
         self.log.output_tokens = output;
         self.log.cache_tokens = cache;
         self.log.credits = usage.credits.filter(|c| *c > 0.0);
+        self.log.speed = captured.as_deref().map_or("standard", |o| o.speed().as_str());
+        self.log.stream_ms = crate::usage::types::stream_ms(output, speed_start, self.log.latency_ms);
         self.log.error = error.map(|e| e.chars().take(400).collect());
         if let Some(a) = &self.acct {
             if let Some(message) = &self.log.error
@@ -524,6 +587,9 @@ impl Tracker {
     }
 }
 
+/// The error of a request Fusebox ended because it was stopping.
+pub const STOPPED: &str = "Fusebox stopped before the answer was complete";
+
 impl Drop for Tracker {
     fn drop(&mut self) {
         if !self.done {
@@ -531,7 +597,14 @@ impl Drop for Tracker {
                 self.finish_stream();
             } else {
                 let usage = self.stream_usage.clone();
-                self.finish(499, &usage, Some("client disconnected".into()));
+                // Fusebox ended it, at shutdown: the client didn't leave.
+                let error = if self.app.cutoff.is_cancelled() {
+                    self.downstream.set("server_shutdown");
+                    STOPPED
+                } else {
+                    "client disconnected"
+                };
+                self.finish(499, &usage, Some(error.into()));
             }
         }
     }
@@ -567,7 +640,8 @@ fn error_reply(format: Format, status: u16, msg: &str) -> Reply {
 
 /// Pulls a human readable message out of an upstream error body.
 pub fn error_message(body: &str) -> String {
-    if let Ok(v) = serde_json::from_str::<Value>(body) {
+    let mut stripped = None;
+    if let Ok(mut v) = serde_json::from_str::<Value>(body) {
         let e = if v["error"].is_object() { &v["error"] } else { &v };
         for k in ["message", "detail", "error_description"] {
             if let Some(m) = e[k].as_str() {
@@ -577,8 +651,13 @@ pub fn error_message(body: &str) -> String {
         if let Some(m) = v["error"].as_str() {
             return m.to_string();
         }
+        // A body shown whole never shows what rides in it for `server::reply`.
+        if let Some(object) = v.as_object_mut().filter(|o| o.keys().any(|k| k.starts_with(PRIVATE_KEYS))) {
+            object.retain(|k, _| !k.starts_with(PRIVATE_KEYS));
+            stripped = Some(v.to_string());
+        }
     }
-    let t = body.trim();
+    let t = stripped.as_deref().unwrap_or(body).trim();
     if t.is_empty() { "upstream error".into() } else { t.chars().take(500).collect() }
 }
 
@@ -588,8 +667,13 @@ fn reset_after(headers: &reqwest::header::HeaderMap, body: &str) -> Option<chron
     if let Some(s) = h("retry-after").and_then(|s| s.parse::<i64>().ok()) {
         return Some(Utc::now() + Duration::seconds(s.clamp(1, 6 * 3600)));
     }
-    if let Some(ts) = h("anthropic-ratelimit-unified-reset").and_then(|s| s.parse::<i64>().ok()) {
-        return chrono::DateTime::from_timestamp(ts, 0);
+    // The reset of Claude's representative limit, unless that limit is the paid overage:
+    // its reset is the monthly billing boundary, not the subscription window's.
+    let overage =
+        h("anthropic-ratelimit-unified-representative-claim").is_some_and(|c| c.eq_ignore_ascii_case("overage"));
+    if !overage && let Some(ts) = h("anthropic-ratelimit-unified-reset").and_then(|s| s.parse::<i64>().ok()) {
+        // No subscription window is longer than a week.
+        return chrono::DateTime::from_timestamp(ts, 0).map(|t| t.min(Utc::now() + Duration::days(7)));
     }
     let v: Value = serde_json::from_str(body).ok()?;
     let e = &v["error"];
@@ -770,6 +854,59 @@ fn seconds_until(until: chrono::DateTime<Utc>) -> u64 {
     ((until - Utc::now()).num_milliseconds().max(1) as u64).div_ceil(1000)
 }
 
+/// Which limit refused a Claude request, for the journal: the five-hour or weekly window,
+/// paid overage, or fast mode without usage credits. It logs the rate-limit headers, the
+/// error type and which known phrases the message uses, never the message itself.
+pub(crate) fn log_claude_refusal(
+    request_id: u64,
+    acct: &Account,
+    status: u16,
+    fast: bool,
+    headers: &reqwest::header::HeaderMap,
+    body: &str,
+) {
+    let parsed: Value = serde_json::from_str(body).unwrap_or_default();
+    let error_type = parsed["error"]["type"].as_str().filter(|t| plain_value(t)).unwrap_or("unknown");
+    let message = error_message(body).to_ascii_lowercase();
+    let mentions: Vec<&str> = [
+        ("fast mode", "fast_mode"),
+        ("speed", "speed"),
+        ("usage credits", "usage_credits"),
+        ("extra usage", "extra_usage"),
+        ("overage", "overage"),
+    ]
+    .into_iter()
+    .filter(|(phrase, _)| message.contains(phrase))
+    .map(|(_, mention)| mention)
+    .collect();
+    tracing::info!(request_id, account = ?crate::diagnostics::fingerprint(Some(&acct.id)), status, fast,
+        error_type = %error_type, mentions = %mentions.join(","), limits = %claude_limit_headers(headers), "Claude refusal");
+}
+
+/// Claude's rate-limit headers, as sorted `name=value` pairs for the log. A value other
+/// than a short plain token (a number, status, time or reason code) is `redacted`.
+fn claude_limit_headers(headers: &reqwest::header::HeaderMap) -> String {
+    let mut pairs: Vec<String> = headers
+        .iter()
+        .filter(|(name, _)| {
+            let name = name.as_str();
+            name.len() <= 80
+                && (name.starts_with("anthropic-ratelimit-") || name == "retry-after" || name == "x-should-retry")
+        })
+        .map(|(name, value)| {
+            let value = value.to_str().ok().filter(|v| plain_value(v)).unwrap_or("redacted");
+            format!("{name}={value}")
+        })
+        .collect();
+    pairs.sort();
+    pairs.join(" ")
+}
+
+/// A short token safe to log: letters, digits and `._:+-`, at most 64 bytes.
+fn plain_value(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 64 && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:+-".contains(&b))
+}
+
 /// The provider's own Retry-After in seconds, for logs.
 fn upstream_retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
     headers.get("retry-after")?.to_str().ok()?.trim().parse().ok()
@@ -778,6 +915,8 @@ fn upstream_retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
 /// `Reply::Error` has no headers, so a Retry-After rides in the error body under this key
 /// until `server::reply` turns it into the header. No client sees the key.
 const RETRY_AFTER_KEY: &str = "__fusebox_retry_after";
+/// What every such key starts with.
+const PRIVATE_KEYS: &str = "__fusebox_";
 
 fn with_retry_after(mut body: Value, seconds: u64) -> Value {
     if let Some(object) = body.as_object_mut() {
@@ -794,6 +933,61 @@ pub fn take_retry_after(body: &mut Value) -> Option<u64> {
 /// The Retry-After an error body carries for its client, without removing it.
 pub fn retry_after_of(body: &Value) -> Option<u64> {
     body.get(RETRY_AFTER_KEY)?.as_u64()
+}
+
+/// The limit headers of an error reply ride in its body under this key, as the Retry-After
+/// does, until `server::reply` sets them. No client sees the key.
+const LIMIT_HEADERS_KEY: &str = "__fusebox_limit_headers";
+
+/// Names the spent subscription limit as Anthropic's own 429 does. Claude Code tells a
+/// usage limit from a server-side one by these headers: with them it says "You've hit
+/// your 5-hour limit · resets 3pm" and reports the reset to whatever drives it, which can
+/// then resume by itself. It reads them only from a server it takes for Claude or for a
+/// gateway, which is what `server::GATEWAY_KEY_PREFIX` is for; with a plain key it shows
+/// the message as an API error. Nothing is said about paid overage, which Fusebox doesn't
+/// know.
+fn with_limit_headers(mut body: Value, claim: &str, resets: chrono::DateTime<Utc>) -> Value {
+    if let Some(object) = body.as_object_mut() {
+        let headers = json!({
+            "anthropic-ratelimit-unified-status": "rejected",
+            "anthropic-ratelimit-unified-representative-claim": claim,
+            "anthropic-ratelimit-unified-reset": resets.timestamp().to_string(),
+        });
+        object.insert(LIMIT_HEADERS_KEY.into(), headers);
+    }
+    body
+}
+
+/// The subscription limit a Claude refusal names as the one it enforces, by Anthropic's
+/// name for it, and when Anthropic says it resets. A pause can end sooner (a Retry-After
+/// counts for six hours at most), so the reset is kept apart from it. Paid overage is no
+/// such limit: its reset is the billing month's, which pauses nothing.
+fn claimed_limit(
+    acct: &Account,
+    headers: &reqwest::header::HeaderMap,
+) -> Option<(&'static str, chrono::DateTime<Utc>)> {
+    if acct.provider != Provider::Claude || !acct.is_oauth() {
+        return None;
+    }
+    let h = |n: &str| headers.get(n).and_then(|v| v.to_str().ok()).map(str::trim);
+    if h("anthropic-ratelimit-unified-status") != Some("rejected") {
+        return None;
+    }
+    let named = h("anthropic-ratelimit-unified-representative-claim")?;
+    let claim = ["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet", "seven_day_overage_included"]
+        .into_iter()
+        .find(|known| named.eq_ignore_ascii_case(known))?;
+    let resets = h("anthropic-ratelimit-unified-reset")?.parse::<i64>().ok()?;
+    let resets = chrono::DateTime::from_timestamp(resets, 0).filter(|at| *at > Utc::now())?;
+    Some((claim, resets))
+}
+
+/// Takes the limit headers an error reply carries out of its body.
+pub fn take_limit_headers(body: &mut Value) -> Vec<(String, String)> {
+    let Some(Value::Object(headers)) = body.as_object_mut().and_then(|object| object.remove(LIMIT_HEADERS_KEY)) else {
+        return Vec::new();
+    };
+    headers.into_iter().filter_map(|(name, value)| Some((name, value.as_str()?.to_string()))).collect()
 }
 
 /// Anthropic answers an API key whose prepaid credit ran out with a 400. Only adding
@@ -820,8 +1014,10 @@ pub(crate) fn protection_refused(provider: Provider, status: u16, message: &str)
 enum Dry {
     /// A refusal only the owner can fix, to give again: status and message.
     Refused(u16, String),
-    /// A rate limit, spent quota or a quota check, until then.
-    Limit(chrono::DateTime<Utc>),
+    /// A rate limit, spent quota or a quota check, until then: when an account is really
+    /// back, which is after its pause when its limit resets later. With Anthropic's name
+    /// for the limit when a Claude subscription's limit is what the wait is for.
+    Limit(chrono::DateTime<Utc>, Option<&'static str>),
     /// A stalled upstream, until then: no rate limit, but a short wait worth telling.
     Stalled(chrono::DateTime<Utc>),
     /// Anything else, such as a sign-in or permission pause: not a wait to advertise.
@@ -830,25 +1026,40 @@ enum Dry {
 
 /// None when an account for `model` is free: the request used up its own choices.
 fn dry_pool(app: &App, model: &str, only: Option<&crate::accounts::Only>, exclude: &[String]) -> Option<Dry> {
-    let mut next: Option<(chrono::DateTime<Utc>, Arc<Account>)> = None;
+    let mut paused: Vec<(chrono::DateTime<Utc>, Arc<Account>)> = Vec::new();
     for a in app.pool.all() {
         let disabled = a.state.lock().disabled;
         // As at selection: a held account is out until a sign-in, not back at some time.
         if exclude.contains(&a.id) || disabled || a.held_out() || app.pool.resolve_account(&a, model, only).is_none() {
             continue;
         }
-        let until = a.cooling_until(model)?;
-        if next.as_ref().is_none_or(|(t, _)| until < *t) {
-            next = Some((until, a));
-        }
+        paused.push((a.cooling_until(model)?, a));
     }
-    let (until, a) = next?;
+    let (until, a) = paused.iter().min_by_key(|(until, _)| *until).cloned()?;
     Some(match a.refusal() {
         Some((status, message)) => Dry::Refused(status, message),
-        None if a.paused_by_limit(model) => Dry::Limit(until),
+        None if a.paused_by_limit(model) => {
+            let (back, claim) = awaited_limit(model, &paused).unwrap_or((until, None));
+            Dry::Limit(back, claim)
+        }
         None if a.paused_by_stall(model) => Dry::Stalled(until),
         None => Dry::Other,
     })
+}
+
+/// When the first of these accounts is really back for `model`, and the subscription
+/// limit that wait is for, if one is named. An account is back when its limit resets,
+/// which can be long after its pause ends, or at the end of its pause when no limit is
+/// named for it.
+fn awaited_limit(
+    model: &str,
+    paused: &[(chrono::DateTime<Utc>, Arc<Account>)],
+) -> Option<(chrono::DateTime<Utc>, Option<&'static str>)> {
+    let back = paused.iter().map(|(until, a)| match a.spent_limit(model, *until) {
+        Some((claim, resets)) => (resets, Some(claim)),
+        None => (*until, None),
+    });
+    back.min_by_key(|(at, _)| *at)
 }
 
 /// Whether an account outside `exclude` could take `model` right now.
@@ -896,8 +1107,9 @@ fn bench_stalled(
 
 /// The answer for a request left without an account. A 429 tells when the next account
 /// is back if a rate limit, spent quota or a quota check is all that keeps it away: within
-/// a minute as Retry-After; later with no header, which clients would sleep through for
-/// hours, and to OpenAI clients as `usage_limit_reached` with `resets_at`. A sign-in or
+/// a minute as Retry-After; later with no such header, which clients would sleep through
+/// for hours: to OpenAI clients as `usage_limit_reached` with `resets_at`, and to Claude
+/// clients, for a spent Claude subscription, in Anthropic's limit headers. A sign-in or
 /// permission pause is no wait. A stalled upstream is no rate limit either: a 503 says so,
 /// with Retry-After for the wait (at most a minute, told again on the next try). With `refusals`, a refusal only the owner can fix (a
 /// used-up API credit balance) is given instead while it keeps the next account away.
@@ -924,16 +1136,18 @@ fn no_account_left(
             );
             (503, with_retry_after(formats::error_body(format, 503, &message), wait.min(ADVERTISED_WAIT_LIMIT)))
         }
-        Some(Dry::Limit(until)) => {
-            let wait = seconds_until(until);
+        Some(Dry::Limit(back, claim)) => {
+            let wait = seconds_until(back);
             if wait <= ADVERTISED_WAIT_LIMIT {
                 (status, with_retry_after(body, wait))
+            } else if let (Format::Claude, Some(claim)) = (format, claim) {
+                (status, with_limit_headers(body, claim, back))
             } else if matches!(format, Format::Chat | Format::Responses)
                 && body["error"]["type"] != "usage_limit_reached"
             {
                 let message = error_message(&body.to_string());
                 let error = json!({"type": "usage_limit_reached", "code": "usage_limit_reached", "message": message,
-                    "resets_at": until.timestamp(), "resets_in_seconds": wait});
+                    "resets_at": back.timestamp(), "resets_in_seconds": wait});
                 (status, json!({ "error": error }))
             } else {
                 (status, body)
@@ -1132,6 +1346,77 @@ fn shorten_tool_names(req: &mut Request) -> HashMap<String, String> {
     map
 }
 
+/// Claude Code, with a key in a gateway's form, asks how the user stands with their limits
+/// when it starts: one throwaway message, "quota", for one token, whose answer it reads
+/// only for the limit headers.
+pub(crate) fn asks_quota(body: &Value) -> bool {
+    let asked = |content: &Value| match content {
+        Value::String(text) => text == "quota",
+        Value::Array(parts) => parts.len() == 1 && parts[0]["type"] == "text" && parts[0]["text"] == "quota",
+        _ => false,
+    };
+    body["max_tokens"] == 1
+        && body["stream"].as_bool() != Some(true)
+        && body.get("tools").is_none()
+        && body["messages"]
+            .as_array()
+            .is_some_and(|m| m.len() == 1 && m[0]["role"] == "user" && asked(&m[0]["content"]))
+}
+
+/// Fusebox answers that question itself, from the pool: "allowed" while an account can
+/// take the model, else what a request would be told, with the limit and its reset when a
+/// spent subscription is the wait. Sent on, the question carries no Claude Code prompt,
+/// and Anthropic refuses such a request on a subscription with a bare 429, on every
+/// account tried; each refusal would pause the model on that account. Only for a key in
+/// the gateway form: with a plain key Claude Code never asks, and the same words from
+/// another client are a request like any other.
+fn quota_question(app: &App, call: &Call) -> Option<Reply> {
+    if call.format != Format::Claude
+        || call.transport != "http"
+        || call.pinned_account.is_some()
+        || !crate::server::key_in_gateway_form(&call.headers)
+        || !asks_quota(&call.body)
+    {
+        return None;
+    }
+    let cfg = app.cfg();
+    let asked = call.body["model"].as_str().unwrap_or_default();
+    let (base, _) = ir::split_model_suffix(asked);
+    // A model group answers for its members: allowed while any of them can be served.
+    let members: Vec<&str> = match cfg.model_groups.get(&base) {
+        Some(group) => group_order_preview(group, None),
+        None => vec![base.as_str()],
+    };
+    let mut refused = None;
+    for member in members {
+        let (member, _) = ir::split_model_suffix(member);
+        let (only, model) = app.pool.route(&member);
+        let model = app.pool.canonical(&model, only.as_ref());
+        if another_account_free(app, &model, only.as_ref(), &[]) {
+            let answer = json!({"id": "msg_fusebox_quota", "type": "message", "role": "assistant", "model": asked,
+                "content": [], "stop_reason": "max_tokens", "stop_sequence": null,
+                "usage": {"input_tokens": 0, "output_tokens": 0},
+                LIMIT_HEADERS_KEY: {"anthropic-ratelimit-unified-status": "allowed"}});
+            return Some(Reply::Json(answer));
+        }
+        if refused.is_none() {
+            refused = Some(match dry_pool(app, &model, only.as_ref(), &[]) {
+                Some(_) => {
+                    let message = format!("all accounts for {model} are rate limited");
+                    let body = formats::error_body(Format::Claude, 429, &message);
+                    no_account_left(app, Format::Claude, &model, only.as_ref(), &[], 429, body, true)
+                }
+                None => {
+                    let message = format!("no available account serves model `{model}`");
+                    (404, formats::error_body(Format::Claude, 404, &message))
+                }
+            });
+        }
+    }
+    let (status, body) = refused?;
+    Some(Reply::Error(status, body))
+}
+
 pub async fn execute(app: Arc<App>, mut call: Call) -> Reply {
     let cfg = app.cfg();
     if let Err(message) = upstream::residency_requirement(&call.headers) {
@@ -1159,6 +1444,9 @@ pub async fn execute(app: Arc<App>, mut call: Call) -> Reply {
         && crate::upstream::is_claude_code(&call.headers)
     {
         set_model(&mut call, background);
+    }
+    if let Some(reply) = quota_question(&app, &call) {
+        return reply;
     }
     if let Some(identity) = crate::affinity::session_identity(&call.headers, &call.body) {
         call.session = Some(identity.key);
@@ -1206,7 +1494,8 @@ pub async fn execute(app: Arc<App>, mut call: Call) -> Reply {
             capture.as_ref().map(|_| crate::affinity::input_items(&call.body)).unwrap_or_default(),
         )
     });
-    match execute_models(app.clone(), call).await {
+    let (cutoff, format) = (app.cutoff.clone(), call.format);
+    let reply = match execute_models(app.clone(), call).await {
         Reply::Stream { mut frames, account } if lease.is_some() => {
             let frames = Box::pin(async_stream::stream! {
                 let mut history = History::default();
@@ -1237,7 +1526,72 @@ pub async fn execute(app: Arc<App>, mut call: Call) -> Reply {
             Reply::Json(v)
         }
         other => other,
+    };
+    ending_at(cutoff, format, reply)
+}
+
+/// A streamed answer ends when `cutoff` fires, at the end of the time requests get to
+/// finish at shutdown. Its tracker then records what was used so far, in time for the
+/// usage database's last save; left open, the stream would die with the process, unrecorded.
+/// The client is told with an error event, so a cut answer is not taken for a whole one;
+/// an answer that already ended, with only its connection still open, gets none.
+fn ending_at(cutoff: tokio_util::sync::CancellationToken, format: Format, reply: Reply) -> Reply {
+    let Reply::Stream { mut frames, account } = reply else { return reply };
+    let frames = Box::pin(async_stream::stream! {
+        let mut ended = false;
+        let cut = loop {
+            let frame = tokio::select! {
+                biased;
+                _ = cutoff.cancelled() => break true,
+                frame = frames.next() => frame,
+            };
+            match frame {
+                Some(frame) => {
+                    ended |= ends_answer(format, &frame);
+                    yield frame;
+                }
+                None => break false,
+            }
+        };
+        // Recorded before the client hears of it.
+        drop(frames);
+        if cut && !ended {
+            yield stopped_frame(format);
+        }
+    });
+    Reply::Stream { frames, account }
+}
+
+/// Whether this frame is the last word on an answer: its end, or an error. An event with
+/// no name says what it is in its `type`; it is parsed only when it mentions an ending.
+fn ends_answer(format: Format, frame: &Frame) -> bool {
+    const LAST: [&str; 6] =
+        ["message_stop", "response.completed", "response.incomplete", "response.failed", "response.done", "error"];
+    match frame.event.as_deref() {
+        Some(event) => LAST.contains(&event),
+        None => match format {
+            Format::Chat => frame.data == "[DONE]",
+            // A quote inside the answer's text is escaped, so only the key matches.
+            Format::Gemini => frame.data.contains("\"finishReason\""),
+            Format::Claude | Format::Responses => {
+                LAST.iter().any(|last| frame.data.contains(last))
+                    && serde_json::from_str::<Value>(&frame.data)
+                        .is_ok_and(|event| event["type"].as_str().is_some_and(|kind| LAST.contains(&kind)))
+            }
+        },
     }
+}
+
+/// The error event that ends an answer cut at shutdown. Codex reads an error's `code`
+/// only as a string, and drops the whole event otherwise.
+fn stopped_frame(format: Format) -> Frame {
+    let mut body = formats::error_body(format, 503, STOPPED);
+    if format == Format::Responses {
+        body["type"] = "error".into();
+        body["status"] = 503.into();
+        body["error"]["code"] = formats::responses::error_code(503).into();
+    }
+    Frame::named("error", body.to_string())
 }
 
 /// Builds a Responses turn's continuation history from the frames sent to the client.
@@ -1570,7 +1924,8 @@ pub(crate) struct PlanMemo {
 pub(crate) struct Plan {
     pub(crate) shape: AttemptShape,
     pub(crate) wire: WireRequest,
-    /// Generation controls a translation dropped; `None` when passed through.
+    /// Generation controls dropped: by a translation, or Claude fast mode on an account
+    /// that can't run it (`upstream::claude_speed_downgrade`). `None` when nothing could be.
     pub(crate) control_downgrades: Option<Vec<&'static str>>,
 }
 
@@ -1600,9 +1955,7 @@ impl Refusal {
 
 /// Records a refusal on the request's log and answers it.
 fn refuse(tracker: &mut Tracker, refusal: Refusal) -> Reply {
-    if let Some(dropped) = refusal.control_downgrades {
-        note_downgrades(tracker, dropped);
-    }
+    note_downgrades(tracker, refusal.control_downgrades.unwrap_or_default());
     if let Some(policy) = refusal.cache_policy {
         tracker.cache_policy(policy);
     }
@@ -1613,7 +1966,7 @@ fn refuse(tracker: &mut Tracker, refusal: Refusal) -> Reply {
 fn note_downgrades(tracker: &mut Tracker, dropped: Vec<&'static str>) {
     for reason in &dropped {
         if crate::diagnostics::warn_once(reason, std::time::Duration::from_secs(600)) {
-            tracing::warn!(request_id = tracker.log.id, reason, "translated generation control dropped");
+            tracing::warn!(request_id = tracker.log.id, reason, "generation control dropped");
         }
     }
     tracker.log.control_downgrades = dropped;
@@ -1729,7 +2082,7 @@ pub(crate) fn plan_attempt(
             Format::Chat => formats::chat::build_request(req, upstream_model),
         }
     };
-    let control_downgrades = (!passthrough).then(|| {
+    let mut control_downgrades = (!passthrough).then(|| {
         let openai =
             provider == Provider::Codex && (upstream_model.starts_with("gpt-5") || upstream_model.starts_with("gpt-6"));
         let mut dropped = formats::generation_controls(&mut body, native, openai, cfg.translation.allow_service_tier);
@@ -1746,6 +2099,12 @@ pub(crate) fn plan_attempt(
         }
         dropped
     });
+    // Only a native Claude body can carry `speed`: translation has no field for it.
+    if provider == Provider::Claude
+        && let Some(reason) = upstream::claude_speed_downgrade(acct, cfg, upstream_model, &body)
+    {
+        control_downgrades.get_or_insert_with(Vec::new).push(reason);
+    }
     let rejected = |body: &Value, reason: &str, downgrade: Option<String>| {
         let mut policy =
             crate::cache::Policy::for_request(input.requested_cache, body, native, input.cache_scope, downgrade);
@@ -1804,10 +2163,18 @@ pub(crate) fn plan_attempt(
     if prepared.headers.iter().any(|(name, _)| name == "x-grok-conv-id") {
         policy.key_scope = input.cache_scope;
     }
+    let fast = prepared.body.get("speed").and_then(Value::as_str) == Some("fast");
     let payload = prepared.raw.unwrap_or_else(|| serde_json::to_vec(&prepared.body).unwrap_or_default());
     Ok(Plan {
         shape,
-        wire: WireRequest { url: prepared.url, headers: prepared.headers, payload: payload.into(), policy, names },
+        wire: WireRequest {
+            url: prepared.url,
+            headers: prepared.headers,
+            payload: payload.into(),
+            policy,
+            names,
+            fast,
+        },
         control_downgrades,
     })
 }
@@ -2036,9 +2403,8 @@ async fn execute_inner(app: Arc<App>, call: Call, budget: &mut RetryBudget) -> R
                 Ok(plan) => plan,
                 Err(refusal) => return refuse(&mut tracker, *refusal),
             };
-            if let Some(dropped) = plan.control_downgrades {
-                note_downgrades(&mut tracker, dropped);
-            }
+            // A new plan's reasons replace the last account's, even when it dropped nothing.
+            note_downgrades(&mut tracker, plan.control_downgrades.unwrap_or_default());
             if cfg.debug {
                 tracing::debug!(provider = provider.as_str(), "upstream request prepared");
             }
@@ -2145,6 +2511,9 @@ async fn execute_inner(app: Arc<App>, call: Call, budget: &mut RetryBudget) -> R
             let msg = error_message(&text);
             tracing::warn!(request_id = tracker.log.id, account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
                 status, failure_kind = crate::diagnostics::failure_kind(status, Some(&msg)), "upstream rejected request");
+            if provider == Provider::Claude && (status == 429 || prepared.fast) {
+                log_claude_refusal(tracker.log.id, &acct, status, prepared.fast, &headers, &text);
+            }
             let client_body = if passthrough {
                 serde_json::from_str(&text).unwrap_or_else(|_| formats::error_body(call.format, status, &msg))
             } else {
@@ -2171,6 +2540,11 @@ async fn execute_inner(app: Arc<App>, call: Call, budget: &mut RetryBudget) -> R
             }
             if quota_exhausted(&acct, &model, status, &text) {
                 mark_quota_exhausted(&acct, &model, &headers, &text);
+                if let (Some((claim, resets)), Some(until)) =
+                    (claimed_limit(&acct, &headers), acct.cooling_until(&model))
+                {
+                    acct.name_limit(&model, until, claim, resets);
+                }
                 app.broadcast("accounts", Value::Null);
                 tried.push(acct.id.clone());
                 last_error = Some((status, client_body));
@@ -2237,6 +2611,9 @@ async fn execute_inner(app: Arc<App>, call: Call, budget: &mut RetryBudget) -> R
                     // Quota exhaustion was handled above; this is a rate limit.
                     let until = reset_after(&headers, &text).unwrap_or_else(|| backoff(&acct));
                     acct.rate_limit(&model, until, &format!("429: {msg}"));
+                    if let Some((claim, resets)) = claimed_limit(&acct, &headers) {
+                        acct.name_limit(&model, until, claim, resets);
+                    }
                     app.broadcast("accounts", Value::Null);
                 }
                 // Meta refuses this client's tools, not the account: no new key, pause or
@@ -2315,7 +2692,10 @@ async fn execute_inner(app: Arc<App>, call: Call, budget: &mut RetryBudget) -> R
                     error_code = %error.code, error_type = %error.kind, "codex stream opened with an error");
             }
             match boot {
-                Boot::Ready(stream) => body = Some(stream),
+                Boot::Ready(stream, reasoning_at) => {
+                    tracker.held_reasoning_at = reasoning_at.map(|at| at.into_std());
+                    body = Some(stream);
+                }
                 Boot::Failed { status, message, held } => {
                     tracing::warn!(request_id = tracker.log.id, account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
                         status, "upstream failed before its first token; trying another account");
@@ -2586,8 +2966,9 @@ fn stalled_message(limit: Option<std::time::Duration>) -> String {
 
 /// What the first moments of a streamed answer showed.
 enum Boot {
-    /// The stream, with everything read so far put back in front.
-    Ready(ByteStream),
+    /// The stream, with everything read so far put back in front, and when reasoning
+    /// began in what was held: held events reach the tracker only when released.
+    Ready(ByteStream, Option<tokio::time::Instant>),
     /// It failed before the client saw anything, so another account can answer.
     /// `held` is what it sent first, for the usage it reported.
     Failed { status: u16, message: String, held: Vec<bytes::Bytes> },
@@ -2617,15 +2998,16 @@ async fn bootstrap(
     let mut dec = SseDecoder::with_limit(limits.for_model(model));
     let mut parser = formats::parser(native);
     let mut events = Vec::new();
-    let ready = |held: Vec<bytes::Bytes>, rest: ByteStream| -> Boot {
-        Boot::Ready(Box::pin(futures::stream::iter(held.into_iter().map(Ok)).chain(rest)))
+    let mut reasoning_at = None;
+    let ready = |held: Vec<bytes::Bytes>, rest: ByteStream, reasoning_at| -> Boot {
+        Boot::Ready(Box::pin(futures::stream::iter(held.into_iter().map(Ok)).chain(rest)), reasoning_at)
     };
     loop {
-        let Some(deadline) = release_at.or(stall_at) else { return ready(held, body) };
+        let Some(deadline) = release_at.or(stall_at) else { return ready(held, body, reasoning_at) };
         let next = match tokio::time::timeout_at(deadline, body.next()).await {
             Ok(next) => next,
             Err(_) if release_at.is_none() => return Boot::Stalled,
-            Err(_) => return ready(held, body),
+            Err(_) => return ready(held, body, reasoning_at),
         };
         let chunk = match next {
             Some(Ok(chunk)) => chunk,
@@ -2640,6 +3022,9 @@ async fn bootstrap(
             let parsed = serde_json::from_str::<Value>(&sse.data).ok();
             let before = events.len();
             parser.feed_value(&sse, parsed.as_ref(), &mut events);
+            if reasoning_at.is_none() && events[before..].iter().any(|e| matches!(e, Event::ReasoningStart)) {
+                reasoning_at = Some(tokio::time::Instant::now());
+            }
             let opens = |e: &Event| is_content(e) || matches!(e, Event::Error { .. } | Event::Finish(_));
             if first_error.is_none()
                 && !events[..before].iter().any(opens)
@@ -2649,15 +3034,15 @@ async fn bootstrap(
             }
         }
         if dec.failed() {
-            return ready(held, body);
+            return ready(held, body, reasoning_at);
         }
         for ev in events.drain(..) {
             match ev {
                 Event::Error { status, message } if matches!(status, 429 | 500 | 502 | 503 | 504 | 529) => {
                     return Boot::Failed { status, message, held };
                 }
-                Event::Error { .. } | Event::Finish(_) => return ready(held, body),
-                ev if is_content(&ev) => return ready(held, body),
+                Event::Error { .. } | Event::Finish(_) => return ready(held, body, reasoning_at),
+                ev if is_content(&ev) => return ready(held, body, reasoning_at),
                 _ => {}
             }
         }
@@ -2666,7 +3051,7 @@ async fn bootstrap(
         // event the first-event deadline must keep applying, so buffering
         // continues there, bounded by the decoder's event limit instead.
         if release_at.is_some() && held_bytes >= limits.bootstrap_bytes {
-            return ready(held, body);
+            return ready(held, body, reasoning_at);
         }
     }
 }
@@ -2864,9 +3249,6 @@ async fn collect(events: EventStream, format: Format, model: &str, req: &Request
     let mut agg = Aggregate::default();
     while let Some(ev) = events.next().await {
         tracker.observe_stream_event(&ev);
-        if is_content(&ev) {
-            tracker.first_token();
-        }
         agg.push(&ev);
     }
     if let Some((status, msg)) = agg.error.clone() {
@@ -3034,23 +3416,27 @@ async fn collect_passthrough(
     let mut agg = Aggregate::default();
     let mut final_obj: Option<Value> = None;
     let mut evs = Vec::new();
-    let mut handle = |sse: crate::sse::SseEvent, agg: &mut Aggregate, final_obj: &mut Option<Value>| {
-        let parsed = serde_json::from_str::<Value>(&sse.data).ok();
-        if let Some(v) = &parsed {
-            tracker.observe_quota_value(v);
-            tracker.observe_wire(v);
-        }
-        parser.feed_value(&sse, parsed.as_ref(), &mut evs);
-        evs.drain(..).for_each(|e| agg.push(&e));
-        if let Some(mut v) = parsed
-            && matches!(v["type"].as_str(), Some("response.completed" | "response.incomplete" | "response.done"))
-        {
-            *final_obj = Some(v["response"].take());
-        }
-    };
+    let mut handle =
+        |tracker: &mut Tracker, sse: crate::sse::SseEvent, agg: &mut Aggregate, final_obj: &mut Option<Value>| {
+            let parsed = serde_json::from_str::<Value>(&sse.data).ok();
+            if let Some(v) = &parsed {
+                tracker.observe_quota_value(v);
+                tracker.observe_wire(v);
+            }
+            parser.feed_value(&sse, parsed.as_ref(), &mut evs);
+            for e in evs.drain(..) {
+                tracker.observe_stream_event(&e);
+                agg.push(&e);
+            }
+            if let Some(mut v) = parsed
+                && matches!(v["type"].as_str(), Some("response.completed" | "response.incomplete" | "response.done"))
+            {
+                *final_obj = Some(v["response"].take());
+            }
+        };
     while let Some(chunk) = body.next().await {
         match chunk {
-            Ok(c) => dec.push(&c).into_iter().for_each(|s| handle(s, &mut agg, &mut final_obj)),
+            Ok(c) => dec.push(&c).into_iter().for_each(|s| handle(&mut tracker, s, &mut agg, &mut final_obj)),
             Err(e) => {
                 if agg.finish.is_none() {
                     tracker.diagnostic_failure(crate::diagnostics::Failure::http("upstream_body_read", &e));
@@ -3064,7 +3450,7 @@ async fn collect_passthrough(
             break;
         }
     }
-    dec.finish().into_iter().for_each(|s| handle(s, &mut agg, &mut final_obj));
+    dec.finish().into_iter().for_each(|s| handle(&mut tracker, s, &mut agg, &mut final_obj));
     // A trailing multiline event can first cross the limit in the final flush.
     if dec.failed() {
         tracker.diagnostic_failure(crate::diagnostics::Failure::classified("upstream_event_limit"));
@@ -3162,6 +3548,126 @@ pub fn estimate_tokens(body: &Value) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a stream cut at shutdown ends with, after these frames.
+    async fn cut_after(format: Format, sent: Vec<Frame>) -> Vec<Frame> {
+        let cutoff = tokio_util::sync::CancellationToken::new();
+        let frames: FrameStream = Box::pin(futures::stream::iter(sent).chain(futures::stream::pending()));
+        let Reply::Stream { mut frames, .. } =
+            ending_at(cutoff.clone(), format, Reply::Stream { frames, account: "a".into() })
+        else {
+            unreachable!()
+        };
+        let mut seen = Vec::new();
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_millis(50), frames.next()).await {
+                Ok(Some(frame)) => seen.push(frame),
+                Ok(None) => return seen,
+                // Everything sent has arrived and the answer hangs: the time to finish runs out.
+                Err(_) => cutoff.cancel(),
+            }
+        }
+    }
+
+    /// An answer cut at shutdown ends with an error event its client can read, so it isn't
+    /// taken for a whole one. An answer that had already ended, or failed, gets none: only
+    /// its connection was still open.
+    #[tokio::test]
+    async fn a_cut_answer_ends_with_an_error_unless_it_had_ended() {
+        let delta = || Frame::named("content_block_delta", r#"{"type":"content_block_delta"}"#);
+        let cut = cut_after(Format::Claude, vec![delta()]).await;
+        let last: Value = serde_json::from_str(&cut[1].data).unwrap();
+        assert_eq!((cut.len(), cut[1].event.as_deref()), (2, Some("error")));
+        assert_eq!((&last["type"], &last["error"]["message"]), (&json!("error"), &json!(STOPPED)));
+
+        // Codex reads an error's code only as a string, and drops the event otherwise.
+        let cut = cut_after(Format::Responses, vec![Frame::named("response.created", "{}")]).await;
+        let last: Value = serde_json::from_str(&cut[1].data).unwrap();
+        assert_eq!((&last["type"], &last["status"]), (&json!("error"), &json!(503)));
+        assert_eq!(last["error"]["code"], "server_is_overloaded");
+
+        for (format, end) in [
+            (Format::Claude, Frame::named("message_stop", r#"{"type":"message_stop"}"#)),
+            (Format::Claude, Frame::data(r#"{"type":"message_stop"}"#)),
+            (Format::Claude, Frame::named("error", r#"{"type":"error","error":{"message":"overloaded"}}"#)),
+            (Format::Responses, Frame::named("response.completed", r#"{"type":"response.completed"}"#)),
+            (Format::Responses, Frame::data(r#"{"type":"response.failed","response":{}}"#)),
+            (Format::Responses, Frame::named("response.done", r#"{"type":"response.done"}"#)),
+            (Format::Responses, Frame::data(r#"{"response": {"status":"completed"}, "type": "response.completed"}"#)),
+            (Format::Claude, Frame::data(r#"{ "type" : "message_stop" }"#)),
+            (Format::Chat, Frame::data("[DONE]")),
+            (Format::Gemini, Frame::data(r#"{"candidates":[{"finishReason":"STOP"}]}"#)),
+        ] {
+            let cut = cut_after(format, vec![delta(), end]).await;
+            assert_eq!(cut.len(), 2, "{format:?}: {:?}", cut.last().map(|frame| &frame.data));
+        }
+        // An event that only mentions an ending is not one.
+        for mention in
+            [r#"{"type":"response.completed_part"}"#, r#"{"type":"response.output_text.delta","delta":"error"}"#]
+        {
+            let cut = cut_after(Format::Responses, vec![Frame::data(mention)]).await;
+            assert_eq!((cut.len(), cut[1].event.as_deref()), (2, Some("error")), "{mention}");
+        }
+    }
+
+    fn upstream_headers(pairs: &[(&'static str, String)]) -> reqwest::header::HeaderMap {
+        pairs
+            .iter()
+            .map(|(name, value)| (reqwest::header::HeaderName::from_static(name), value.parse().unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn claude_overage_reset_is_never_taken_for_a_cooldown() {
+        const CLAIM: &str = "anthropic-ratelimit-unified-representative-claim";
+        const RESET: &str = "anthropic-ratelimit-unified-reset";
+        let now = Utc::now().timestamp();
+        let month = (now + 20 * 86_400).to_string();
+        // Paid overage resets at the monthly billing boundary, not with a subscription window.
+        let overage = upstream_headers(&[(CLAIM, "overage".into()), (RESET, month.clone())]);
+        assert_eq!(reset_after(&overage, ""), None);
+        let five_hour = upstream_headers(&[(CLAIM, "five_hour".into()), (RESET, (now + 7200).to_string())]);
+        assert_eq!(reset_after(&five_hour, "").map(|t| t.timestamp()), Some(now + 7200));
+        // No subscription window runs longer than a week.
+        let unclaimed = reset_after(&upstream_headers(&[(RESET, month)]), "").unwrap();
+        assert!(unclaimed > Utc::now() + Duration::days(6) && unclaimed <= Utc::now() + Duration::days(7));
+        let retry = upstream_headers(&[("retry-after", "30".into()), (CLAIM, "overage".into())]);
+        assert!(reset_after(&retry, "").is_some_and(|t| t <= Utc::now() + Duration::seconds(30)));
+
+        // Without a window reading, an overage refusal pauses the model briefly.
+        let cfg = crate::config::Config {
+            auth_dir: "/nonexistent".into(),
+            claude_api_key: vec![crate::config::KeyEntry { api_key: "test".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let pool = crate::accounts::Pool::default();
+        pool.reload(&cfg);
+        let acct = pool.all().remove(0);
+        let refusal = r#"{"type":"error","error":{"type":"rate_limit_error","message":"weekly limit"}}"#;
+        assert!(quota_exhausted(&acct, "claude-opus-5-5", 429, refusal));
+        mark_quota_exhausted(&acct, "claude-opus-5-5", &overage, refusal);
+        let until = acct.exhausted_until("claude-opus-5-5").unwrap();
+        assert!(until <= Utc::now() + Duration::minutes(5), "{until}");
+    }
+
+    #[test]
+    fn claude_limit_headers_list_only_rate_limit_names_and_values() {
+        let headers = upstream_headers(&[
+            ("anthropic-ratelimit-unified-status", "rejected".into()),
+            ("anthropic-ratelimit-unified-overage-disabled-reason", "out_of_credits".into()),
+            ("retry-after", "60".into()),
+            ("x-should-retry", "true".into()),
+            ("anthropic-ratelimit-unified-note", "Bearer sk-secret https://private.test/?key=secret".into()),
+            ("request-id", "req_secret".into()),
+            ("set-cookie", "session=secret".into()),
+        ]);
+        assert_eq!(
+            claude_limit_headers(&headers),
+            "anthropic-ratelimit-unified-note=redacted \
+             anthropic-ratelimit-unified-overage-disabled-reason=out_of_credits \
+             anthropic-ratelimit-unified-status=rejected retry-after=60 x-should-retry=true"
+        );
+    }
 
     #[test]
     fn continuation_deltas_are_bounded_with_or_without_named_sse_events() {

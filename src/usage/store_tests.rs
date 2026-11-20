@@ -357,6 +357,34 @@ async fn ingestion_metadata_only_and_price_snapshot_immutable() {
     invalid["prompt"] = json!("must never persist");
     assert!(serde_json::from_value::<Observation>(invalid).is_err());
 }
+/// SQLite 3.51+ prepares a cached statement again whenever a newly bound value could
+/// change its plan, unless plans are fixed per statement. The rebuild of an entry runs
+/// for every new record, so it must be prepared once, not once per run.
+#[tokio::test]
+async fn inserting_records_does_not_prepare_the_entry_rebuild_again() {
+    let p = path("reprepare");
+    let store = Store::open(&p, 1024, 90, None).unwrap();
+    let events = (0..200)
+        .map(|i| {
+            let mut o = event("proxy", &i.to_string());
+            o.logical_request_id = Some(format!("request-{i}"));
+            o
+        })
+        .collect::<Vec<_>>();
+    store.call(move |c| insert_batch(c, &events)).await.unwrap();
+    let counts = store
+        .call(|c| {
+            let statement = c.prepare_cached(&entry_rebuild_sql())?;
+            Ok((
+                statement.get_status(rusqlite::StatementStatus::Run),
+                statement.get_status(rusqlite::StatementStatus::RePrepare),
+            ))
+        })
+        .await
+        .unwrap();
+    assert!(counts.0 >= 200, "the cached rebuild ran for each record: {counts:?}");
+    assert_eq!(counts.1, 0, "prepared again on new values: {counts:?}");
+}
 #[tokio::test]
 async fn generated_history_measurement() {
     let p = path("performance");
@@ -695,6 +723,7 @@ fn dashboard_metrics(value: &mut Value) {
                 "trends",
                 "models",
                 "unpriced_reasons",
+                "summarized_before_ms",
             ] {
                 fields.remove(key);
             }
@@ -1218,7 +1247,7 @@ fn insert_legacy(c: &mut Connection, observations: &[Observation]) -> Result<Val
 async fn t3_repair_and_explicit_refresh_preserve_evidence_unknowns_and_audit() {
     let p = path("t3-reprice");
     let legacy = Catalogue::provider_fixture();
-    let store = Store::start(&p, 16, 3650, legacy, None).unwrap();
+    let store = Store::start(&p, 16, (3650, 0), legacy, None).unwrap();
     let mut haiku = event("proxy", "dated-haiku");
     haiku.provider = "anthropic".into();
     haiku.actual_model = Some("claude-haiku-4-5-20251001".into());
@@ -1375,7 +1404,7 @@ async fn startup_reprice_prices_old_unpriced_rows_once_and_keeps_priced_rows() {
 #[tokio::test]
 async fn startup_repairs_unpriced_claude_regions_and_preserves_priced_snapshots() {
     let p = path("region-reprice");
-    let store = Store::start(&p, 8, 3650, Catalogue::provider_fixture(), None).unwrap();
+    let store = Store::start(&p, 8, (3650, 0), Catalogue::provider_fixture(), None).unwrap();
     let mut unavailable = anthropic("proxy", "unavailable", Some("msg-unavailable"), &Utc::now().to_rfc3339());
     unavailable.inference_geo = Some("not_available".into());
     let mut unknown = unavailable.clone();
@@ -1494,7 +1523,7 @@ async fn refreshed_catalogue_repairs_known_prices_and_keeps_an_audit() {
             r.tier_multipliers.remove("ultrafast");
         }
     }
-    let store = Store::start(&p, 8, 3650, old, None).unwrap();
+    let store = Store::start(&p, 8, (3650, 0), old, None).unwrap();
     let mut sonnet = event("proxy", "sonnet");
     sonnet.provider = "anthropic".into();
     sonnet.actual_model = Some("claude-sonnet-5-5".into());
@@ -1558,7 +1587,7 @@ async fn repricing_preserves_organization_catalogue_and_established_prices() {
             r.cache_read_nanos_per_token = Some(200);
         }
     }
-    let store = Store::start(&p, 8, 3650, old, None).unwrap();
+    let store = Store::start(&p, 8, (3650, 0), old, None).unwrap();
     let mut sonnet = event("proxy", "organization-sonnet");
     sonnet.provider = "anthropic".into();
     sonnet.actual_model = Some("claude-sonnet-5-5".into());
@@ -1583,5 +1612,33 @@ async fn repricing_preserves_organization_catalogue_and_established_prices() {
         })
         .await
         .unwrap();
+    store.shutdown().await.unwrap();
+}
+
+/// One record the schema refuses must not take the rest of its batch with it, and a
+/// loss is counted (and logged) per record.
+#[tokio::test]
+async fn a_failing_record_drops_only_itself() {
+    let p = path("poison");
+    let store = Store::open(&p, 64, 3650, None).unwrap();
+    let health = std::sync::Arc::new(Health::default());
+    let counters = health.clone();
+    let (written, rows) = store
+        .call(move |c| {
+            c.execute_batch(
+                "CREATE TEMP TRIGGER poison BEFORE INSERT ON usage_observations WHEN NEW.source_event_id='poison'
+                 BEGIN SELECT RAISE(ABORT,'refused'); END;",
+            )?;
+            let batch: Vec<_> = ["a", "poison", "b", "c"].iter().map(|id| event("proxy", id)).collect();
+            write_batch(c, &batch, &counters);
+            let rows: i64 = c.query_row("SELECT COUNT(*) FROM usage_observations", [], |r| r.get(0))?;
+            Ok((counters.written.load(Ordering::Relaxed), rows))
+        })
+        .await
+        .unwrap();
+    assert_eq!((written, rows), (3, 3));
+    assert_eq!(health.dropped.load(Ordering::Relaxed), 1);
+    assert_eq!(health.errors.load(Ordering::Relaxed), 1);
+    assert!(health.error.lock().unwrap().as_deref().unwrap().contains("refused"));
     store.shutdown().await.unwrap();
 }

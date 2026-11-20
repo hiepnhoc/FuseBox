@@ -414,6 +414,11 @@ fn claude(t: &Target, mut body: Value) -> Prepared {
     let path = if t.count_tokens { "/v1/messages/count_tokens" } else { "/v1/messages" };
     let url = if oauth { format!("{base}{path}?beta=true") } else { format!("{base}{path}") };
     body["model"] = t.model.into();
+    if claude_speed_downgrade(t.acct, t.cfg, t.model, &body).is_some()
+        && let Some(object) = body.as_object_mut()
+    {
+        object.remove("speed");
+    }
     strip_foreign_thinking(&mut body);
     crate::formats::claude::normalize_disabled_thinking(&mut body, t.model);
 
@@ -514,6 +519,32 @@ fn claude(t: &Target, mut body: Value) -> Prepared {
     headers.push(("content-type".into(), "application/json".into()));
     headers.push(("accept".into(), if t.stream { "text/event-stream" } else { "application/json" }.into()));
     Prepared { url, headers, body, raw: None }
+}
+
+/// Why Claude fast mode (`speed: "fast"`) comes off a request to this account, if it does;
+/// the request then goes at standard speed. A subscription bills fast mode to usage
+/// credits only, and without them Anthropic refuses it with a 429 that reads like a spent
+/// account, so subscriptions get it only with `claude-subscription-fast-mode`. Only
+/// Fable 5.2, Mythos 5.2, Opus 5.5, Opus 5 and Opus 4.8 have fast mode; other models
+/// refuse the field. The `fast-mode` beta flag stays, as on Claude Code's own
+/// standard-speed retries.
+pub fn claude_speed_downgrade(acct: &Account, cfg: &Config, model: &str, body: &Value) -> Option<&'static str> {
+    if body.get("speed").and_then(Value::as_str) != Some("fast") {
+        return None;
+    }
+    if !claude_fast_model(model, chrono::Utc::now()) {
+        return Some("speed_fast_unsupported_model");
+    }
+    (acct.is_oauth() && !cfg.claude_subscription_fast_mode).then_some("speed_fast_subscription")
+}
+
+/// Models Anthropic runs in fast mode at `now`. Opus 4.8 loses it on 2026-11-30, when the
+/// API starts refusing fast requests for it. Fable and Mythos have it from 5.2 on only.
+fn claude_fast_model(model: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
+    let model = model.to_ascii_lowercase();
+    let opus_4_8_until = chrono::DateTime::from_timestamp(1_795_996_800, 0).unwrap_or_default(); // 2026-11-30 UTC
+    ["claude-opus-5", "claude-fable-5-2", "claude-mythos-5-2"].iter().any(|prefix| model.starts_with(prefix))
+        || (model.starts_with("claude-opus-4-8") && now < opus_4_8_until)
 }
 
 /// Keep native beta formatting and unknown provider flags; append only missing requirements.
@@ -1046,7 +1077,7 @@ fn kimi(t: &Target, mut body: Value) -> Prepared {
         }
         Format::Responses => {
             body["stream"] = t.stream.into();
-            strip_responses_extras(&mut body);
+            strip_responses_extras(t.acct.provider, &mut body);
             format!("{v1}/responses")
         }
         _ => {
@@ -1092,11 +1123,17 @@ fn normalize_kimi_k31(body: &mut Value) {
 
 // ------------------------------------------------------------------ xai / meta
 
-/// Fields the stateless Responses backends (xAI, Meta) reject.
-fn strip_responses_extras(body: &mut Value) {
+/// Fields the stateless Responses backends (xAI, Meta) reject. Meta takes a prompt cache
+/// lifetime, and only the client's own: without `24h` Muse Ember loses its cache after
+/// half an hour, but none is added for a client that asked for none.
+fn strip_responses_extras(provider: Provider, body: &mut Value) {
     if let Some(o) = body.as_object_mut() {
+        let lifetime = o.get("prompt_cache_retention").and_then(Value::as_str);
+        let keep_lifetime = provider == Provider::Meta && matches!(lifetime, Some("in_memory" | "24h"));
         for k in ["previous_response_id", "prompt_cache_retention", "safety_identifier", "stream_options", "stop"] {
-            o.remove(k);
+            if k != "prompt_cache_retention" || !keep_lifetime {
+                o.remove(k);
+            }
         }
         if let Some(Value::Array(items)) = o.get_mut("input") {
             items.retain(|it| {
@@ -1110,7 +1147,7 @@ fn responses_api(t: &Target, mut body: Value) -> Prepared {
     let (token, base, oauth, _) = creds(t.acct);
     body["model"] = t.model.into();
     body["stream"] = t.stream.into();
-    strip_responses_extras(&mut body);
+    strip_responses_extras(t.acct.provider, &mut body);
     let mut headers = vec![
         ("authorization".into(), format!("Bearer {token}")),
         ("content-type".into(), "application/json".into()),
@@ -1555,6 +1592,89 @@ mod tests {
     }
 
     #[test]
+    fn claude_fast_mode_goes_at_standard_speed_on_subscriptions_unless_enabled() {
+        let fast = |model: &str| json!({"model": model, "speed": "fast", "messages": []});
+        for native in [false, true] {
+            for cloak in [false, true] {
+                for count_tokens in [false, true] {
+                    let headers = request_headers(&[
+                        ("user-agent", if native { CC_USER_AGENT } else { "third-party/1.0" }),
+                        ("anthropic-beta", "fast-mode-2026-02-01"),
+                    ]);
+                    let send = |acct: &Account, cfg: &Config, model: &str| {
+                        let mut target = test_target(acct, cfg, &headers);
+                        target.model = model;
+                        target.count_tokens = count_tokens;
+                        prepare(&target, fast(model))
+                    };
+                    let subscription = oauth_account(Provider::Claude);
+                    let api_key = claude_account();
+                    let default = Config { claude_cloak: cloak, ..Default::default() };
+                    let enabled = Config { claude_subscription_fast_mode: true, ..default.clone() };
+                    let case = format!("native={native} cloak={cloak} count_tokens={count_tokens}");
+
+                    let standard = send(&subscription, &default, "claude-opus-5-5");
+                    assert!(standard.body.get("speed").is_none(), "{case}");
+                    let beta = get_header(&standard.headers, "anthropic-beta").unwrap_or_default();
+                    assert!(beta.contains("fast-mode-2026-02-01"), "{case}: the beta flag stays: {beta}");
+                    for (acct, cfg) in [(&subscription, &enabled), (&api_key, &default)] {
+                        for model in ["claude-opus-5-5", "claude-opus-5", "claude-fable-5-2", "claude-mythos-5-2"] {
+                            assert_eq!(send(acct, cfg, model).body["speed"], "fast", "{case} {model}");
+                        }
+                    }
+                    for acct in [&subscription, &api_key] {
+                        for model in [
+                            "claude-sonnet-5-5",
+                            "claude-haiku-4-5-20251001",
+                            "claude-opus-4-7",
+                            "claude-fable-5-1",
+                            "claude-mythos-5-1",
+                            "claude-fable-5",
+                        ] {
+                            assert!(send(acct, &enabled, model).body.get("speed").is_none(), "{case} {model}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn claude_speed_downgrade_names_why_and_leaves_other_speeds_alone() {
+        let subscription = oauth_account(Provider::Claude);
+        let api_key = claude_account();
+        let cfg = Config::default();
+        let fast = json!({"speed": "fast"});
+        assert_eq!(
+            claude_speed_downgrade(&subscription, &cfg, "claude-opus-5-5", &fast),
+            Some("speed_fast_subscription")
+        );
+        assert_eq!(
+            claude_speed_downgrade(&api_key, &cfg, "claude-sonnet-5-5", &fast),
+            Some("speed_fast_unsupported_model")
+        );
+        assert_eq!(claude_speed_downgrade(&api_key, &cfg, "claude-opus-5-5", &fast), None);
+        let day = |date: &str| chrono::DateTime::parse_from_rfc3339(date).unwrap().with_timezone(&chrono::Utc);
+        assert!(claude_fast_model("claude-opus-4-8", day("2026-11-29T23:59:59Z")));
+        assert!(!claude_fast_model("claude-opus-4-8", day("2026-11-30T00:00:00Z")));
+        assert!(claude_fast_model("claude-opus-5-5", day("2027-06-01T00:00:00Z")));
+        for model in ["claude-fable-5-2", "CLAUDE-MYTHOS-5-2"] {
+            assert!(claude_fast_model(model, day("2027-06-01T00:00:00Z")), "{model}");
+        }
+        for model in ["claude-fable-5-1", "claude-mythos-5-1", "claude-fable-5", "claude-mythos-preview"] {
+            assert!(!claude_fast_model(model, day("2026-11-09T00:00:00Z")), "{model}");
+        }
+        for body in [json!({}), json!({"speed": "standard"}), json!({"speed": 1})] {
+            assert_eq!(claude_speed_downgrade(&subscription, &cfg, "claude-sonnet-5-5", &body), None);
+        }
+        let prepared = prepare(
+            &Target { model: "claude-opus-5-5", ..test_target(&subscription, &cfg, &HeaderMap::new()) },
+            json!({"speed": "standard", "messages": []}),
+        );
+        assert_eq!(prepared.body["speed"], "standard");
+    }
+
+    #[test]
     fn configured_claude_headers_cannot_replace_selected_identity_or_authentication() {
         let mut acct = oauth_account(Provider::Claude);
         std::sync::Arc::get_mut(&mut acct).unwrap().headers = [
@@ -1979,6 +2099,8 @@ mod tests {
             ("muse-wonder-1.0", "none", "minimal"),
             ("muse-wonder-full-1.0", "none", "minimal"),
             ("muse-wonder-1.0", "high", "high"),
+            ("muse-ember-1.0", "max", "max"),
+            ("muse-ember-1.0", "none", "minimal"),
             ("muse-spark-1.3", "max", "max"),
             ("muse-spark-1.3-contributor", "max", "xhigh"),
             ("muse-spark-1.2", "max", "xhigh"),
@@ -2000,6 +2122,38 @@ mod tests {
                 assert_eq!(prepared.body["model"], model);
                 assert_eq!(prepared.body["reasoning"]["effort"], expected);
             }
+        }
+    }
+
+    /// Meta takes a prompt cache lifetime (Muse Ember loses its cache after half an hour
+    /// without `24h`), so the client's own reaches it. None is added, anything else is
+    /// dropped as before, and xAI, which rejects the field, never gets one.
+    #[test]
+    fn meta_gets_the_clients_own_prompt_cache_lifetime_and_xai_none() {
+        let cfg = Config::parse(
+            "auth-dir: /nonexistent\nmeta-api-key:\n  - api-key: synthetic-meta\nxai-api-key:\n  - api-key: synthetic-xai\n",
+        )
+        .unwrap();
+        let pool = crate::accounts::Pool::default();
+        pool.reload(&cfg);
+        let headers = HeaderMap::new();
+        let sent = |provider: Provider, model: &'static str, lifetime: Value| {
+            let acct = pool.all().into_iter().find(|a| a.provider == provider).unwrap();
+            let mut target = test_target(&acct, &cfg, &headers);
+            target.model = model;
+            let mut body = json!({"input":"hello"});
+            if !lifetime.is_null() {
+                body["prompt_cache_retention"] = lifetime;
+            }
+            prepare(&target, body).body.get("prompt_cache_retention").cloned()
+        };
+        for lifetime in ["24h", "in_memory"] {
+            assert_eq!(sent(Provider::Meta, "muse-ember-1.0", lifetime.into()), Some(lifetime.into()));
+            assert_eq!(sent(Provider::Xai, "grok-4.20", lifetime.into()), None);
+        }
+        assert_eq!(sent(Provider::Meta, "muse-ember-1.0", Value::Null), None, "none is added");
+        for other in [json!("1h"), json!(" 24h"), json!(24), json!(true), json!({"ttl":"24h"})] {
+            assert_eq!(sent(Provider::Meta, "muse-ember-1.0", other.clone()), None, "{other}");
         }
     }
 

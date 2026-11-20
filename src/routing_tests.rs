@@ -1085,6 +1085,450 @@ async fn a_dry_pool_advertises_only_short_waits_that_limits_impose() {
     assert!(retry_after.is_some_and(|s| (19..=20).contains(&s)), "{retry_after:?}");
 }
 
+/// The private keys an error reply carries for `server::reply` never show in a log.
+#[test]
+fn an_error_shown_whole_leaves_out_what_rides_in_it() {
+    use crate::proxy::error_message;
+    let body = r#"{"type":"error","__fusebox_limit_headers":{"a":"b"},"__fusebox_retry_after":30}"#;
+    assert_eq!(error_message(body), r#"{"type":"error"}"#);
+    assert_eq!(error_message(r#"{"type":"error"}"#), r#"{"type":"error"}"#);
+    assert_eq!(error_message(r#"{"error":{"message":"slow down"},"__fusebox_retry_after":30}"#), "slow down");
+}
+
+/// A Claude request from client-one: the status, the response headers and the body.
+async fn ask_claude(fixture: &Fixture, model: &str) -> (u16, HeaderMap, Value) {
+    let response = reqwest::Client::new()
+        .post(format!("{}/v1/messages", fixture.proxy.url))
+        .header("x-api-key", "client-one")
+        .json(&json!({"model":model,"max_tokens":16,"messages":[{"role":"user","content":"question"}]}))
+        .send()
+        .await
+        .unwrap();
+    let (status, headers) = (response.status().as_u16(), response.headers().clone());
+    (status, headers, response.json().await.unwrap())
+}
+
+/// Claude Code tells a spent subscription from a busy server by Anthropic's limit headers
+/// alone. With them it says "You've hit your 5-hour limit · resets 3pm" and reports the
+/// reset, so what drives it can resume by itself; without them, "Server is temporarily
+/// limiting requests (not your usage limit)". A Claude client left without an account gets
+/// them when a subscription limit is what keeps the next account away, and only then.
+#[tokio::test]
+async fn a_spent_claude_subscription_tells_claude_clients_which_limit_and_its_reset() {
+    const STATUS: &str = "anthropic-ratelimit-unified-status";
+    const CLAIM: &str = "anthropic-ratelimit-unified-representative-claim";
+    const RESET: &str = "anthropic-ratelimit-unified-reset";
+    let fixture = Fixture::new(Routing::RoundRobin, false).await;
+    let model = "claude-opus-5-5";
+    // Anthropic names the weekly limit, three days from its reset, and a Retry-After as
+    // long. Fusebox pauses for six hours of a Retry-After at most.
+    let reset = chrono::Utc::now() + chrono::Duration::days(3);
+    let refusal = "This request would exceed your account's rate limit. Please try again later.";
+    let spent = "You have reached your weekly limit.";
+    // How Anthropic refuses: 0 as a rate limit, 1 as used-up quota, 2 with no reset time.
+    let wording = Arc::new(AtomicU8::new(0));
+    let (anthropic, calls) = scripted({
+        let wording = wording.clone();
+        move |_| {
+            let wording = wording.load(Ordering::Relaxed);
+            let message = if wording == 1 { spent } else { refusal };
+            let error = json!({"type":"error","error":{"type":"rate_limit_error","message":message}});
+            let mut headers = HeaderMap::new();
+            let mut header = |name: &'static str, value: String| headers.insert(name, value.parse().unwrap());
+            header(STATUS, "rejected".into());
+            header(CLAIM, "seven_day".into());
+            header("retry-after", "259200".into());
+            header("anthropic-ratelimit-unified-overage-status", "rejected".into());
+            if wording != 2 {
+                header(RESET, reset.timestamp().to_string());
+            }
+            (StatusCode::TOO_MANY_REQUESTS, headers, Json(error)).into_response()
+        }
+    })
+    .await;
+    let file = fixture.directory.join("claude.json");
+    let subscription = json!({"type":"claude","access_token":"subscription","account_id":"account","email":"owner",
+        "base_url":anthropic.url});
+    std::fs::write(&file, subscription.to_string()).unwrap();
+    fixture.app.reload_accounts();
+    let account = fixture.app.pool.get("file:claude.json").unwrap();
+    let limit = |headers: &HeaderMap| {
+        let text = |name: &str| headers.get(name).map(|v| v.to_str().unwrap().to_string());
+        (text(STATUS), text(CLAIM), text(RESET).map(|at| at.parse::<i64>().unwrap()))
+    };
+    let told = |claim: &str, at: chrono::DateTime<chrono::Utc>| {
+        (Some("rejected".to_string()), Some(claim.to_string()), Some(at.timestamp()))
+    };
+    let clear = || {
+        let mut st = account.state.lock();
+        st.cooldowns.clear();
+        st.quota_cooldowns.clear();
+        st.quota = Default::default();
+    };
+
+    // The request that meets the limit gets Anthropic's own error, the limit it named and
+    // the reset it gave: not the end of the pause, which comes first.
+    let (status, headers, body) = ask_claude(&fixture, model).await;
+    assert_eq!(status, 429, "{body}");
+    assert_eq!(body["error"]["message"], refusal);
+    assert_eq!(limit(&headers), told("seven_day", reset));
+    assert!(headers.get("retry-after").is_none(), "clients would sleep through a wait of hours");
+    assert!(headers.get("anthropic-ratelimit-unified-overage-status").is_none(), "nothing is said of overage");
+    assert!(!body.to_string().contains("__fusebox"), "{body}");
+    let paused = (account.cooling_until(model).unwrap() - chrono::Utc::now()).num_minutes();
+    assert!((358..=360).contains(&paused), "{paused}");
+    // The next ones don't reach Anthropic, and are told the same.
+    let (status, headers, body) = ask_claude(&fixture, model).await;
+    assert_eq!(status, 429, "{body}");
+    assert!(body["error"]["message"].as_str().unwrap().starts_with("all accounts for claude-opus-5-5"), "{body}");
+    assert_eq!(body["error"]["type"], "rate_limit_error");
+    assert_eq!(limit(&headers), told("seven_day", reset));
+    assert!(!body.to_string().contains("__fusebox"), "{body}");
+    assert_eq!(calls.lock().len(), 1, "a paused subscription is not called");
+    // An OpenAI client asking for the same model hears of a usage limit its own way.
+    let (status, body, retry_after) = ask(&fixture, None, json!({"model":model,"input":"question"})).await;
+    assert_eq!((status, retry_after), (429, None));
+    assert_eq!(body["error"]["type"], "usage_limit_reached", "{body}");
+    assert_eq!(body["error"]["resets_at"], reset.timestamp(), "the limit's reset, not the pause's end");
+    clear();
+    // A refusal worded as used-up quota names its limit and reset the same way.
+    wording.store(1, Ordering::Relaxed);
+    let (status, headers, body) = ask_claude(&fixture, model).await;
+    assert_eq!((status, &body["error"]["message"]), (429, &json!(spent)));
+    assert_eq!(limit(&headers), told("seven_day", reset));
+    assert!(!account.state.lock().quota_cooldowns.is_empty(), "taken as used-up quota");
+    assert_eq!(limit(&ask_claude(&fixture, model).await.1), told("seven_day", reset));
+    clear();
+    // A limit named without its reset is not passed on: the pause's end is not the reset.
+    wording.store(2, Ordering::Relaxed);
+    let (status, headers, _) = ask_claude(&fixture, model).await;
+    assert_eq!((status, limit(&headers)), (429, (None, None, None)));
+    assert_eq!(limit(&ask_claude(&fixture, model).await.1), (None, None, None));
+    assert_eq!(calls.lock().len(), 3);
+    clear();
+
+    // A pause Anthropic gave no limit for (a burst of requests) is no usage limit.
+    account.rate_limit(model, reset, "429: slow down");
+    let (status, headers, _) = ask_claude(&fixture, model).await;
+    assert_eq!((status, limit(&headers)), (429, (None, None, None)));
+    clear();
+    // A limit that resets within a minute stays a Retry-After, which Claude Code sits out
+    // by itself. A pause that short for a limit resetting later is no such wait.
+    let short = chrono::Utc::now() + chrono::Duration::seconds(30);
+    account.rate_limit(model, short, "429: limit");
+    account.name_limit(model, short, "five_hour", short);
+    let (status, headers, _) = ask_claude(&fixture, model).await;
+    assert_eq!((status, limit(&headers)), (429, (None, None, None)));
+    assert!(headers.get("retry-after").is_some());
+    account.name_limit(model, short, "seven_day", reset);
+    let (status, headers, _) = ask_claude(&fixture, model).await;
+    assert_eq!((status, limit(&headers)), (429, told("seven_day", reset)));
+    assert!(headers.get("retry-after").is_none());
+    clear();
+    // A sign-in pause is no limit, whatever a usage reading says.
+    account.cool(None, reset, "401: unauthorized");
+    let (status, headers, _) = ask_claude(&fixture, model).await;
+    assert_eq!((status, limit(&headers)), (429, (None, None, None)));
+    clear();
+
+    // A used-up window in a usage reading names the limit: the one that renews last.
+    let (soon, later) =
+        (chrono::Utc::now() + chrono::Duration::hours(1), chrono::Utc::now() + chrono::Duration::days(3));
+    let window = |name: &str, used: f64, resets_at, model: Option<&str>| crate::quota::Window {
+        name: name.into(),
+        used,
+        resets_at: Some(resets_at),
+        model: model.map(String::from),
+    };
+    for (windows, asked, claim, at) in [
+        (vec![window("5h", 100.0, soon, None), window("week", 40.0, later, None)], model, "five_hour", soon),
+        (vec![window("5h", 100.0, soon, None), window("week", 100.0, later, None)], model, "seven_day", later),
+        (vec![window("week opus", 100.0, later, Some("opus"))], model, "seven_day_opus", later),
+        (
+            vec![window("5h", 20.0, soon, None), window("week fable", 100.0, later, Some("fable"))],
+            "claude-fable-5-2",
+            "seven_day_overage_included",
+            later,
+        ),
+    ] {
+        account.state.lock().quota.set(windows, None);
+        let (status, headers, body) = ask_claude(&fixture, asked).await;
+        assert_eq!(status, 429, "{body}");
+        assert_eq!(limit(&headers), told(claim, at), "{claim}");
+        clear();
+    }
+    // The Fable limit keeps only Fable away.
+    account.state.lock().quota.set(vec![window("week fable", 100.0, later, Some("fable"))], None);
+    assert!(account.cooling_until(model).is_none());
+    clear();
+    // Spent quota that neither a refusal nor a reading names is no limit to tell: its
+    // length doesn't say which one it is.
+    for until in [soon, later] {
+        account.exhaust(model, until, "subscription quota exhausted: spent");
+        let (status, headers, _) = ask_claude(&fixture, model).await;
+        assert_eq!((status, limit(&headers)), (429, (None, None, None)));
+        clear();
+    }
+    // Nor is a used-up window whose reset is not what the account waits for.
+    account.state.lock().quota.set(vec![window("5h", 100.0, soon, None)], None);
+    account.exhaust(model, later, "subscription quota exhausted: spent");
+    let (status, headers, _) = ask_claude(&fixture, model).await;
+    assert_eq!((status, limit(&headers)), (429, (None, None, None)));
+    clear();
+    assert_eq!(calls.lock().len(), 3);
+
+    // An API key has no subscription limits to name.
+    std::fs::remove_file(&file).unwrap();
+    let mut cfg = fixture.cfg.clone();
+    cfg.claude_api_key =
+        vec![KeyEntry { api_key: "key".into(), base_url: Some(anthropic.url.clone()), ..Default::default() }];
+    fixture.app.set_config(cfg);
+    let key = fixture.app.pool.all().into_iter().find(|a| a.provider == crate::accounts::Provider::Claude).unwrap();
+    assert!(!key.is_oauth());
+    key.exhaust(model, later, "subscription quota exhausted: spent");
+    let (status, headers, _) = ask_claude(&fixture, model).await;
+    assert_eq!((status, limit(&headers)), (429, (None, None, None)));
+}
+
+/// Claude Code, with a key in a gateway's form, asks about the user's limits when it
+/// starts: "quota", for one token, read only for the limit headers. Anthropic refuses that
+/// message on a subscription (it carries no Claude Code prompt) with a bare 429 on every
+/// account tried, and each refusal pauses the model there. So Fusebox answers it from the
+/// pool, and no account hears of it. The same words under a plain key are a request.
+#[tokio::test]
+async fn claude_codes_quota_question_is_answered_from_the_pool() {
+    const STATUS: &str = "anthropic-ratelimit-unified-status";
+    const CLAIM: &str = "anthropic-ratelimit-unified-representative-claim";
+    const RESET: &str = "anthropic-ratelimit-unified-reset";
+    let fixture = Fixture::new(Routing::RoundRobin, false).await;
+    let model = "claude-opus-5-5";
+    // How Anthropic answers the question on a subscription.
+    let (anthropic, calls) = scripted(|_| {
+        let error = json!({"type":"error","error":{"type":"rate_limit_error","message":"Error"}});
+        (StatusCode::TOO_MANY_REQUESTS, Json(error)).into_response()
+    })
+    .await;
+    let file = fixture.directory.join("claude.json");
+    let subscription = json!({"type":"claude","access_token":"subscription","account_id":"account","email":"owner",
+        "base_url":anthropic.url});
+    std::fs::write(&file, subscription.to_string()).unwrap();
+    fixture.app.reload_accounts();
+    let account = fixture.app.pool.get("file:claude.json").unwrap();
+    let gateway = format!("{}client-one", crate::server::GATEWAY_KEY_PREFIX);
+    let question = || {
+        json!({"model":model,"max_tokens":1,"messages":[{"role":"user","content":"quota"}],
+        "metadata":{"user_id":"device"}})
+    };
+    let send = |key: String, bearer: bool, body: Value| {
+        let request = reqwest::Client::new().post(format!("{}/v1/messages", fixture.proxy.url));
+        let request = if bearer { request.bearer_auth(key) } else { request.header("x-api-key", key) };
+        async move {
+            let response = request.json(&body).send().await.unwrap();
+            let (status, headers) = (response.status().as_u16(), response.headers().clone());
+            (status, headers, response.json::<Value>().await.unwrap())
+        }
+    };
+    let text = |headers: &HeaderMap, name: &str| headers.get(name).map(|v| v.to_str().unwrap().to_string());
+    let clear = || {
+        let mut st = account.state.lock();
+        st.cooldowns.clear();
+        st.quota_cooldowns.clear();
+        st.quota = Default::default();
+    };
+
+    // An account can take the model: allowed, an empty message, and nothing sent on.
+    for bearer in [true, false] {
+        let (status, headers, body) = send(gateway.clone(), bearer, question()).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(text(&headers, STATUS).as_deref(), Some("allowed"));
+        assert_eq!((text(&headers, CLAIM), text(&headers, RESET)), (None, None));
+        assert_eq!(
+            (&body["type"], &body["role"], &body["model"]),
+            (&json!("message"), &json!("assistant"), &json!(model))
+        );
+        assert_eq!((&body["content"], &body["usage"]["output_tokens"]), (&json!([]), &json!(0)));
+        assert!(!body.to_string().contains("__fusebox"), "{body}");
+    }
+    assert!(calls.lock().is_empty(), "the question never reaches an account");
+    assert!(account.cooling_until(model).is_none());
+
+    // A spent subscription: what a request would be told, with the limit and its reset.
+    let reset = chrono::Utc::now() + chrono::Duration::days(3);
+    let pause = chrono::Utc::now() + chrono::Duration::hours(6);
+    account.rate_limit(model, pause, "429: weekly limit");
+    account.name_limit(model, pause, "seven_day", reset);
+    let (status, headers, body) = send(gateway.clone(), true, question()).await;
+    assert_eq!(status, 429, "{body}");
+    assert_eq!(body["error"]["type"], "rate_limit_error");
+    assert_eq!(text(&headers, STATUS).as_deref(), Some("rejected"));
+    assert_eq!(text(&headers, CLAIM).as_deref(), Some("seven_day"));
+    assert_eq!(text(&headers, RESET), Some(reset.timestamp().to_string()));
+    // The same answer as a request gets.
+    let (asked_status, asked_headers, _) = ask_claude(&fixture, model).await;
+    assert_eq!((asked_status, text(&asked_headers, RESET)), (429, text(&headers, RESET)));
+    // A model no account serves is not there to ask about.
+    let mut unknown = question();
+    unknown["model"] = json!("no-such-model");
+    assert_eq!(send(gateway.clone(), true, unknown).await.0, 404);
+    assert!(calls.lock().is_empty());
+    clear();
+
+    // Anything else under that key is a request: more tokens, other words, a stream.
+    let mut more = question();
+    more["max_tokens"] = json!(16);
+    assert_eq!(send(gateway.clone(), true, more).await.0, 429);
+    assert_eq!(calls.lock().len(), 1, "sent on, and refused as Anthropic refuses it");
+    assert!(account.cooling_until(model).is_some(), "which pauses the model on that account");
+    clear();
+    // And under a plain key, the question itself is one.
+    assert_eq!(send("client-one".into(), true, question()).await.0, 429);
+    assert_eq!(calls.lock().len(), 2);
+}
+
+#[test]
+fn only_claude_codes_quota_question_is_taken_for_one() {
+    use crate::proxy::asks_quota;
+    let question = json!({"model":"m","max_tokens":1,"messages":[{"role":"user","content":"quota"}]});
+    assert!(asks_quota(&question));
+    let with = |change: fn(&mut Value)| {
+        let mut body = question.clone();
+        change(&mut body);
+        asks_quota(&body)
+    };
+    assert!(with(|b| b["messages"][0]["content"] = json!([{"type":"text","text":"quota"}])));
+    assert!(with(|b| b["metadata"] = json!({"user_id":"device"})));
+    assert!(with(|b| b["stream"] = json!(false)));
+    assert!(!with(|b| b["max_tokens"] = json!(2)));
+    assert!(!with(|b| b["stream"] = json!(true)));
+    assert!(!with(|b| b["tools"] = json!([])));
+    assert!(!with(|b| b["messages"][0]["content"] = json!("quota?")));
+    assert!(!with(|b| b["messages"][0]["role"] = json!("assistant")));
+    assert!(!with(|b| b["messages"].as_array_mut().unwrap().push(json!({"role":"user","content":"quota"}))));
+    assert!(!with(|b| b["messages"] = json!([])));
+}
+
+/// With several subscriptions away, the reset a Claude client is told is the one of the
+/// account really back first. An account's pause can end long before its limit resets, so
+/// the one whose pause ends first is not always that account.
+#[tokio::test]
+async fn a_pool_of_spent_subscriptions_tells_the_reset_of_the_one_back_first() {
+    const CLAIM: &str = "anthropic-ratelimit-unified-representative-claim";
+    const RESET: &str = "anthropic-ratelimit-unified-reset";
+    let fixture = Fixture::new(Routing::RoundRobin, false).await;
+    let model = "claude-opus-5-5";
+    for name in ["weekly", "session"] {
+        let subscription = json!({"type":"claude","access_token":name,"account_id":name,"email":name,
+            "base_url":fixture.provider.url});
+        std::fs::write(fixture.directory.join(format!("{name}.json")), subscription.to_string()).unwrap();
+    }
+    fixture.app.reload_accounts();
+    let account = |name: &str| fixture.app.pool.get(&format!("file:{name}.json")).unwrap();
+    let (weekly, session) = (account("weekly"), account("session"));
+    let now = chrono::Utc::now();
+    let (minutes, hour, days) =
+        (now + chrono::Duration::minutes(2), now + chrono::Duration::hours(1), now + chrono::Duration::days(3));
+    let told = |headers: &HeaderMap| {
+        let text = |name: &str| headers.get(name).map(|v| v.to_str().unwrap().to_string());
+        (text(CLAIM), text(RESET).map(|at| at.parse::<i64>().unwrap()))
+    };
+
+    // The weekly account's pause ends in two minutes, but its limit resets in three days.
+    // The other's 5-hour limit resets in an hour: that is when the pool serves again.
+    weekly.rate_limit(model, minutes, "429: weekly limit");
+    weekly.name_limit(model, minutes, "seven_day", days);
+    let spent = crate::quota::Window { name: "5h".into(), used: 100.0, resets_at: Some(hour), model: None };
+    session.state.lock().quota.set(vec![spent], None);
+    let (status, headers, _) = ask_claude(&fixture, model).await;
+    assert_eq!((status, told(&headers)), (429, (Some("five_hour".into()), Some(hour.timestamp()))));
+
+    // An account back sooner for a reason no limit names: the pool waits for no limit.
+    session.state.lock().quota = Default::default();
+    session.rate_limit(model, hour, "429: slow down");
+    let (status, headers, _) = ask_claude(&fixture, model).await;
+    assert_eq!((status, told(&headers)), (429, (None, None)));
+    // An OpenAI client hears of that account's return, not of the pause ending first.
+    let (status, body, retry_after) = ask(&fixture, None, json!({"model":model,"input":"question"})).await;
+    assert_eq!((status, retry_after), (429, None));
+    assert_eq!(body["error"]["resets_at"], hour.timestamp(), "{body}");
+    assert!(fixture.mock.calls.lock().is_empty(), "paused subscriptions are not called");
+}
+
+/// A request still open when the time to finish runs out at shutdown would die with the
+/// process: no record of it, and what it used lost. Fusebox ends it instead, a streamed
+/// answer where it stands and a waiting one with a 503, and each is recorded as stopped
+/// by Fusebox, not as a client that left, with the usage it had by then.
+#[tokio::test]
+async fn requests_open_when_the_drain_runs_out_are_ended_and_recorded() {
+    use axum::body::{Body, Bytes};
+    let fixture = Fixture::new(Routing::RoundRobin, false).await;
+    let anthropic = serve(axum::Router::new().route(
+        "/v1/messages",
+        post(|body: String| async move {
+            if body.contains("never answered") {
+                std::future::pending::<()>().await;
+            }
+            let events = Body::from_stream(async_stream::stream! {
+                for value in [
+                    json!({"type":"message_start","message":{"id":"msg_open","usage":{"input_tokens":20,"cache_read_input_tokens":80}}}),
+                    json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}),
+                ] {
+                    yield Ok::<_, std::convert::Infallible>(Bytes::from(format!("data: {value}\n\n")));
+                }
+                std::future::pending::<()>().await;
+            });
+            ([("content-type", "text/event-stream")], events).into_response()
+        }),
+    ))
+    .await;
+    let mut cfg = fixture.cfg.clone();
+    cfg.codex_api_key.clear();
+    cfg.claude_api_key =
+        vec![KeyEntry { api_key: "a".into(), base_url: Some(anthropic.url.clone()), ..Default::default() }];
+    fixture.app.set_config(cfg);
+    let ask = |prompt: &'static str, stream: bool| {
+        reqwest::Client::new()
+            .post(format!("{}/v1/messages", fixture.proxy.url))
+            .header("x-api-key", "client-one")
+            .json(&json!({"model":"claude-opus-5-5","max_tokens":16,"stream":stream,
+                "messages":[{"role":"user","content":prompt}]}))
+            .send()
+    };
+    let mut answer = ask("question", true).await.unwrap().bytes_stream();
+    let mut received = String::new();
+    while !received.contains("partial") {
+        received.push_str(&String::from_utf8_lossy(&answer.next().await.unwrap().unwrap()));
+    }
+    let waiting = tokio::spawn(ask("never answered", false));
+    let open = || fixture.app.stats.active.load(Ordering::Relaxed);
+    while open() < 2 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+
+    fixture.app.cutoff.cancel();
+    // The streamed answer ends where it stands, and the waiting request is told to try again.
+    while let Some(chunk) = answer.next().await {
+        received.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
+    }
+    assert!(!received.contains("message_stop"), "{received}");
+    let last = received.trim_end().rsplit("\n\n").next().unwrap();
+    assert!(last.starts_with("event: error\n") && last.contains(crate::proxy::STOPPED), "{last}");
+    let waiting = waiting.await.unwrap().unwrap();
+    assert_eq!(waiting.status(), 503);
+    assert_eq!(waiting.headers()["retry-after"], "1");
+    let body: Value = waiting.json().await.unwrap();
+    assert_eq!(body["error"]["message"], "Fusebox is restarting; try again");
+
+    let logs = fixture.logs(2).await;
+    for log in &logs {
+        assert_eq!(log.status, 499, "ended, not failed: no account is blamed");
+        assert_eq!(log.failure_kind, Some("server_shutdown"));
+        assert_eq!(log.error.as_deref(), Some(crate::proxy::STOPPED));
+    }
+    let streamed = logs.iter().find(|log| log.input_tokens > 0).expect("the streamed request keeps its usage");
+    assert_eq!((streamed.input_tokens, streamed.cache_tokens, streamed.usage_completeness), (20, 80, "partial"));
+    assert_eq!(open(), 0);
+}
+
 #[tokio::test]
 async fn a_claude_key_out_of_credit_sits_out_and_its_refusal_is_repeated() {
     let fixture = Fixture::new(Routing::FillFirst, false).await;
@@ -2266,6 +2710,92 @@ async fn token_count_fallback_marks_estimates_and_ignores_base64_size() {
     assert_eq!(response.status(), 200);
     assert_eq!(response.headers()["x-fusebox-token-count-estimated"], "true");
     assert!(response.json::<Value>().await.unwrap()["totalTokens"].as_u64().unwrap() > 0);
+}
+
+#[tokio::test]
+async fn claude_fast_mode_reaches_a_subscription_at_standard_speed_unless_enabled() {
+    let fixture = Fixture::new(Routing::RoundRobin, false).await;
+    let mut cfg = fixture.cfg.clone();
+    cfg.codex_api_key.clear();
+    cfg.claude_api_key =
+        vec![KeyEntry { api_key: "a".into(), base_url: Some(fixture.provider.url.clone()), ..Default::default() }];
+    let mut logs = 0;
+    for enabled in [false, true] {
+        cfg.claude_subscription_fast_mode = enabled;
+        fixture.app.set_config(cfg.clone());
+        let acct =
+            fixture.app.pool.all().into_iter().find(|a| a.provider == crate::accounts::Provider::Claude).unwrap();
+        *acct.cred.write() = crate::accounts::Credential::OAuth(crate::accounts::OAuth {
+            access_token: "a".into(),
+            refresh_token: "unused".into(),
+            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            base_url: Some(fixture.provider.url.clone()),
+            email: None,
+            account_id: None,
+            project_id: None,
+            raw: Default::default(),
+        });
+        acct.state.lock().credential_identity = acct.cred.read().identity(acct.provider);
+        let response = reqwest::Client::new()
+            .post(format!("{}/v1/messages", fixture.proxy.url))
+            .header("x-api-key", "client-one")
+            .header("anthropic-beta", "fast-mode-2026-02-01")
+            .json(&json!({"model":"claude-opus-5-5","max_tokens":16,"speed":"fast",
+                "messages":[{"role":"user","content":"question"}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "enabled={enabled}");
+        let (account, sent, _) = fixture.mock.calls.lock().last().unwrap().clone();
+        assert_eq!(account, "a");
+        assert_eq!(sent.get("speed"), enabled.then(|| json!("fast")).as_ref(), "enabled={enabled}: {sent}");
+        let beta = fixture.mock.headers.lock().last().unwrap().1["anthropic-beta"].to_str().unwrap().to_string();
+        assert!(beta.contains("fast-mode-2026-02-01"), "the beta flag stays: {beta}");
+        logs += 1;
+        let log = fixture.logs(logs).await.pop().unwrap();
+        let dropped: &[&str] = if enabled { &[] } else { &["speed_fast_subscription"] };
+        assert_eq!(log.control_downgrades, dropped, "enabled={enabled}");
+        assert!(acct.exhausted_until("claude-opus-5-5").is_none());
+    }
+}
+
+#[tokio::test]
+async fn a_fast_request_moved_from_a_subscription_to_an_api_key_reports_no_downgrade() {
+    let fixture = Fixture::new(Routing::FillFirst, false).await;
+    let mut cfg = fixture.cfg.clone();
+    cfg.codex_api_key.clear();
+    cfg.claude_api_key = ["a", "b"]
+        .map(|key| KeyEntry { api_key: key.into(), base_url: Some(fixture.provider.url.clone()), ..Default::default() })
+        .to_vec();
+    fixture.app.set_config(cfg);
+    let subscription =
+        fixture.app.pool.all().into_iter().find(|a| a.provider == crate::accounts::Provider::Claude).unwrap();
+    *subscription.cred.write() = crate::accounts::Credential::OAuth(crate::accounts::OAuth {
+        access_token: "a".into(),
+        refresh_token: "unused".into(),
+        expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+        base_url: Some(fixture.provider.url.clone()),
+        email: None,
+        account_id: None,
+        project_id: None,
+        raw: Default::default(),
+    });
+    subscription.state.lock().credential_identity = subscription.cred.read().identity(subscription.provider);
+    fixture.mock.mode.store(2, Ordering::Relaxed); // account a answers 429
+    let response = reqwest::Client::new()
+        .post(format!("{}/v1/messages", fixture.proxy.url))
+        .header("x-api-key", "client-one")
+        .json(&json!({"model":"claude-opus-5-5","max_tokens":16,"speed":"fast",
+            "messages":[{"role":"user","content":"question"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let calls = fixture.mock.calls.lock().clone();
+    let sent: Vec<_> = calls.iter().map(|(account, body, _)| (account.as_str(), body.get("speed").cloned())).collect();
+    assert_eq!(sent, [("a", None), ("b", Some(json!("fast")))], "the subscription got standard speed, the key fast");
+    let log = fixture.logs(1).await.pop().unwrap();
+    assert!(log.control_downgrades.is_empty(), "the answering attempt dropped nothing: {:?}", log.control_downgrades);
 }
 
 #[tokio::test]

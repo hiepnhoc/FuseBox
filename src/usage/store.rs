@@ -6,7 +6,16 @@ use chrono::{DateTime, LocalResult, NaiveDate, Utc};
 #[cfg(test)]
 pub(crate) use client_totals::build as build_client_totals;
 pub(crate) use client_totals::start as client_totals_start;
-pub(crate) use codec::register as register_functions;
+/// Sets up every connection to the usage database: its SQL functions, and query plans
+/// that don't change with the values bound to a statement. Since SQLite 3.51, without
+/// this, a cached statement whose plan might depend on a bound value is prepared again
+/// each time the value changes. The rebuild of a usage entry was prepared afresh on
+/// every run, which made inserting records 4.7 times slower. Fusebox has no
+/// sqlite_stat tables and no `LIKE ?`, so the plans themselves stay the same.
+pub(crate) fn configure_connection(conn: &Connection) -> rusqlite::Result<()> {
+    conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG, true)?;
+    codec::register(conn)
+}
 pub(crate) use codec::{Documents, decode as decode_document};
 use rusqlite::{Connection, OptionalExtension, params, types::Value as SqlValue};
 use serde::Deserialize;
@@ -25,10 +34,13 @@ mod client_totals;
 mod codec;
 mod compact;
 mod dashboard;
+mod history;
 mod read;
 mod rollback;
 mod rollup;
+mod speed;
 pub use compact::{DatabaseStats, compact, downgrade};
+pub(crate) use history::floor as record_floor;
 pub(crate) use read::ReadError;
 pub use rollback::rollback_copy;
 #[cfg(test)]
@@ -196,6 +208,56 @@ fn database_failure(error: &anyhow::Error) -> bool {
             )
         })
 }
+/// Writes a batch of observations from the queue. When the batch fails for something
+/// other than the database itself (one record the schema refuses), its records are
+/// written one at a time, so only the records that fail are lost. Every loss is logged.
+fn write_batch(conn: &mut Connection, batch: &[Observation], health: &Health) {
+    let counted = |result: &Value| {
+        health.written.fetch_add(result["inserted"].as_u64().unwrap_or(0), Ordering::Relaxed);
+        health.rejected.fetch_add(result["purged"].as_u64().unwrap_or(0), Ordering::Relaxed);
+        health.committed();
+    };
+    let error = match insert_batch(conn, batch) {
+        Ok(result) => return counted(&result),
+        Err(e) => e,
+    };
+    let failed: Vec<(&Observation, anyhow::Error)> = if batch.len() > 1 && !database_failure(&error) {
+        tracing::warn!(
+            records = batch.len(),
+            "usage database: a write failed, writing its records one at a time: {error:#}"
+        );
+        // Once the database itself fails, the rest would each wait out the busy timeout;
+        // they are lost with that error instead.
+        let mut failed = Vec::new();
+        let mut database: Option<String> = None;
+        for o in batch {
+            if let Some(e) = &database {
+                failed.push((o, anyhow!("{e}")));
+                continue;
+            }
+            match insert_batch(conn, std::slice::from_ref(o)) {
+                Ok(result) => counted(&result),
+                Err(e) => {
+                    if database_failure(&e) {
+                        database = Some(format!("{e:#}"));
+                    }
+                    failed.push((o, e));
+                }
+            }
+        }
+        failed
+    } else {
+        batch.iter().map(|o| (o, anyhow!("{error:#}"))).collect()
+    };
+    for (o, e) in &failed {
+        tracing::error!(source = %o.source, provider = %o.provider, event_at_ms = o.event_at_ms,
+            "usage database: dropped a usage record: {e:#}");
+    }
+    if let Some((_, e)) = failed.last() {
+        health.dropped.fetch_add(failed.len() as u64, Ordering::Relaxed);
+        health.fail(e);
+    }
+}
 impl Health {
     fn fail(&self, e: &anyhow::Error) {
         self.errors.fetch_add(1, Ordering::Relaxed);
@@ -206,15 +268,28 @@ impl Health {
     }
 }
 impl Store {
+    /// Keeps the totals of deleted records for good.
     #[cfg(test)]
     pub fn open(path: &Path, queue_capacity: usize, retention_days: u32, overrides: Option<&Path>) -> Result<Self> {
-        Self::open_with(path, queue_capacity, retention_days, overrides, None)
+        Self::open_keeping(path, queue_capacity, retention_days, 0, overrides)
     }
-    /// `open`, plus the prices a sync saved (see `sync.rs`) on top of the catalogue.
-    pub fn open_with(
+    /// `totals_days` bounds the totals kept after records are deleted; 0 keeps them.
+    #[cfg(test)]
+    pub fn open_keeping(
         path: &Path,
         queue_capacity: usize,
         retention_days: u32,
+        totals_days: u32,
+        overrides: Option<&Path>,
+    ) -> Result<Self> {
+        Self::open_keeping_with(path, queue_capacity, retention_days, totals_days, overrides, None)
+    }
+    /// `open_keeping`, plus the prices a sync saved (see `sync.rs`) on top of the catalogue.
+    pub fn open_keeping_with(
+        path: &Path,
+        queue_capacity: usize,
+        retention_days: u32,
+        totals_days: u32,
         overrides: Option<&Path>,
         supplement: Option<&Path>,
     ) -> Result<Self> {
@@ -227,13 +302,16 @@ impl Store {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
+        if totals_days > 36_600 {
+            bail!("usage totals retention days must be 0..36600");
+        }
         let catalogue = Catalogue::load_with_supplement(overrides, supplement)?;
-        Self::start(path, queue_capacity, retention_days, catalogue, None)
+        Self::start(path, queue_capacity, (retention_days, totals_days), catalogue, None)
     }
     /// Standalone outboxes install their allocation bound before migrations or
     /// writer-session startup can allocate pages. They never switch through WAL.
     pub(crate) fn open_collector(path: &Path, byte_limit: u64) -> Result<Self> {
-        Self::start(path, 128, 3650, Catalogue::load(None)?, Some(byte_limit))
+        Self::start(path, 128, (3650, 0), Catalogue::load(None)?, Some(byte_limit))
     }
     /// Admin/import access preserves the configured retention horizon and catalogue.
     pub fn open_existing(path: &Path, queue_capacity: usize) -> Result<Self> {
@@ -247,6 +325,10 @@ impl Store {
         let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let retention: String =
             conn.query_row("SELECT value FROM usage_meta WHERE key='retention_days'", [], |r| r.get(0))?;
+        // Databases written before totals were kept have no setting: keep them all.
+        let totals: Option<String> = conn
+            .query_row("SELECT value FROM usage_meta WHERE key='totals_retention_days'", [], |r| r.get(0))
+            .optional()?;
         let raw: String = conn.query_row("SELECT value FROM usage_meta WHERE key='catalogue'", [], |r| r.get(0))?;
         let saved: Catalogue = serde_json::from_str(&raw)?;
         let catalogue = if refresh_rates && !saved.local_override {
@@ -254,16 +336,20 @@ impl Store {
         } else {
             saved
         };
-        Self::start(path, queue_capacity, retention.parse().context("stored retention invalid")?, catalogue, None)
+        let retention = (
+            retention.parse().context("stored retention invalid")?,
+            totals.as_deref().unwrap_or("0").parse().context("stored totals retention invalid")?,
+        );
+        Self::start(path, queue_capacity, retention, catalogue, None)
     }
     fn start(
         path: &Path,
         queue_capacity: usize,
-        retention_days: u32,
+        (retention_days, totals_days): (u32, u32),
         catalogue: Catalogue,
         byte_limit: Option<u64>,
     ) -> Result<Self> {
-        if !(1..=65_536).contains(&queue_capacity) || !(1..=36_600).contains(&retention_days) {
+        if !(1..=65_536).contains(&queue_capacity) || !(1..=36_600).contains(&retention_days) || totals_days > 36_600 {
             bail!("invalid stored usage settings");
         }
         if path.as_os_str().is_empty() || path == Path::new(":memory:") {
@@ -271,7 +357,7 @@ impl Store {
         }
         let file_lock = compact::lock(path, false)?;
         let mut conn = Connection::open(path).context("open usage database")?;
-        codec::register(&conn)?;
+        configure_connection(&conn)?;
         #[cfg(test)]
         register_aggregates(&conn)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -303,11 +389,15 @@ impl Store {
             conn.execute_batch(
                 "CREATE INDEX IF NOT EXISTS usage_entries_unpriced_time ON usage_entries(event_at_ms) WHERE cost_nanos IS NULL;",
             )?;
+            // Outboxes forward records and keep no totals of their own.
+            history::ensure(&conn)?;
         }
         conn.execute("INSERT INTO usage_meta(key,value) VALUES('catalogue',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[serde_json::to_string(&catalogue)?])?;
         conn.execute("INSERT INTO usage_meta(key,value) VALUES('retention_days',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[retention_days.to_string()])?;
+        conn.execute("INSERT INTO usage_meta(key,value) VALUES('totals_retention_days',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[totals_days.to_string()])?;
         let cutoff = (Utc::now().timestamp_millis() - i64::from(retention_days) * 86_400_000).max(0);
-        purge_conn(&mut conn, cutoff)?;
+        purge_conn(&mut conn, cutoff, true)?;
+        history::trim(&mut conn, totals_days)?;
         // Collector outboxes only forward evidence; the server prices it on ingestion.
         let startup_repriced = if byte_limit.is_none() { reprice(&mut conn)? } else { 0 };
         if startup_repriced > 0 {
@@ -332,12 +422,13 @@ impl Store {
             params![session_id, Utc::now().timestamp_millis()],
         )?;
         let mut compactor = compact::Compactor::new(path, byte_limit.is_some());
+        let mut speed_backfill = speed::Backfill::new(byte_limit.is_some());
         let health = Arc::new(Health {
             historical_dropped,
             historical_rejected,
             historical_errors,
             prior_unclosed,
-            database: Mutex::new(compact::stats(&conn, path, true).ok()),
+            database: Mutex::new(compact::stats(&conn, path, true, retention_days).ok()),
             ..Default::default()
         });
         let stats_path = path.to_path_buf();
@@ -352,7 +443,7 @@ impl Store {
             .spawn(move || {
                 let mut last_retention = Utc::now().timestamp_millis();
                 let refresh_stats = |conn: &Connection, compressing: bool| {
-                    if let Ok(stats) = compact::stats(conn, &stats_path, compressing) {
+                    if let Ok(stats) = compact::stats(conn, &stats_path, compressing, retention_days) {
                         *worker_health.database.lock().unwrap() = Some(stats);
                     }
                 };
@@ -360,8 +451,11 @@ impl Store {
                 let mut health_checkpoint = HealthCheckpoint::default();
                 let stop = loop {
                     // Wake sooner while the compactor has work, so it keeps its pace.
-                    let wait =
-                        if compactor.busy() { compact::STEP_INTERVAL } else { std::time::Duration::from_secs(1) };
+                    let wait = if compactor.busy() || speed_backfill.busy() {
+                        compact::STEP_INTERVAL
+                    } else {
+                        std::time::Duration::from_secs(1)
+                    };
                     let received = runtime.block_on(async { tokio::time::timeout(wait, rx.recv()).await });
                     let command = match received {
                         Ok(Some(command)) => Some(command),
@@ -373,7 +467,10 @@ impl Store {
                     };
                     let now = Utc::now().timestamp_millis();
                     if now - last_retention >= 3_600_000 {
-                        if let Err(e) = purge_conn(&mut conn, (now - i64::from(retention_days) * 86_400_000).max(0)) {
+                        if let Err(e) =
+                            purge_conn(&mut conn, (now - i64::from(retention_days) * 86_400_000).max(0), true)
+                                .and_then(|_| history::trim(&mut conn, totals_days))
+                        {
                             worker_health.fail(&e);
                         } else if let Err(e) = compact::release_free_pages(&conn) {
                             tracing::warn!("usage database: could not release free pages: {e:#}");
@@ -390,6 +487,9 @@ impl Store {
                     }
                     if was_busy && !compactor.busy() {
                         refresh_stats(&conn, false);
+                    }
+                    if let Err(e) = speed_backfill.tick(&mut conn) {
+                        tracing::warn!("usage database: stopped adding timings to older calls until restart: {e:#}");
                     }
                     if last_health.elapsed() >= std::time::Duration::from_secs(1) {
                         last_health = std::time::Instant::now();
@@ -417,21 +517,7 @@ impl Store {
                                     Err(_) => break,
                                 }
                             }
-                            match insert_batch(&mut conn, &batch) {
-                                Ok(result) => {
-                                    worker_health
-                                        .written
-                                        .fetch_add(result["inserted"].as_u64().unwrap_or(0), Ordering::Relaxed);
-                                    worker_health
-                                        .rejected
-                                        .fetch_add(result["purged"].as_u64().unwrap_or(0), Ordering::Relaxed);
-                                    worker_health.committed();
-                                }
-                                Err(e) => {
-                                    worker_health.dropped.fetch_add(batch.len() as u64, Ordering::Relaxed);
-                                    worker_health.fail(&e);
-                                }
-                            }
+                            write_batch(&mut conn, &batch, &worker_health);
                             if let Err(e) = health_checkpoint.persist(&conn, &worker_session, &worker_health) {
                                 worker_health.fail(&e);
                             }
@@ -648,6 +734,14 @@ impl Store {
     pub async fn dashboard(&self, q: Query) -> Result<Value> {
         self.read(move |conn| dashboard::summary(conn, &q)).await
     }
+    /// Output speed per model and tier for the Usage page, read beside the dashboard.
+    pub async fn speed(&self, q: Query) -> Result<Value> {
+        self.read(move |conn| speed::read(conn, &q)).await
+    }
+    #[cfg(test)]
+    pub async fn speed_scan(&self, q: Query) -> Result<Value> {
+        self.read(move |conn| speed::read_scan(conn, &q)).await
+    }
     /// Claude Code entrypoints for the Usage page, read beside the dashboard.
     pub async fn entrypoints(&self, q: Query) -> Result<Value> {
         self.read(move |conn| dashboard::entrypoints(conn, &q)).await
@@ -663,8 +757,10 @@ impl Store {
     pub async fn details(&self, q: Query) -> Result<Value> {
         self.read(move |conn| details(conn, &q)).await
     }
+    /// Deletes everything before `before_ms`, kept totals included: an explicit
+    /// deletion, unlike retention, which keeps the totals of the records it deletes.
     pub async fn purge(&self, before_ms: i64) -> Result<Value> {
-        self.call(move |conn| purge_conn(conn, before_ms)).await
+        self.call(move |conn| purge_conn(conn, before_ms, false)).await
     }
 }
 fn migrate(conn: &mut Connection) -> Result<()> {
@@ -680,7 +776,8 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         bail!("usage database schema {version} is newer than supported {VERSION}");
     }
     if version == VERSION {
-        return rollup::ensure_entrypoints(conn);
+        rollup::ensure_entrypoints(conn)?;
+        return speed::ensure(conn);
     }
     if version < 0 {
         bail!("unsupported usage database migration");
@@ -745,7 +842,8 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     }
     tx.pragma_update(None, "user_version", VERSION)?;
     tx.commit()?;
-    rollup::ensure_entrypoints(conn)
+    rollup::ensure_entrypoints(conn)?;
+    speed::ensure(conn)
 }
 
 /// Schema 4: compressed documents (see `codec`), the pricing flag lifted out of the
@@ -858,8 +956,14 @@ fn canonical_key(o: &Observation) -> String {
 /// every observation is gone or suppressed is left without an entry.
 pub(super) fn rebuild_entries(conn: &Connection, key: &str) -> Result<()> {
     conn.prepare_cached("DELETE FROM usage_entries WHERE canonical_key=?1")?.execute([key])?;
-    conn.prepare_cached(&format!("INSERT INTO usage_entries SELECT {ENTRY_COLUMNS} FROM usage_observations INDEXED BY usage_canonical WHERE canonical_key=?1 AND NOT EXISTS(SELECT 1 FROM usage_suppressed s WHERE s.source=usage_observations.source AND s.source_event_id=usage_observations.source_event_id AND (s.origin_id='' OR s.origin_id=usage_observations.origin_id)) ORDER BY {WINNER_ORDER} LIMIT 1"))?.execute([key])?;
+    conn.prepare_cached(&entry_rebuild_sql())?.execute([key])?;
     Ok(())
+}
+/// Chooses the winning record of one canonical key as its entry.
+fn entry_rebuild_sql() -> String {
+    format!(
+        "INSERT INTO usage_entries SELECT {ENTRY_COLUMNS} FROM usage_observations INDEXED BY usage_canonical WHERE canonical_key=?1 AND NOT EXISTS(SELECT 1 FROM usage_suppressed s WHERE s.source=usage_observations.source AND s.source_event_id=usage_observations.source_event_id AND (s.origin_id='' OR s.origin_id=usage_observations.origin_id)) ORDER BY {WINNER_ORDER} LIMIT 1"
+    )
 }
 /// Copies the usage database to `to`, a new private file, with SQLite's online backup:
 /// safe while Fusebox is writing, and checked before it is called done.
@@ -1014,8 +1118,9 @@ pub fn insert_batch(conn: &mut Connection, observations: &[Observation]) -> Resu
     }
     let raw: String = conn.query_row("SELECT value FROM usage_meta WHERE key='catalogue'", [], |r| r.get(0))?;
     let catalogue: Catalogue = serde_json::from_str(&raw)?;
-    let watermark: i64 =
-        conn.query_row("SELECT CAST(value AS INTEGER) FROM usage_meta WHERE key='purge_before_ms'", [], |r| r.get(0))?;
+    let watermark = history::floor(conn)?;
+    // Records of responses already kept as totals are purged too; see `history`.
+    let kept = history::kept_responses(conn, watermark, observations)?;
     // Read before the savepoint: its first statement must be the write, or a commit
     // by another connection in between turns the upgrade into SQLITE_BUSY_SNAPSHOT.
     let mut documents = Documents::new(conn)?;
@@ -1024,8 +1129,8 @@ pub fn insert_batch(conn: &mut Connection, observations: &[Observation]) -> Resu
     let mut inserted = 0;
     let mut duplicates = 0;
     let mut purged = 0;
-    for o in observations {
-        if o.event_at_ms < watermark {
+    for (i, o) in observations.iter().enumerate() {
+        if o.event_at_ms < watermark || kept.contains(&i) {
             purged += 1;
             continue;
         }
@@ -1046,11 +1151,13 @@ pub fn insert_batch(conn: &mut Connection, observations: &[Observation]) -> Resu
         };
         let changed=tx.prepare_cached("INSERT OR IGNORE INTO usage_observations(source,origin_id,source_event_id,fingerprint,canonical_key,association_key,trust_rank,event_at_ms,ingested_at_ms,provider,model,account_id,client_id,logical_request_id,attempt_id,response_id,completeness,known_fields,input,cache_read,cache_write,write_5m,write_1h,output,reasoning,cost_nanos,pricing_basis,catalogue_version,snapshot_json,payload,pricing_partial,write_30m,write_12h) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33)")?.execute(params![o.source,o.origin_id,o.source_event_id,fingerprint,canonical_key(o),association_key(o),rank,o.event_at_ms,Utc::now().timestamp_millis(),o.provider,o.actual_model.as_ref(),o.account_id,o.client_id,o.logical_request_id,o.attempt_id,o.response_id,o.completeness,known as i64,tokens.input,tokens.cache_read,tokens.cache_write,tokens.write_5m,tokens.write_1h,tokens.output,tokens.reasoning,snapshot.cost_nanos,snapshot.basis,snapshot.catalogue_version,documents.store(&serde_json::to_string(&snapshot)?)?,documents.store(&serde_json::to_string(o)?)?,i64::from(snapshot.partial),tokens.write_30m,tokens.write_12h])?;
         if changed > 0 {
-            // Before the entry is chosen: its triggers read the label to roll it up.
+            let id = tx.last_insert_rowid();
+            // Before the entry is chosen: its triggers read the label and timing to roll them up.
             if let Some(entrypoint) = &o.entrypoint {
                 tx.prepare_cached("INSERT INTO usage_entrypoints(id,entrypoint) VALUES(?1,?2)")?
-                    .execute(params![tx.last_insert_rowid(), entrypoint])?;
+                    .execute(params![id, entrypoint])?;
             }
+            speed::record(&tx, id, o)?;
             changed_groups.insert(canonical_key(o));
             inserted += 1;
         } else {
@@ -1107,11 +1214,14 @@ pub fn suppress_origin_event(
     tx.commit()?;
     Ok(json!({"suppressed_groups":keys.len()}))
 }
-fn purge_conn(conn: &mut Connection, before_ms: i64) -> Result<Value> {
+/// Deletes the records before `before_ms`. Retention keeps their totals
+/// (`keep_totals`); an explicit purge deletes the kept totals before then too.
+fn purge_conn(conn: &mut Connection, before_ms: i64, keep_totals: bool) -> Result<Value> {
     if before_ms < 0 || before_ms > Utc::now().timestamp_millis() + 86_400_000 {
         bail!("purge timestamp out of bounds");
     }
     let tx = conn.savepoint()?;
+    let keeping = if keep_totals { history::stage(&tx, before_ms)? } else { history::forget(&tx, before_ms)? };
     let mut affected = Vec::new();
     {
         let mut statement = tx.prepare("SELECT canonical_key FROM usage_entries WHERE event_at_ms<?1")?;
@@ -1120,16 +1230,21 @@ fn purge_conn(conn: &mut Connection, before_ms: i64) -> Result<Value> {
             affected.push(row?);
         }
     }
-    // Entries go first, while their entrypoints are still there for the rollup triggers.
+    // Entries go first, while their entrypoints and timings are still there for the rollup triggers.
     tx.execute("DELETE FROM usage_entries WHERE event_at_ms<?1", [before_ms])?;
-    tx.execute(
-        "DELETE FROM usage_entrypoints WHERE id IN (SELECT id FROM usage_observations INDEXED BY usage_event_time WHERE event_at_ms<?1)",
-        [before_ms],
-    )?;
+    for table in ["usage_entrypoints", "usage_timings"] {
+        tx.execute(
+            &format!("DELETE FROM {table} WHERE id IN (SELECT id FROM usage_observations INDEXED BY usage_event_time WHERE event_at_ms<?1)"),
+            [before_ms],
+        )?;
+    }
     let deleted = tx.execute("DELETE FROM usage_observations WHERE event_at_ms<?1", [before_ms])?;
     tx.execute("DELETE FROM usage_suppressed WHERE NOT EXISTS(SELECT 1 FROM usage_observations o WHERE o.source=usage_suppressed.source AND o.source_event_id=usage_suppressed.source_event_id)",[])?;
     for key in affected {
         rebuild_entries(&tx, &key)?;
+    }
+    if keeping {
+        history::seal(&tx, before_ms)?;
     }
     tx.execute(
         "UPDATE usage_meta SET value=CAST(MAX(CAST(value AS INTEGER),?1) AS TEXT) WHERE key='purge_before_ms'",
@@ -1202,10 +1317,8 @@ fn dimension(column: &str, alias: &str) -> String {
 /// Combined accounting: one entry per provider response. An imported entry is dropped when
 /// any proxy entry shares its association key, even outside the range, so the trusted
 /// proxy evidence wins and a pair split across local midnight still counts once.
-fn combined(where_sql: &str) -> String {
-    format!(
-        "{where_sql} AND (o.source='proxy' OR NOT EXISTS(SELECT 1 FROM usage_entries p INDEXED BY usage_entries_association WHERE p.association_key=o.association_key AND p.source='proxy'))"
-    )
+fn combined(conn: &Connection, where_sql: &str) -> Result<String> {
+    Ok(format!("{where_sql} AND (o.source='proxy' OR NOT {})", history::proxy_matched(conn, "o")?))
 }
 /// Labels belong to one reader's SQLite snapshot. Cache missing collectors too,
 /// but retain nothing between requests so enrollment and renames stay visible.
@@ -1294,7 +1407,7 @@ fn details(conn: &mut Connection, q: &Query) -> Result<Value> {
             "usage_entries o INDEXED BY usage_entries_event_time",
             " JOIN usage_observations x ON x.id=o.id",
             "x",
-            combined(&where_sql),
+            combined(conn, &where_sql)?,
         )
     } else {
         ("usage_observations o INDEXED BY usage_event_time", "", "o", where_sql)
@@ -1406,7 +1519,17 @@ mod labels_tests;
 #[cfg(test)]
 #[path = "store/entrypoint_tests.rs"]
 mod entrypoint_tests;
+#[cfg(test)]
+#[path = "store/speed_bench.rs"]
+mod speed_bench;
+#[cfg(test)]
+#[path = "store/speed_tests.rs"]
+mod speed_tests;
 
 #[cfg(test)]
 #[path = "store/entrypoint_bench.rs"]
 mod entrypoint_bench;
+
+#[cfg(test)]
+#[path = "store/history_tests.rs"]
+mod history_tests;

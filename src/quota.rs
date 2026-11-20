@@ -427,6 +427,22 @@ impl Quota {
             .max()
     }
 
+    /// The used-up window that renews last, the one keeping `model` away: Anthropic's name
+    /// for it, as its `anthropic-ratelimit-unified-representative-claim` header gives it,
+    /// and when it resets. None when that window's reset is unknown.
+    pub fn spent_window(&self, model: &str) -> Option<(&'static str, DateTime<Utc>)> {
+        let spent = self.live(model).filter(|w| w.used >= 100.0).max_by_key(|w| w.resets_at)?;
+        let claim = match (spent.name.as_str(), spent.model.as_deref()) {
+            ("5h", _) => "five_hour",
+            (_, Some("opus")) => "seven_day_opus",
+            (_, Some("sonnet")) => "seven_day_sonnet",
+            // Claude Code calls this one the "Fable limit".
+            (_, Some("fable")) | ("week overage", _) => "seven_day_overage_included",
+            _ => "seven_day",
+        };
+        Some((claim, spent.resets_at?))
+    }
+
     pub(crate) fn set(&mut self, windows: Vec<Window>, plan: Option<String>) {
         if plan.is_some() {
             if self.plan.as_deref().zip(plan.as_deref()).is_some_and(|(old, new)| !same_plan(old, new)) {

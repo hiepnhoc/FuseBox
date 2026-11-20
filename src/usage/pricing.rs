@@ -559,20 +559,7 @@ impl Catalogue {
     /// region, lifetime counts and final usage revisions on the observation.
     fn price_t3(&self, o: &Observation, rate: &Rate, mut snapshot: Snapshot) -> Snapshot {
         use super::types::Speed;
-        let speed = if o.provider == "anthropic" {
-            // Claude reports speed separately. Its contracted/ordinary service
-            // tier does not imply the Codex priority or ultrafast speeds.
-            if o.service_tier.as_deref().is_some_and(|t| t == "fast" || t.ends_with("+fast")) {
-                Speed::Fast
-            } else {
-                Speed::Standard
-            }
-        } else if o.provider == "meta" {
-            // Muse has one speed; T3 records its usage as standard.
-            Speed::Standard
-        } else {
-            o.requested_speed().unwrap_or_else(|| Speed::from_tier(o.service_tier.as_deref()))
-        };
+        let speed = o.speed();
         snapshot.service_tier = speed.as_str().into();
         snapshot.assumptions.push("t3_flat_category_rates".into());
         if rate.source_url
@@ -790,6 +777,19 @@ mod meta_t3_tests {
         let old = muse("muse-wonder-full-1.0", [None, Some(129_524), None, Some(390)]);
         assert_eq!((old.cost_nanos, old.basis.as_str()), (None, "missing_tokens"));
     }
+
+    /// Muse Ember at Meta's published rates: $0.10 input, $0.004 cached input and $0.50
+    /// output per million tokens. The default calculation is flat, as T3 Code's is: it
+    /// leaves out Meta's higher rates for requests of more than 200,000 input tokens.
+    #[test]
+    fn muse_ember_prices_at_metas_rates() {
+        let ember = muse("muse-ember-1.0", [Some(3048), Some(15_217), Some(0), Some(431)]);
+        assert_eq!(ember.cost_nanos, Some(3048 * 100 + 15_217 * 4 + 431 * 500));
+        assert!(!ember.partial, "{:?}", ember.assumptions);
+        assert!(ember.assumptions.contains(&"published_provider_rate_fallback".into()));
+        let long = muse("muse-ember-1.0", [Some(50_000), Some(150_001), Some(0), Some(431)]);
+        assert_eq!(long.cost_nanos, Some(50_000 * 100 + 150_001 * 4 + 431 * 500));
+    }
 }
 
 #[cfg(test)]
@@ -852,6 +852,24 @@ mod tier_tests {
             assert_eq!(c.price(&o).basis, "unknown_model");
             assert!(c.price(&o).cost_nanos.is_none());
         }
+    }
+
+    /// Meta bills a Muse Ember request of more than 200,000 input tokens, cached ones
+    /// included, at three times the rates, in full.
+    #[test]
+    fn ember_costs_three_times_as_much_past_200k_input_tokens_on_the_rate_card() {
+        let c = Catalogue::provider_fixture();
+        let mut o = event("meta", "muse-ember-1.0");
+        o.service_tier = Some("standard".into());
+        o.tokens.cache_write = Some(0);
+        o.tokens.write_5m = None;
+        o.tokens.write_1h = None;
+        o.tokens.output = Some(431);
+        (o.tokens.input, o.tokens.cache_read) = (Some(50_000), Some(150_000));
+        assert_eq!(c.price(&o).cost_nanos, Some(50_000 * 100 + 150_000 * 4 + 431 * 500));
+        assert!(c.price(&o).assumptions.is_empty());
+        o.tokens.cache_read = Some(150_001);
+        assert_eq!(c.price(&o).cost_nanos, Some(50_000 * 300 + 150_001 * 12 + 431 * 1500));
     }
 
     #[test]
@@ -972,6 +990,77 @@ mod tier_tests {
         assert_eq!(c.price(&o).cost_nanos, Some(100_000_000));
         o.actual_model = Some("claude-sonnet-5".into());
         assert_eq!(c.price(&o).cost_nanos, Some(200_000_000));
+    }
+    #[test]
+    fn fable_and_mythos_5_2_cost_less_than_5_1_and_fast_doubles_them() {
+        // 1,000 input, 200 cache reads, 50 five-minute and 50 one-hour writes, 100 output.
+        let provider = Catalogue::provider_fixture();
+        let t3 = Catalogue::load(None).unwrap();
+        let standard = 1000 * 8000 + 200 * 200 + 50 * 10_000 + 50 * 16_000 + 100 * 40_000;
+        // T3's flat calculation prices every cache write at the five-minute rate.
+        let t3_standard = 1000 * 8000 + 200 * 200 + 100 * 10_000 + 100 * 40_000;
+        for model in ["claude-fable-5-2", "claude-mythos-5-2"] {
+            let mut o = event("anthropic", model);
+            for (tier, cost, t3_cost) in [
+                ("standard", standard, t3_standard),
+                ("fast", standard * 2, t3_standard * 2),
+                ("batch", standard / 2, t3_standard),
+            ] {
+                o.service_tier = Some(tier.into());
+                assert_eq!(provider.price(&o).cost_nanos, Some(cost), "{model} {tier}");
+                let snapshot = t3.price(&o);
+                assert_eq!(snapshot.cost_nanos, Some(t3_cost), "{model} {tier}");
+                assert!(snapshot.assumptions.contains(&"published_provider_rate_fallback".into()), "{model}");
+                assert!(!snapshot.assumptions.contains(&"speed_rate_unavailable_standard_rate_used".into()));
+            }
+            o.inference_geo = Some("us".into());
+            o.service_tier = Some("standard".into());
+            assert_eq!(provider.price(&o).cost_nanos, Some(standard * 11 / 10), "{model}");
+        }
+        let mut o = event("anthropic", "claude-fable-5-1");
+        o.service_tier = Some("standard".into());
+        assert_eq!(
+            provider.price(&o).cost_nanos,
+            Some(1000 * 10_000 + 200 * 250 + 50 * 12_500 + 50 * 20_000 + 100 * 50_000)
+        );
+    }
+    #[test]
+    fn gpt_6_2_prices_and_ultrafast_triples_until_march_2027_then_goes_to_six_times() {
+        // 1,000 input, 200 cache reads, 100 thirty-minute writes, 100 output.
+        let provider = Catalogue::provider_fixture();
+        let t3 = Catalogue::load(None).unwrap();
+        for (model, input, read, write, output) in
+            [("gpt-6.2-astra", 8000, 400, 10_000, 40_000), ("gpt-6.2-sol", 2000, 100, 2500, 10_000)]
+        {
+            let standard = 1000 * input + 200 * read + 100 * write + 100 * output;
+            let mut o = event("openai", model);
+            for (tier, cost) in [("standard", standard), ("batch", standard / 2), ("fast", standard * 2)] {
+                o.service_tier = Some(tier.into());
+                assert_eq!(provider.price(&o).cost_nanos, Some(cost), "{model} {tier}");
+            }
+            // Flex is not offered for GPT-6.2.
+            o.service_tier = Some("flex".into());
+            assert_eq!(provider.price(&o).basis, "unsupported_service_tier", "{model}");
+            o.service_tier = Some("ultrafast".into());
+            for (day, times) in [("2026-11-18", 3), ("2027-02-28", 3), ("2027-03-01", 6)] {
+                o.event_at_ms = date_ms(day).unwrap();
+                assert_eq!(provider.price(&o).cost_nanos, Some(standard * times), "{model} {day}");
+                let snapshot = t3.price(&o);
+                assert_eq!(snapshot.cost_nanos, Some(standard * times), "{model} {day}");
+                assert!(snapshot.assumptions.contains(&"published_provider_rate_fallback".into()), "{model}");
+            }
+            // Past 272K input tokens, cached and written ones included, input and
+            // cache double and output is one and a half times.
+            o.service_tier = Some("standard".into());
+            o.tokens.input = Some(271_700);
+            assert_eq!(provider.price(&o).cost_nanos, Some(standard + 270_700 * input), "{model}");
+            o.tokens.input = Some(271_701);
+            assert_eq!(
+                provider.price(&o).cost_nanos,
+                Some(271_701 * input * 2 + 200 * read * 2 + 100 * write * 2 + 100 * output * 3 / 2),
+                "{model}"
+            );
+        }
     }
     #[test]
     fn haiku_threshold_prices_each_cache_ttl_and_includes_cached_input() {

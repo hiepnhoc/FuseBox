@@ -41,7 +41,7 @@ Provider sessions, routing assignments and prompt-cache keys have separate
 lifetimes. Saved routing assignments can survive restart. Session rotation does
 not itself rewrite a caller's `prompt_cache_key` or change derived cache-key
 scope. Cache reuse still depends on the provider, selected account and cache
-lifetime. See [coding sessions and prompt caching](../README.md#coding-sessions-and-prompt-caching).
+lifetime. See [coding sessions and prompt caching](routing.md#coding-sessions-and-prompt-caching).
 
 Routine access/refresh-token rotation keeps the account's sessions, connection
 pools and TLS resumption state. Codex refresh retains the explicitly selected
@@ -190,6 +190,17 @@ Generated requests add their other required compatibility betas and a request
 correlation ID when absent. Generated Claude profiles discard unrelated SDK
 runtime/helper headers while keeping caller beta flags and explicit safe
 extensions.
+
+Claude fast mode (`speed: "fast"`) is billed to usage credits only on a
+subscription. Without credits Anthropic refuses it with a 429 that reads like a
+spent account, so OAuth requests go at standard speed unless
+`claude-subscription-fast-mode: true`. The same applies on every account to
+models without fast mode (anything but Fable 5.2, Mythos 5.2, Opus 5.5, Opus 5 and, until
+2026-11-30, Opus 4.8). The
+`fast-mode` beta flag is kept, and the request log lists the change under
+`control_downgrades`. Pricing follows the speed Claude reports. Fusebox reads
+`anthropic-ratelimit-unified-reset` only for a subscription window, never for
+the `overage` claim (the monthly billing boundary), and caps it at a week.
 
 Codex recognizes supported CLI, Desktop and custom app-server attribution with
 validated release syntax and consistent fields. Native attribution can remain

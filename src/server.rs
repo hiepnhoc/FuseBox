@@ -5,8 +5,10 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::ws::WebSocketUpgrade;
-use axum::extract::{DefaultBodyLimit, Extension, FromRequest, FromRequestParts, Path, Query, Request, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::extract::{
+    DefaultBodyLimit, Extension, FromRequest, FromRequestParts, Path, Query, RawQuery, Request, State,
+};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -39,9 +41,11 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/codex/models.json", get(codex_models))
         .route("/v1beta/models", get(gemini_models))
         .route("/v1beta/models/{*rest}", post(gemini))
+        .route("/muse-code/{endpoint}", get(muse_code_read).post(muse_code_send))
         .layer(middleware::from_fn_with_state(app.clone(), request_body::decoded_body))
         .layer(middleware::from_fn_with_state(app.clone(), request_body::encoded_body))
         .layer(middleware::from_fn_with_state(app.clone(), client_auth))
+        .layer(middleware::from_fn_with_state(app.clone(), ending_at_shutdown))
         .layer(DefaultBodyLimit::max(request_body::MAX_BODY_SIZE))
         // Any origin, with no cookies or credentials. Headers a preflight asks for are
         // allowed by name: the `*` of `CorsLayer::permissive` doesn't cover `Authorization`.
@@ -116,19 +120,52 @@ impl ClientAuth {
     }
 }
 
-/// The credential a request carries, in the spellings clients use.
-fn provided_key(req: &Request) -> Option<String> {
-    let h = req.headers();
+/// What a client key starts with in the form Claude Code reads as a gateway's token: an
+/// unsigned JWT whose payload is `{"aud":"claude-gateway"}`, with the key where the
+/// signature goes. Claude Code never checks a signature; it reads the claim, and only
+/// then (or signed in to Claude itself) acts on the limit headers of a dry pool's 429.
+/// The dashboard offers a key in this form for Claude Code. It is the same key: the
+/// client, its limits and its sessions are those of the key behind the prefix.
+pub(crate) const GATEWAY_KEY_PREFIX: &str = "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJhdWQiOiJjbGF1ZGUtZ2F0ZXdheSJ9.";
+
+/// The credential a request's headers carry, as sent, in the spellings clients use.
+fn header_key(h: &HeaderMap) -> Option<String> {
     let get = |n: &str| h.get(n).and_then(|v| v.to_str().ok()).map(str::trim).map(String::from);
     get("authorization")
         .and_then(|v| v.strip_prefix("Bearer ").map(|s| s.trim().to_string()))
         .or_else(|| get("x-api-key"))
         .or_else(|| get("x-goog-api-key"))
-        .or_else(|| {
-            req.uri().query().and_then(|q| {
-                url::form_urlencoded::parse(q.as_bytes()).find(|(k, _)| k == "key").map(|(_, v)| v.into_owned())
-            })
+}
+
+/// The credential a request carries, in the spellings clients use.
+fn provided_key(req: &Request) -> Option<String> {
+    let key = header_key(req.headers()).or_else(|| {
+        req.uri().query().and_then(|q| {
+            url::form_urlencoded::parse(q.as_bytes()).find(|(k, _)| k == "key").map(|(_, v)| v.into_owned())
         })
+    })?;
+    Some(key.strip_prefix(GATEWAY_KEY_PREFIX).map(String::from).unwrap_or(key))
+}
+
+/// Whether the request's key came in the form Claude Code reads as a gateway's.
+pub(crate) fn key_in_gateway_form(headers: &HeaderMap) -> bool {
+    header_key(headers).is_some_and(|key| key.starts_with(GATEWAY_KEY_PREFIX))
+}
+
+/// A request still waiting for its answer when the time to finish runs out at shutdown
+/// ends here: dropping it records it, with what it used, before the usage database is
+/// saved. Left alone it would die with the process, unrecorded. Answers are not touched.
+async fn ending_at_shutdown(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
+    let format = format_for_path(req.uri().path());
+    tokio::select! {
+        response = next.run(req) => response,
+        _ = app.cutoff.cancelled() => {
+            let body = formats::error_body(format, 503, "Fusebox is restarting; try again");
+            let mut response = (StatusCode::SERVICE_UNAVAILABLE, axum::Json(body)).into_response();
+            response.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+            response
+        }
+    }
 }
 
 async fn client_auth(State(app): State<Arc<App>>, mut req: Request, next: Next) -> Response {
@@ -586,6 +623,33 @@ pub async fn playground(
     reply(Format::Chat, proxy::execute(app, call).await, false)
 }
 
+/// Muse Code's catalog and settings, from Meta (see [`crate::muse_code`]).
+async fn muse_code_read(
+    State(app): State<Arc<App>>,
+    Extension(auth): Extension<ClientAuth>,
+    Path(endpoint): Path<String>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+) -> Response {
+    let cfg = app.cfg();
+    let client = auth.named(&cfg);
+    crate::muse_code::relay(&app, client, Method::GET, &endpoint, query.as_deref(), &headers, Bytes::new()).await
+}
+
+/// Muse Code's web search, to Meta.
+async fn muse_code_send(
+    State(app): State<Arc<App>>,
+    Extension(auth): Extension<ClientAuth>,
+    Path(endpoint): Path<String>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let cfg = app.cfg();
+    let client = auth.named(&cfg);
+    crate::muse_code::relay(&app, client, Method::POST, &endpoint, query.as_deref(), &headers, body).await
+}
+
 async fn video_status(State(app): State<Arc<App>>, Path(id): Path<String>, headers: HeaderMap) -> Response {
     outcome(crate::media::video_status(app, headers, id).await)
 }
@@ -849,15 +913,19 @@ async fn codex_models(
 
 fn reply(_format: Format, r: Reply, json_array: bool) -> Response {
     match r {
-        Reply::Json(v) => axum::Json(v).into_response(),
+        Reply::Json(mut v) => {
+            let limit = proxy::take_limit_headers(&mut v);
+            with_headers(axum::Json(v).into_response(), limit)
+        }
         Reply::Error(status, mut v) => {
             let code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
             let wait = proxy::take_retry_after(&mut v);
+            let limit = proxy::take_limit_headers(&mut v);
             let mut resp = (code, axum::Json(v)).into_response();
             if let Some(wait) = wait {
                 resp.headers_mut().insert(header::RETRY_AFTER, wait.into());
             }
-            resp
+            with_headers(resp, limit)
         }
         Reply::Stream { frames, account } => {
             let (body, ctype) = if json_array {
@@ -876,6 +944,16 @@ fn reply(_format: Format, r: Reply, json_array: bool) -> Response {
             resp
         }
     }
+}
+
+/// The limit headers an answer carried in its body, set on the response.
+fn with_headers(mut resp: Response, limit: Vec<(String, String)>) -> Response {
+    for (name, value) in limit {
+        if let (Ok(name), Ok(value)) = (header::HeaderName::try_from(name), HeaderValue::try_from(value)) {
+            resp.headers_mut().insert(name, value);
+        }
+    }
+    resp
 }
 
 const KEEPALIVE: Duration = Duration::from_secs(15);
@@ -1078,6 +1156,62 @@ mod tests {
             let src = icon["src"].as_str().unwrap();
             let resp = router(app.clone()).oneshot(Request::get(src).body(Body::empty()).unwrap()).await.unwrap();
             assert_eq!(resp.status(), StatusCode::OK, "{src}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_key_in_the_form_claude_code_reads_as_a_gateways_is_the_same_key() {
+        use base64::Engine;
+        // What Claude Code looks for: three parts, the second a JSON object whose `aud` is
+        // `claude-gateway`. The key takes the third part's place.
+        let parts: Vec<&str> = GATEWAY_KEY_PREFIX.split('.').collect();
+        let decode = |part: &str| -> Value {
+            serde_json::from_slice(&base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(part).unwrap()).unwrap()
+        };
+        assert_eq!(parts.len(), 3);
+        assert_eq!(decode(parts[0]), json!({"alg": "none", "typ": "JWT"}));
+        assert_eq!(decode(parts[1]), json!({"aud": "claude-gateway"}));
+        assert_eq!(parts[2], "");
+        // The dashboard offers a key behind this same prefix.
+        assert!(include_str!("../ui/app.js").contains(&format!("const GATEWAY_KEY = '{GATEWAY_KEY_PREFIX}';")));
+
+        // However it is sent, the key behind the prefix is the one that counts: its
+        // client, limits and sessions are found by it.
+        let gateway = |key: &str| format!("{GATEWAY_KEY_PREFIX}{key}");
+        let sent = |name: &str, value: String| {
+            provided_key(&Request::get("/v1/models").header(name, value).body(Body::empty()).unwrap())
+        };
+        assert_eq!(sent("authorization", format!("Bearer {}", gateway("fbx_laptop"))).as_deref(), Some("fbx_laptop"));
+        assert_eq!(sent("x-api-key", gateway("fbx_laptop")).as_deref(), Some("fbx_laptop"));
+        assert_eq!(sent("authorization", "Bearer fbx_laptop".into()).as_deref(), Some("fbx_laptop"));
+        let query = format!("/v1/models?key={}", gateway("fbx_laptop"));
+        assert_eq!(provided_key(&Request::get(query).body(Body::empty()).unwrap()).as_deref(), Some("fbx_laptop"));
+
+        let cfg = crate::config::Config {
+            auth_dir: "/nonexistent".into(),
+            api_keys: vec!["shared-key".into()],
+            named_clients: vec![crate::config::NamedClient {
+                id: "laptop".into(),
+                label: "Laptop".into(),
+                key: "fbx_laptop".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let app = App::new(cfg, "/nonexistent/config.yaml".into());
+        let status = async |path: &str, key: String| {
+            let request = Request::get(path).header("authorization", format!("Bearer {key}"));
+            router(app.clone()).oneshot(request.body(Body::empty()).unwrap()).await.unwrap().status()
+        };
+        for path in ["/v1/models", "/v1/fusebox/status"] {
+            for key in ["fbx_laptop", "shared-key"] {
+                assert_eq!(status(path, key.into()).await, StatusCode::OK, "{path} {key}");
+                assert_eq!(status(path, gateway(key)).await, StatusCode::OK, "{path} {key} as a gateway's");
+            }
+            // The form opens nothing by itself, and a collector's key stays ingestion-only.
+            for key in ["", "fbx_other", "fbxc_collector"] {
+                assert_eq!(status(path, gateway(key)).await, StatusCode::UNAUTHORIZED, "{path} {key:?}");
+            }
         }
     }
 

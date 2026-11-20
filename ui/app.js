@@ -70,6 +70,7 @@ const S = {
   login: null, // { state, provider, url, callback, status, message }
   keyProvider: 'claude',
   snippet: store.get('snippet') || 'claude',
+  gatewayKey: store.get('gateway-key') === '1', // Claude Code's setup sends the key as a gateway's token
   setupModels: Object.create(null), setupContexts: Object.create(null),
   served: store.get('served') === '1', // this browser has seen Fusebox serve a request
   private: store.get('private') === '1', // hide emails and keys
@@ -587,11 +588,12 @@ function onRequest(log) {
     o.series = o.series.filter((bucket) => bucket.minute >= cutoff);
     let b = o.series.find((bucket) => bucket.minute === minute);
     if (!b && minute >= cutoff) {
-      o.series.push((b = { minute, requests: 0, failed: 0, cancelled: 0, usage_missing: 0, usage_partial: 0, tokens: 0, input_tokens: 0, output_tokens: 0, cache_tokens: 0 }));
+      o.series.push((b = { minute, requests: 0, failed: 0, cancelled: 0, usage_missing: 0, usage_partial: 0, tokens: 0, input_tokens: 0, output_tokens: 0, cache_tokens: 0, timed_output: 0, stream_ms: 0, speeds: [] }));
       o.series.sort((a, b) => a.minute - b.minute);
     }
     if (b) {
       addRequestCounters(b, log);
+      addSpeed(b, log);
       b.tokens += log.input_tokens + log.output_tokens + log.cache_tokens;
     }
   }
@@ -682,9 +684,35 @@ function aggregateTokensHTML(c, field) {
 
 function seriesCounters(series) {
   return series.reduce((sum, b) => {
-    for (const field of ['requests', 'failed', 'cancelled', 'usage_missing', 'usage_partial', 'input_tokens', 'output_tokens', 'cache_tokens']) sum[field] = (sum[field] || 0) + (b[field] || 0);
+    for (const field of ['requests', 'failed', 'cancelled', 'usage_missing', 'usage_partial', 'input_tokens', 'output_tokens', 'cache_tokens', 'timed_output', 'stream_ms']) sum[field] = (sum[field] || 0) + (b[field] || 0);
+    for (const m of b.speeds || []) {
+      const key = `${m.model}\u0000${m.speed}`, t = (sum.speeds ||= new Map()).get(key) || { model: m.model, speed: m.speed, output: 0, stream_ms: 0 };
+      t.output += m.output; t.stream_ms += m.stream_ms;
+      sum.speeds.set(key, t);
+    }
     return sum;
   }, {});
+}
+
+// A request whose output speed is measurable adds its output and streaming time to its minute.
+function addSpeed(b, log) {
+  if (!log.stream_ms) return;
+  b.timed_output = (b.timed_output || 0) + (log.output_tokens || 0);
+  b.stream_ms = (b.stream_ms || 0) + log.stream_ms;
+  const speed = log.speed || 'standard', m = (b.speeds ||= []).find((x) => x.model === log.model && x.speed === speed);
+  if (m) { m.output += log.output_tokens || 0; m.stream_ms += log.stream_ms; }
+  else b.speeds.push({ model: log.model, speed, output: log.output_tokens || 0, stream_ms: log.stream_ms });
+}
+
+const tokRate = (output, ms) => (ms > 0 ? Math.round(output * 1000 / ms) : null);
+// Output tokens a second over the hour, with the busiest models in its hover.
+function speedFigureHTML(c) {
+  const rate = tokRate(c.timed_output || 0, c.stream_ms || 0);
+  if (rate == null) return '<span class="fig-speed" title="No call in the last hour streamed long enough to time">—</span>';
+  const models = [...(c.speeds?.values() || [])].sort((a, b) => b.output - a.output);
+  const rows = models.slice(0, 5).map((m) => `<span><span class="mono">${esc(m.model)}</span>${m.speed !== 'standard' ? `<span class="fig-tag">${m.speed === 'fast' ? 'Fast' : 'Ultrafast'}</span>` : ''}<b>${fmt(tokRate(m.output, m.stream_ms))} tok/s</b></span>`).join('');
+  const more = models.length > 5 ? `<span class="dim">${plural(models.length - 5, 'more model')} on the Usage page</span>` : '<span class="dim">Busiest models first · by model on the Usage page</span>';
+  return `<a class="fig-speed" href="#/usage" aria-label="${esc(`${fmt(rate)} output tokens a second in the last hour; by model on the Usage page`)}">${fmt(rate)}<small>tok/s</small><span class="fig-tip" aria-hidden="true"><b>Output speed · last 60 min</b>${rows}${more}</span></a>`;
 }
 
 function usageStats(c) {
@@ -1004,13 +1032,15 @@ const noShortNote = (a) => (noShortLimit(a) ? ' · no 5h limit' : '')
 const windowLabel = (w, short) => (w && w.name === 'month' ? 'MO' : w && !['week', 'day'].includes(w.name) ? w.name.toUpperCase() : short ? '5H' : w && w.name === 'day' ? 'DAY' : 'WK');
 const windowTitle = (w) => (/^\d+h$/.test(w.name) ? `${w.name.replace('h', '')}-hour` : w.name === 'day' ? 'Daily' : w.name === 'month' ? 'Monthly' : w.name.startsWith('week') ? (w.name === 'week' ? 'Weekly' : `Weekly · ${w.name.slice(5)}`) : w.name);
 
-// A window's length from its name ("5h", "day", "week"), in seconds.
+// A window's length from its name ("5h", "day", "week"), in seconds. A model's window
+// ("week fable") is as long as its first word says, as in src/attribution.rs.
 function windowSeconds(w) {
-  const h = /^(\d+)h$/.exec(w?.name || '');
+  const name = String(w?.name || '').split(' ')[0];
+  const h = /^(\d+)h$/.exec(name);
   if (h) return Number(h[1]) * 3600;
-  const other = /^(\d+)([dms])$/.exec(w?.name || '');
+  const other = /^(\d+)([dms])$/.exec(name);
   if (other) return Number(other[1]) * ({ d: 86400, m: 60, s: 1 }[other[2]]);
-  return { day: 86400, week: 7 * 86400, month: 30 * 86400 }[w?.name] || null;
+  return { day: 86400, week: 7 * 86400, month: 30 * 86400 }[name] || null;
 }
 
 // How far through its window we are, 0 to 1, when the window says when it resets.
@@ -1072,6 +1102,28 @@ function meterRowHTML(a, short) {
 }
 const meterRowsHTML = (a) => `${noShortLimit(a) ? '' : meterRowHTML(a, true)}${meterRowHTML(a, false)}`;
 const metersHTML = (a) => `<div class="meters">${!a.quota?.windows?.length && a.quota?.limits?.length ? quotaLimitsHTML(a, true) : meterRowsHTML(a)}</div>`;
+
+// On the overview, a window limited to one model (Claude's Fable weekly) is a child of its
+// account's or pool's rows, "↳ Fable", and takes its state colour as a whole when it runs
+// low. A wide list gives it a line of its own, its label under the name and its meter
+// under WK; on a phone it follows WK in the meters.
+function childRowHTML(model, cells, cls, wide) {
+  const label = `<span class="sub-label"><span aria-hidden="true">↳ </span>${esc(cap(model))}</span>`;
+  const level = cls ? ` data-level="${cls}"` : '';
+  return wide
+    ? `<div class="subline"${level}><span class="c-idx"></span>${label}<div class="meters"><div class="mrow"><span class="capsm"></span>${cells}</div></div></div>`
+    : `<div class="mrow sub-row"${level}>${label}${cells}</div>`;
+}
+
+// An account's model windows as child rows, each drawn as its own rows are.
+function scopedRowsHTML(a, wide) {
+  return scopedWindows(a).map((w) => {
+    const title = scopedTitle(w);
+    const tip = w.resets_at ? ` title="${esc(title)} window resets ${esc(fullResetTime(w.resets_at))}"` : '';
+    const cells = `${segsHTML(w, `${title} window`)}${pctHTML(w)}<span class="rst"${tip}>${w.resets_at ? `↺ ${liveLeft(w.resets_at, true)}` : ''}</span>`;
+    return childRowHTML(w.model, cells, quotaOf(w)?.cls, wide);
+  }).join('');
+}
 
 function miniMetersHTML(a) {
   if (!a.quota?.windows?.length && a.quota?.limits?.length) return quotaLimitsHTML(a, true);
@@ -1314,6 +1366,7 @@ function figuresHTML() {
     ['Cancelled', fmt(c.cancelled || 0)],
     ['Tokens in', aggregateTokensHTML(c, 'input_tokens')],
     ['Tokens out', aggregateTokensHTML(c, 'output_tokens')],
+    ['Output speed', speedFigureHTML(c)],
     ['Cached', aggregateTokensHTML(c, 'cache_tokens')],
     ['In flight', fmt(o.active)],
     ...usageStats(c).map(([v, k]) => [k, v]),
@@ -1411,17 +1464,19 @@ function ovSubsHTML() {
   }
   const subs = list.filter(metered);
   if (!subs.length) return '';
+  // On a phone a model's child row ("↳ Fable") widens every label, so the meters stay in one column.
+  const scoped = subs.some((a) => scopedWindows(a).length) ? ' scoped' : '';
   if (mob()) {
     const items = subs.map((a) => {
       const st = acctState(a);
       return `<div class="item click" data-open="${esc(a.id)}">
         <div class="item-top">${acctLogo(a, 18)}<div class="cell2"><button class="name-btn" type="button" data-act="open-acc" data-id="${esc(a.id)}">${esc(acctLabel(a))}</button><span>${esc(provName(a))} · ${esc(planName(a) || authName(a))}${esc(noShortNote(a))}</span></div>${statusHTML(a, 7)}</div>
-        <div class="meters indent">${meterRowsHTML(a)}</div>
+        <div class="meters indent">${meterRowsHTML(a)}${scopedRowsHTML(a, false)}</div>
         <div class="metaline indent">${st.cls === 'cooling' ? `<span class="fg2">${esc(modelScope(st.model))} · ${st.resetUnknown ? 'Reset time unknown' : `back ${esc(when(st.until))}`}</span>` : ''}${bankedLineHTML(a)}${renewalLineHTML(a)}<span>${fmt(a.counters.requests)} requests · <span data-now="${esc(a.id)}" data-inline>${nowHTML(a, true)}</span></span></div>
       </div>`;
     }).join('');
     return `<div class="sec-head"><div class="stack"><h2 class="h-sec">Subscriptions</h2><span class="meta" data-subs-meta="short">${esc(subsMeta(true))}</span></div>${quotaControlsHTML(true, false)}</div>
-      <div class="card stack-list">${items}</div>`;
+      <div class="card stack-list${scoped}">${items}</div>`;
   }
   const rows = subs.map((a, i) => {
     const st = acctState(a);
@@ -1432,6 +1487,7 @@ function ovSubsHTML() {
       <div class="c-status">${statusHTML(a)}${st.cls === 'cooling' ? `<span class="subs-line">${esc(modelScope(st.model))} · ${st.resetUnknown ? 'Reset time unknown' : `back ${esc(when(st.until))}`}</span>` : ''}${bankedLineHTML(a)}${renewalLineHTML(a)}</div>
       <span class="c-req r">${fmt(a.counters.requests)}</span>
       <div class="c-last c-now" data-now="${esc(a.id)}">${nowHTML(a)}</div>
+      ${scopedRowsHTML(a, true)}
     </div>`;
   }).join('');
   return `<div class="sec-head"><h2 class="h-sec">Subscriptions</h2><span class="meta" data-subs-meta>${esc(subsMeta())}</span><span class="grow"></span>${quotaControlsHTML()}</div>
@@ -1454,12 +1510,29 @@ function planCounts(list) {
 }
 
 // Server forecasts for each provider with several subscriptions; quota and resets
-// are weighted consistently in src/pools.rs and src/outlook.rs.
+// are weighted consistently in src/pools.rs and src/outlook.rs. A provider's weeks
+// limited to one model (Claude's Fable) come along as `scoped`, drawn under its own.
 function weeklyPools() {
-  return ((S.overview && S.overview.pools) || []).filter((p) => p.window === 'week' && !p.model).map((p) => {
+  const all = (S.overview && S.overview.pools) || [];
+  return all.filter((p) => p.window === 'week' && !p.model).map((p) => {
     const list = (p.account_ids || []).map(accountById).filter(Boolean);
-    return list.length ? { ...p, account: list[0], plans: planCounts(list) } : null;
+    const scoped = all.filter((m) => m.provider === p.provider && m.model && String(m.window).split(' ')[0] === 'week')
+      .sort((x, y) => String(x.model).localeCompare(String(y.model)));
+    return list.length ? { ...p, account: list[0], plans: planCounts(list), scoped } : null;
   }).filter(Boolean);
+}
+
+// A pooled window's first renewal, from its members' own readings: the forecast that
+// names the weekly one leaves model windows out.
+function poolNextReset(p) {
+  const now = Date.now();
+  let next = null;
+  for (const a of (p.account_ids || []).map(accountById).filter(Boolean)) {
+    const w = (a.quota?.windows || []).find((x) => x.name === p.window && (x.model || null) === (p.model || null));
+    const at = Date.parse(w?.resets_at);
+    if (at > now && !(Date.parse(next) <= at)) next = w.resets_at;
+  }
+  return next;
 }
 
 // The status beside the bar comes from this forecast; the bar itself is current quota.
@@ -1488,14 +1561,28 @@ function poolStatus(p) {
   return { text: 'Forecast unavailable', cls: '' };
 }
 
-// As an account's weekly row: the current quota in the selected mode with the even-pace
-// mark and the next account's reset.
-function poolMeterHTML(p) {
-  const o = p.outlook || {};
-  const q = poolQuota(p);
+// A pooled window as an account's row: the current quota in the selected mode with the
+// even-pace mark and the next account's reset.
+function poolCellsHTML(p, w, what, resetsAt, resetText) {
+  const q = poolQuota(w);
   const pct = q ? `<span class="pct ${q.cls}">${esc(quotaPercent(q[S.quotaDisplay]))}</span>` : '<span class="pct dim" title="Quota not reported">–</span>';
-  const reset = o.next_reset_at ? `<span class="rst" title="${esc(`Next account resets ${fullResetTime(o.next_reset_at)}`)}">↺ ${liveLeft(o.next_reset_at, true)}</span>` : '<span class="rst"></span>';
-  return `<div class="meters"><div class="mrow"><span class="capsm">WK</span>${meterHTML(q, q && p.pace, `${provName(p.account)} combined weekly`)}${pct}${reset}</div></div>`;
+  const reset = resetsAt ? `<span class="rst" title="${esc(`${resetText} ${fullResetTime(resetsAt)}`)}">↺ ${liveLeft(resetsAt, true)}</span>` : '<span class="rst"></span>';
+  return `${meterHTML(q, q && w.pace, `${provName(p.account)} combined ${what}`)}${pct}${reset}`;
+}
+
+// The provider's model weeks (Fable) as child rows of its combined week.
+function poolChildRowsHTML(p, wide) {
+  return (p.scoped || []).map((m) => {
+    const name = cap(m.model);
+    return childRowHTML(m.model, poolCellsHTML(p, m, `${name} weekly`, poolNextReset(m), `Next account’s ${name} weekly limit resets`), poolQuota(m)?.cls, wide);
+  }).join('');
+}
+
+// The combined week's meter; on a phone its model weeks follow inside it, while a wide
+// row gives them lines of their own.
+function poolMeterHTML(p, wide = false) {
+  const week = `<div class="mrow"><span class="capsm">WK</span>${poolCellsHTML(p, p, 'weekly', p.outlook?.next_reset_at, 'Next account resets')}</div>`;
+  return `<div class="meters">${week}${wide ? '' : poolChildRowsHTML(p, false)}</div>`;
 }
 
 function poolStatusHTML(p) {
@@ -1541,18 +1628,20 @@ function ovPoolHTML() {
   if (!pools.length) return '';
   const note = pools.some((p) => p.priced) ? ` title="${esc(PLAN_WEIGHT_NOTE)}"` : '';
   const heading = `<div class="sec-head"><h2 class="h-sec">Combined weekly quota</h2><span class="meta"${note}>${esc(poolBasis(pools))}</span></div>`;
+  const scoped = pools.some((p) => p.scoped.length) ? ' scoped' : '';
   if (mob()) {
     const items = pools.map((p) => `<div class="item">
         <div class="item-top">${acctLogo(p.account, 18)}<div class="cell2"><span>${esc(provName(p.account))}</span><span>${esc(poolCount(p))}</span></div></div>
         <div class="indent">${poolMeterHTML(p)}<div class="c-status">${poolStatusHTML(p)}</div></div>
       </div>`).join('');
-    return `${heading}<div class="card stack-list pool">${items}</div>`;
+    return `${heading}<div class="card stack-list pool${scoped}">${items}</div>`;
   }
   const rows = pools.map((p) => `<div class="tr">
       <span class="c-idx"></span>
       <div class="who">${acctLogo(p.account)}<div class="cell2"><span class="pool-name">${esc(provName(p.account))}</span><span class="sub">${esc(poolCount(p))}</span></div></div>
-      ${poolMeterHTML(p)}
+      ${poolMeterHTML(p, true)}
       <div class="c-status">${poolStatusHTML(p)}</div>
+      ${poolChildRowsHTML(p, true)}
     </div>`).join('');
   return `${heading}<div class="card table subs pool">${rows}</div>`;
 }
@@ -1596,6 +1685,12 @@ function modelCapabilitiesText(model) {
     c.input_modalities ? c.input_modalities.includes('image') ? 'Image input supported' : 'Image input not supported' : 'Image support unknown',
     c.tool_calling == null ? '' : c.tool_calling ? 'Tool calls supported' : 'Tool calls not supported'].filter(Boolean).join(' · ');
 }
+
+// What a client key starts with in the form Claude Code reads as a gateway's token: an
+// unsigned JWT whose payload is {"aud":"claude-gateway"}, with the key where the
+// signature goes. Only for such a token does Claude Code act on the limit headers of a
+// 429 from a pool that has run dry. Fusebox takes the key behind it as the key itself.
+const GATEWAY_KEY = 'eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJhdWQiOiJjbGF1ZGUtZ2F0ZXdheSJ9.';
 
 // A copyable/downloadable configuration for the selected public model ID. Known
 // provider metadata is kept; unknown limits are omitted rather than guessed.
@@ -1644,8 +1739,13 @@ function snippet(kind, key = null, modelId = null) {
       return result(`from openai import OpenAI\n\nclient = OpenAI(base_url=${q(`${origin}/v1`)}, api_key=${q(token)})\nreply = client.chat.completions.create(\n    model=${q(id)},\n    messages=[{"role": "user", "content": "Hello"}],\n)\n`, 'fusebox-example.py', `Fusebox translates the selected model into the client’s API format.${keyed ? '' : ' No key is required, so any value works.'}`);
     case 'curl':
       return result(`curl ${sh(`${origin}/v1/chat/completions`)} \\\n  -H ${sh(`Authorization: Bearer ${token}`)} \\\n  -H 'Content-Type: application/json' \\\n  -d ${sh(q({ model: id, messages: [{ role: 'user', content: 'Hello' }] }))}\n`, 'fusebox-curl.sh', 'Also available: /v1/messages, /v1/responses (HTTP and websocket) and /v1beta/models.');
-    default:
-      return result(`export ANTHROPIC_BASE_URL=${sh(origin)}\nexport ANTHROPIC_AUTH_TOKEN=${sh(token)}\nexport ANTHROPIC_MODEL=${sh(id)}\nclaude\n`, 'fusebox-claude.sh', 'The selected model ID is sent to Fusebox. Fusebox translates when the model uses another provider’s API.');
+    default: {
+      // A key with a dot can't take the gateway form: its token would have four parts.
+      const gateway = token.includes('.') ? null : !!S.gatewayKey;
+      return { gateway, ...result(`export ANTHROPIC_BASE_URL=${sh(origin)}\nexport ANTHROPIC_AUTH_TOKEN=${sh(gateway ? GATEWAY_KEY + token : token)}\nexport ANTHROPIC_MODEL=${sh(id)}\nclaude\n`, 'fusebox-claude.sh', gateway
+        ? 'Claude Code reads this form of the key as a gateway’s. When the Claude accounts are out of quota, it then names the limit and when it resets, as it does for its own plans. It sends one small extra request at start.'
+        : 'The selected model ID is sent to Fusebox. Fusebox translates when the model uses another provider’s API.') };
+    }
   }
 }
 
@@ -1708,7 +1808,8 @@ function setupHTML(key = null, uid = '') {
       ${selected ? `<button class="icon-btn copy" type="button" data-act="copy" data-text="${esc(sn.text)}" data-toast="Snippet copied" aria-label="Copy snippet" title="Copy snippet">${ICON.copy}</button>` : ''}
     </div>
     ${selected ? `<div class="setup-model"><label for="setup-model${uid}">Model</label><select id="setup-model${uid}" class="setup-model-select" data-setup-scope="${esc(scope)}">${models.map((m) => `<option value="${esc(m.id)}"${m.id === selected.id ? ' selected' : ''}>${esc(m.id)}</option>`).join('')}</select>
-      ${S.snippet === 'zed' && !selected.capabilities?.context_window ? `<label for="setup-context${uid}">Context tokens</label><input id="setup-context${uid}" class="setup-context" type="number" min="1" step="1" data-model="${esc(selected.id)}" value="${esc(S.setupContexts[selected.id] || '')}" placeholder="Provider’s documented limit">` : ''}</div>
+      ${S.snippet === 'zed' && !selected.capabilities?.context_window ? `<label for="setup-context${uid}">Context tokens</label><input id="setup-context${uid}" class="setup-context" type="number" min="1" step="1" data-model="${esc(selected.id)}" value="${esc(S.setupContexts[selected.id] || '')}" placeholder="Provider’s documented limit">` : ''}
+      ${sn.gateway == null ? '' : `<button class="btn sm toggle-btn" type="button" data-act="setup-gateway" role="switch" aria-checked="${sn.gateway}" title="Send the key in the form Claude Code reads as a gateway’s, so it shows a used-up limit and its reset"><span class="switch sm" aria-hidden="true" ${sn.gateway ? 'data-on="true"' : ''}></span>Limits in Claude Code</button>`}</div>
       <p class="note setup-capabilities">${esc(modelCapabilitiesText(selected))}</p>
       <pre class="code">${sn.html}</pre>
       <div class="setup-footer"><p class="note">${esc(sn.note)}</p>${sn.filename ? `<button class="btn sm" type="button" data-act="download-setup" data-filename="${esc(sn.filename)}" data-text="${esc(sn.text)}">Download file</button>` : ''}</div>`
@@ -1842,6 +1943,7 @@ function cancellationText(r) {
     downstream_write_error: 'Connection error while sending the response to the client.',
     downstream_read_error: 'Connection error while reading from the client.',
     downstream_queue_limit: 'Connection ended because the pending request limit was reached.',
+    server_shutdown: 'Fusebox stopped or restarted before the answer was complete.',
   }[r.failure_kind] || 'Connection ended before completion.';
 }
 
@@ -3269,6 +3371,14 @@ function cachePolicyHTML(r) {
   return `<div class="why-text"><span class="label">Prompt cache</span>${reported}${policy}</div>`;
 }
 
+// Controls Fusebox took off a request before sending it (`control_downgrades`).
+const DROPPED_CONTROL = {
+  speed_fast_subscription: 'Fast mode: sent at standard speed (subscription without fast mode)',
+  speed_fast_unsupported_model: 'Fast mode: sent at standard speed (model has no fast mode)',
+  service_tier_not_enabled: 'Service tier', verbosity_unsupported: 'Verbosity', prefill_unsupported: 'Assistant prefill',
+};
+const droppedText = (r) => (r.control_downgrades || []).map((d) => DROPPED_CONTROL[d] || d).join(' · ');
+
 function reqItemHTML(r) {
   const open = S.openReq === r.id;
   const err = errLineText(r);
@@ -3288,6 +3398,7 @@ function reqItemHTML(r) {
         <div><span>Session</span><span class="mono" title="${esc(r.session_id || '')}">${esc(r.session_id ? r.session_id.slice(0, 8) : 'none')}</span></div>
         ${r.source ? `<div><span>Source</span><span class="mono">${esc(sourceText(r.source))}</span></div>` : ''}
         ${r.key_label ? `<div><span>Key</span><span>${esc(keyText(r.key_label))}</span></div>` : ''}
+        ${droppedText(r) ? `<div><span>Dropped</span><span>${esc(droppedText(r))}</span></div>` : ''}
         <div class="why-ft"><span>Latency</span><span class="mono">${ms(r.ttft_ms)} to first token</span></div>
         <div class="why-tok"><span>Tokens</span><span class="mono">${requestTokensHTML(r)}</span></div>
       </div>
@@ -3313,6 +3424,7 @@ function reqMobileHTML(r) {
     ${open ? `<div class="m-why"><p>${esc(whySentence(r))}</p><span class="meta" style="font-size:12px">${esc(client)} · <span class="mono">${esc(endpoint)}</span></span>
       ${r.source || r.key_label ? `<span class="meta" style="font-size:12px">${r.source ? `From <span class="mono">${esc(sourceText(r.source))}</span>` : ''}${r.source && r.key_label ? ' · ' : ''}${r.key_label ? `key ${esc(keyText(r.key_label))}` : ''}</span>` : ''}
       <span class="meta" style="font-size:12px">First token ${ms(r.ttft_ms)} · ${requestTokensHTML(r)}</span>
+      ${droppedText(r) ? `<span class="meta" style="font-size:12px">Dropped: ${esc(droppedText(r))}</span>` : ''}
       ${cachePolicyHTML(r)}
       <div class="acts">${acct ? `<button class="btn" type="button" data-act="open-acc" data-id="${esc(acct.id)}">Open account</button>` : ''}${r.session_id ? `<button class="btn" type="button" data-act="filter-session" data-id="${esc(r.session_id)}">Session ${esc(r.session_id.slice(0, 8))}</button>` : ''}</div></div>` : ''}
   </div>`;
@@ -4196,6 +4308,14 @@ document.addEventListener('click', (e) => {
       S.snippet = id;
       store.set('snippet', id);
       return refreshSetups();
+    case 'setup-gateway': {
+      const setup = el.closest('[data-setup]');
+      S.gatewayKey = !S.gatewayKey;
+      store.set('gateway-key', S.gatewayKey ? '1' : '0');
+      refreshSetups();
+      setup?.querySelector('[data-act="setup-gateway"]')?.focus();
+      return;
+    }
     case 'start-login':
       if (S.panel === el.dataset.provider && S.login && S.login.status === 'pending') return;
       return startLogin(el.dataset.provider);

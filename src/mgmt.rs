@@ -75,7 +75,7 @@ fn settle(app: &Arc<App>, state: &str, result: &Result<String>) {
 }
 
 pub async fn start_login_with(app: &Arc<App>, provider: Provider, opts: LoginOpts) -> Result<(String, Login)> {
-    let state = oauth::random_state();
+    let state = oauth::random_state(provider);
     match provider {
         Provider::Claude | Provider::Codex | Provider::Antigravity => {
             let pkce = oauth::pkce();
