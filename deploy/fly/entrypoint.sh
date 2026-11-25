@@ -7,8 +7,10 @@
 #   FUSEBOX_CLIENT_KEYS      "desktop=<key>,laptop=<key>": one named client each
 #                            (required on first boot; without clients anyone who
 #                            reaches the URL could use the accounts)
-#   FUSEBOX_TRUSTED_PROXIES  comma-separated ranges whose X-Forwarded-For is
-#                            believed. Default: Fly's private networks.
+#   FUSEBOX_TRUSTED_PROXIES  comma-separated addresses and ranges to look past in
+#                            X-Forwarded-For. deploy.sh sets Fly's private
+#                            networks plus the app's own public addresses, which
+#                            Fly's proxy appends after the real client.
 set -eu
 
 DATA="${FUSEBOX_DATA:-/data}"
@@ -56,8 +58,8 @@ write_config() {
     echo 'port: 8317'
     echo "auth-dir: \"$DATA/auths\""
     echo "management-key: \"$FUSEBOX_MANAGEMENT_KEY\""
-    # Fly's proxy reaches the machine over its private network and names the
-    # real client in X-Forwarded-For.
+    # Fly's proxy reaches the machine over its private network and sends
+    # X-Forwarded-For as "client, app's public address".
     echo 'trusted-proxies:'
     echo "${FUSEBOX_TRUSTED_PROXIES:-172.16.0.0/12,fdaa::/16}" | tr ',' '\n' | while IFS= read -r range; do
       [ -z "$range" ] || echo "  - \"$range\""

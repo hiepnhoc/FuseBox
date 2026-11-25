@@ -82,9 +82,11 @@ vào `deploy/fly/.keys-<app>.txt`. File này bị git bỏ qua, giữ riêng.
    Claude Code: `ANTHROPIC_BASE_URL=https://<app>.fly.dev` và
    `ANTHROPIC_AUTH_TOKEN=<client key>`.
 
-3. Kiểm tra một lần ở trang Requests của dashboard: cột địa chỉ phải hiện IP
-   thật của máy bạn. Nếu hiện một IP `172.x` của Fly thì sửa `trusted-proxies`
-   trong Config cho khớp với địa chỉ đó.
+3. Trang Requests của dashboard phải hiện IP thật của máy bạn. `deploy.sh` đã
+   đưa địa chỉ công khai của app vào `trusted-proxies` cho việc này; nếu sau
+   này cấp IP mới cho app (`fly ips allocate-...`) thì thêm IP đó vào
+   `trusted-proxies` trong Config, không thì mọi request sẽ hiện chung một
+   địa chỉ của Fly.
 
 4. Không cần Fusebox local nữa thì gỡ service trên từng máy:
    `install.ps1 -Uninstall` hoặc `bash install/install.sh --uninstall`.

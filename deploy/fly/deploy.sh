@@ -55,6 +55,20 @@ else
   "$FLY" volumes create "$VOLUME" -a "$APP" -r "$REGION" -s 1 --yes
 fi
 
+# ------------------------------------------------------------------- ips ----
+# Allocated before the first boot so the config can name them: Fly's proxy
+# appends the app's own public address to X-Forwarded-For, and Fusebox only
+# looks past addresses it trusts to find the real client.
+# The Free plan has no dedicated IPv4; a shared one (free) is enough for HTTPS.
+if ! "$FLY" ips list -a "$APP" 2>/dev/null | grep -q -i 'v4'; then
+  "$FLY" ips allocate-v4 --shared -a "$APP" >/dev/null 2>&1 || warn "could not allocate a shared IPv4; run: $FLY ips allocate-v4 --shared -a $APP"
+fi
+if ! "$FLY" ips list -a "$APP" 2>/dev/null | grep -q -i 'v6'; then
+  "$FLY" ips allocate-v6 -a "$APP" >/dev/null 2>&1 || true
+fi
+APP_IPS="$("$FLY" ips list -a "$APP" --json 2>/dev/null | grep -o '"Address": *"[^"]*"' | cut -d'"' -f4 | tr '\n' ',' | sed 's/,$//')"
+TRUSTED="172.16.0.0/12,fdaa::/16${APP_IPS:+,$APP_IPS}"
+
 # --------------------------------------------------------------- secrets ----
 # The keys only seed config.yaml on the first boot. They are written to a local
 # file (ignored by git) rather than printed, so they stay out of the terminal log.
@@ -80,7 +94,7 @@ else
     echo "client $name (FUSEBOX_KEY on that machine): $key" >> "$KEYS_FILE"
   done
   "$FLY" secrets set -a "$APP" --stage \
-    "FUSEBOX_MANAGEMENT_KEY=$MGMT" "FUSEBOX_CLIENT_KEYS=$PAIRS" >/dev/null
+    "FUSEBOX_MANAGEMENT_KEY=$MGMT" "FUSEBOX_CLIENT_KEYS=$PAIRS"     "FUSEBOX_TRUSTED_PROXIES=$TRUSTED" >/dev/null
   say "Keys saved to $KEYS_FILE"
 fi
 
@@ -89,14 +103,6 @@ say "Deploying (release: $VERSION, region: $REGION)"
 "$FLY" deploy "$HERE" -a "$APP" -c "$HERE/fly.toml" \
   --primary-region "$REGION" --ha=false --no-cache \
   --build-arg "FUSEBOX_VERSION=$VERSION"
-
-# The Free plan has no dedicated IPv4; a shared one (free) is enough for HTTPS.
-if ! "$FLY" ips list -a "$APP" 2>/dev/null | grep -q -i 'v4'; then
-  "$FLY" ips allocate-v4 --shared -a "$APP" >/dev/null 2>&1 || warn "could not allocate a shared IPv4; run: $FLY ips allocate-v4 --shared -a $APP"
-fi
-if ! "$FLY" ips list -a "$APP" 2>/dev/null | grep -q -i 'v6'; then
-  "$FLY" ips allocate-v6 -a "$APP" >/dev/null 2>&1 || true
-fi
 
 URL="https://$APP.fly.dev"
 say "Waiting for $URL/healthz"
