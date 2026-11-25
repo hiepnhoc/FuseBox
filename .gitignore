@@ -15,3 +15,6 @@ __pycache__/
 /ios/build/
 /ios/DerivedData/
 *.xcuserstate
+
+# Fly.io deploy: generated dashboard and client keys
+/deploy/fly/.keys-*.txt

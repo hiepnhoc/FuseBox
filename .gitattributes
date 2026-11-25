@@ -5,3 +5,6 @@ tests/golden/** text eol=lf
 # Shell scripts must keep LF line endings even on Windows checkouts,
 # or bash on macOS/Linux fails on the carriage returns.
 *.sh text eol=lf
+
+# Built on a Linux builder from a Windows checkout: keep the multi-line RUN free of CRs.
+deploy/fly/Dockerfile text eol=lf
