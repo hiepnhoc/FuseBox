@@ -652,7 +652,15 @@ pub async fn poll(app: &App, acct: &Arc<Account>) -> anyhow::Result<()> {
                 .error_for_status()?
                 .json()
                 .await?;
-            readings::antigravity(&v)
+            let mut reading = readings::antigravity(&v);
+            // The tier is asked once per run: it changes only with a subscription.
+            if acct.state.lock().quota.plan.is_none()
+                && let Ok(Some((plan, name))) = crate::antigravity::fetch_tier(&http, acct).await
+            {
+                reading.plan = Some(plan);
+                reading.plan_name = Some(name);
+            }
+            reading
         }
         Provider::Kiro => {
             let Some((token, profile, region, machine)) = crate::kiro::account_creds(acct) else { return Ok(()) };

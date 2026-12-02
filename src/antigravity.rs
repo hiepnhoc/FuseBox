@@ -139,6 +139,33 @@ fn default_tier(v: &Value) -> String {
         .to_string()
 }
 
+/// The account's tier from `loadCodeAssist`, as (id, name to show): the paid tier
+/// ("Google AI Pro") when there is one, else the current tier. The free tier reads
+/// "Free" whatever Google calls it ("Antigravity Starter Quota").
+pub fn tier_of(v: &Value) -> Option<(String, String)> {
+    let named = |t: &Value| -> Option<(String, String)> {
+        let id = t["id"].as_str().map(str::trim).filter(|s| !s.is_empty())?;
+        let name = t["name"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(id);
+        Some((id.to_string(), if id == "free-tier" { "Free".into() } else { name.to_string() }))
+    };
+    named(&v["paidTier"]).or_else(|| named(&v["currentTier"]))
+}
+
+/// Asks Google which tier the account is on, as the Antigravity client does at start.
+pub async fn fetch_tier(http: &reqwest::Client, acct: &Account) -> Result<Option<(String, String)>> {
+    let resp = http
+        .post(format!("{}/v1internal:loadCodeAssist", base(acct, BASE_PROD)))
+        .bearer_auth(token(acct))
+        .header("user-agent", user_agent())
+        .header("accept", "*/*")
+        .json(&json!({ "metadata": { "ideType": "ANTIGRAVITY" } }))
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(crate::oauth::transport_error)?;
+    Ok(tier_of(&crate::oauth::read_json(resp).await?))
+}
+
 /// Finds (or provisions) the Cloud project behind an Antigravity account.
 pub async fn fetch_project(app: &App, http: &reqwest::Client, base: &str, token: &str) -> Result<String> {
     let resp = http
@@ -397,6 +424,21 @@ pub fn unwrap(v: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tier_shows_the_paid_plan_or_free() {
+        let pro = json!({"currentTier": {"id": "standard-tier", "name": "Gemini Code Assist"},
+                         "paidTier": {"id": "g1-pro-tier", "name": "Google AI Pro"}});
+        assert_eq!(tier_of(&pro), Some(("g1-pro-tier".into(), "Google AI Pro".into())));
+        let free = json!({"currentTier": {"id": "free-tier", "name": "Gemini Code Assist for individuals"}});
+        assert_eq!(tier_of(&free), Some(("free-tier".into(), "Free".into())));
+        let starter = json!({"currentTier": {"id": "free-tier"}, "paidTier": {"id": "free-tier", "name": "Antigravity Starter Quota"}});
+        assert_eq!(tier_of(&starter), Some(("free-tier".into(), "Free".into())));
+        let other =
+            json!({"currentTier": {"id": "standard-tier", "name": "Gemini Code Assist Standard"}, "paidTier": {}});
+        assert_eq!(tier_of(&other), Some(("standard-tier".into(), "Gemini Code Assist Standard".into())));
+        assert_eq!(tier_of(&json!({})), None);
+    }
 
     #[test]
     fn fallback_user_agent_matches_the_current_release() {
