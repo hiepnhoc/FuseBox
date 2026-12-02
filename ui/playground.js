@@ -14,7 +14,7 @@ const PLAY_SAMPLE = '{\n  "model": "claude-sonnet-5-5",\n  "max_tokens": 256,\n 
 
 function openPlay() {
   if (S.play) return closePlay();
-  S.play = { mode: 'send', model: S.models.find((m) => m.id.startsWith('claude-'))?.id || S.models[0]?.id || '', prompt: 'Say hello in one sentence.', out: '', error: '', meta: '', busy: false, abort: null,
+  S.play = { mode: 'send', model: S.models.find((m) => m.id.startsWith('claude-'))?.id || S.models[0]?.id || '', account: '', prompt: 'Say hello in one sentence.', out: '', error: '', meta: '', busy: false, abort: null,
     request: PLAY_SAMPLE, format: '', headers: '', client: '', inspected: null, inspectError: '' };
   patch('models-play', playHTML);
   for (const b of $$('[data-act="open-play"]')) b.setAttribute('aria-expanded', 'true');
@@ -47,7 +47,7 @@ function keepPlayDraft() {
   const P = S.play;
   const val = (sel) => $(sel)?.value;
   if (!P) return;
-  for (const [key, sel] of [['model', '#play-model'], ['prompt', '#play-prompt'], ['request', '#play-request'], ['format', '#play-format'], ['headers', '#play-headers'], ['client', '#play-client']]) {
+  for (const [key, sel] of [['model', '#play-model'], ['account', '#play-account'], ['prompt', '#play-prompt'], ['request', '#play-request'], ['format', '#play-format'], ['headers', '#play-headers'], ['client', '#play-client']]) {
     const v = val(sel);
     if (v != null) P[key] = v;
   }
@@ -63,16 +63,68 @@ function playHTML() {
 }
 
 function sendFormHTML(P) {
-  const ids = [...Object.keys(S.routes?.groups || {}), ...S.models.map((m) => m.id)];
   return `<form id="play-form" class="play-form">
-      <div class="field"><label for="play-model">Model</label><input id="play-model" list="play-models" value="${esc(P.model)}" required autocomplete="off" spellcheck="false" placeholder="claude-sonnet-5-5">
-        <datalist id="play-models">${ids.map((id) => `<option value="${esc(id)}">`).join('')}</datalist></div>
+      <div class="field"><label for="play-model">Model</label><select id="play-model" required>${playModelOptions(P.model)}</select>
+        <label for="play-account">Account</label><select id="play-account">${playAccountOptions(P)}</select></div>
       <div class="field"><label for="play-prompt">Prompt</label><textarea id="play-prompt" rows="3" required>${esc(P.prompt)}</textarea></div>
       <div class="play-actions"><button class="btn primary" type="submit"${P.busy ? ' disabled' : ''}>${P.busy ? 'Sending…' : 'Send'}</button>
         ${P.busy ? '<button class="btn ghost" type="button" data-act="stop-play">Stop</button>' : ''}
         <span class="meta" id="play-meta" role="status">${esc(P.meta || 'Shows on the Usage page as the client dashboard.')}</span></div>
     </form>
     <pre class="play-out${P.error ? ' err' : ''}" id="play-out"${P.out || P.error ? '' : ' hidden'}>${esc(P.error || P.out)}</pre>`;
+}
+
+// Every id a prompt can go to, as a real list: model groups first, then the models
+// by family (the part before the first dash). The current pick stays even when no
+// account lists it any more.
+function playModelOptions(picked) {
+  const opt = (id) => `<option value="${esc(id)}"${id === picked ? ' selected' : ''}>${esc(id)}</option>`;
+  const groups = Object.keys(S.routes?.groups || {});
+  const byFamily = new Map();
+  for (const { id } of S.models) {
+    const fam = id.split('-')[0];
+    if (!byFamily.has(fam)) byFamily.set(fam, []);
+    byFamily.get(fam).push(id);
+  }
+  const known = new Set([...groups, ...S.models.map((m) => m.id)]);
+  return [
+    picked && !known.has(picked) ? opt(picked) : '',
+    groups.length ? `<optgroup label="Model groups">${groups.map(opt).join('')}</optgroup>` : '',
+    ...[...byFamily].map(([fam, ids]) => `<optgroup label="${esc(fam)}">${ids.map(opt).join('')}</optgroup>`),
+  ].join('');
+}
+
+// The accounts that serve `model`, in route order; every enabled account when the
+// routes aren't loaded. Empty for a model group, which picks among its models.
+function playAccounts(model) {
+  if (S.routes?.groups?.[model]) return [];
+  const all = S.accounts || [];
+  const route = S.routes?.models?.[model];
+  const accounts = route ? route.map((r) => ({ ...(all.find((a) => a.id === r.account) || { id: r.account, label: r.account }), state: r.state })) : all.filter((a) => !a.disabled);
+  return accounts.filter((a) => !a.disabled);
+}
+
+// "Any account" lets routing choose; an account sends only to it. A pick that no
+// longer serves the model goes back to any account.
+function playAccountOptions(P) {
+  const accounts = playAccounts(P.model);
+  if (!accounts.some((a) => a.id === P.account)) P.account = '';
+  const label = (a) => [acctLabel(a), PROVIDER[a.provider] || a.provider, planName(a), a.state && a.state !== 'ready' ? a.state : ''].filter(Boolean).join(' · ');
+  return [`<option value="">Any account (routing picks)</option>`,
+    ...accounts.map((a) => `<option value="${esc(a.id)}"${a.id === P.account ? ' selected' : ''}>${esc(label(a))}</option>`)].join('');
+}
+
+// Clicking a model id on the page while the card is open puts it in the Model box.
+function pickPlayModel(id) {
+  const P = S.play;
+  if (!P || P.busy || !id) return false;
+  if (P.mode !== 'send') { keepPlayDraft(); P.mode = 'send'; }
+  else keepPlayDraft();
+  P.model = id;
+  patch('models-play', playHTML);
+  $('.play')?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
+  $('#play-prompt')?.focus();
+  return true;
 }
 
 function inspectFormHTML(P) {
@@ -149,6 +201,7 @@ async function runPlay(form) {
   const P = S.play;
   if (!P || P.busy) return;
   P.model = form.querySelector('#play-model').value.trim();
+  P.account = form.querySelector('#play-account')?.value || '';
   P.prompt = form.querySelector('#play-prompt').value;
   if (!P.model || !P.prompt.trim()) return;
   Object.assign(P, { busy: true, out: '', error: '', meta: '', abort: new AbortController() });
@@ -160,7 +213,7 @@ async function runPlay(form) {
   try {
     const headers = { 'content-type': 'application/json' };
     if (S.key) headers.authorization = `Bearer ${S.key}`;
-    const res = await fetch('/api/playground', { method: 'POST', headers, body: JSON.stringify({ model: P.model, prompt: P.prompt }), signal: P.abort.signal });
+    const res = await fetch('/api/playground', { method: 'POST', headers, body: JSON.stringify({ model: P.model, prompt: P.prompt, account: P.account || undefined }), signal: P.abort.signal });
     account = res.headers.get('x-fusebox-account');
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
@@ -208,6 +261,13 @@ async function runPlay(form) {
 document.addEventListener('submit', (e) => {
   if (e.target.id === 'play-form') { e.preventDefault(); runPlay(e.target); }
   else if (e.target.id === 'inspect-form') { e.preventDefault(); runInspect(); }
+});
+// A new model keeps the account only when that account serves it.
+document.addEventListener('change', (e) => {
+  if (e.target.id !== 'play-model' || !S.play) return;
+  keepPlayDraft();
+  const box = $('#play-account');
+  if (box) box.innerHTML = playAccountOptions(S.play);
 });
 document.addEventListener('keydown', (e) => {
   if (!(e.key === 'Enter' && (e.metaKey || e.ctrlKey))) return;

@@ -581,11 +581,14 @@ async fn embeddings(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes
 pub struct PlaygroundBody {
     model: String,
     prompt: String,
+    /// An account id to send to, skipping routing: no failover to another account.
+    #[serde(default)]
+    account: Option<String>,
 }
 
 /// The dashboard's playground: one prompt to one model, streamed back as Chat
-/// Completions. It goes through routing like any request and shows on the Usage page
-/// as the client `dashboard`.
+/// Completions. It goes through routing like any request, or to the one account
+/// asked for, and shows on the Usage page as the client `dashboard`.
 pub async fn playground(
     State(app): State<Arc<App>>,
     incoming: HeaderMap,
@@ -602,6 +605,19 @@ pub async fn playground(
         headers.insert(crate::usage::capture::CLIENT_HEADER, client);
     }
     headers.insert(header::USER_AGENT, HeaderValue::from_static("fusebox-playground"));
+    let pinned_account = match b.account.as_deref().map(str::trim).filter(|id| !id.is_empty()) {
+        None => None,
+        Some(id) => {
+            let refuse = |status: u16, message: &str| {
+                reply(Format::Chat, Reply::Error(status, formats::error_body(Format::Chat, status, message)), false)
+            };
+            let Some(acct) = app.pool.get(id) else { return refuse(404, "unknown account") };
+            if acct.state.lock().disabled {
+                return refuse(409, "this account is disabled; enable it to try it");
+            }
+            Some(acct)
+        }
+    };
     let body = json!({
         "model": b.model.trim(),
         "stream": true,
@@ -618,7 +634,7 @@ pub async fn playground(
         session: None,
         session_source: None,
         routing_selection: None,
-        pinned_account: None,
+        pinned_account,
     };
     reply(Format::Chat, proxy::execute(app, call).await, false)
 }

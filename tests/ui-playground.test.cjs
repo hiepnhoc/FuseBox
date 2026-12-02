@@ -14,6 +14,8 @@ function load() {
     PROVIDER: { claude: 'Claude', codex: 'Codex' },
     esc: (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
     who: (s) => s,
+    acctLabel: (a) => a.label,
+    planName: (a) => a.plan || '',
     fmt: (n) => String(n),
     ms: (n) => `${n} ms`,
     patch: (id) => patched.push(id),
@@ -86,4 +88,56 @@ test('a body that is not JSON is explained without calling the server', async ()
   await context.runInspect();
   assert.equal(called, false);
   assert.match(context.S.play.inspectError, /isn't JSON/);
+});
+
+test('the model box is a real list of every id, grouped, keeping the current pick', () => {
+  const { context } = load();
+  context.S.routes.groups = { fast: { models: ['claude-sonnet-5-5'] } };
+  context.openPlay();
+  const html = context.playHTML();
+  assert.match(html, /<select id="play-model" required>/);
+  assert.doesNotMatch(html, /datalist/);
+  assert.match(html, /<optgroup label="Model groups"><option value="fast">fast<\/option><\/optgroup>/);
+  assert.match(html, /<optgroup label="claude"><option value="claude-sonnet-5-5" selected>/);
+  assert.match(html, /<optgroup label="gemini"><option value="gemini-3.8-flash">/);
+  context.S.play.model = 'gone-model';
+  assert.match(context.playHTML(), /<option value="gone-model" selected>gone-model<\/option>/);
+});
+
+test('clicking a model id fills the model box when the card is open, and only then', () => {
+  const { context, patched } = load();
+  assert.equal(context.pickPlayModel('gemini-3.8-flash'), false, 'closed card: the click copies instead');
+  context.openPlay();
+  context.setPlayMode('inspect');
+  assert.equal(context.pickPlayModel('gemini-3.8-flash'), true);
+  assert.equal(context.S.play.model, 'gemini-3.8-flash');
+  assert.equal(context.S.play.mode, 'send', 'it goes back to sending a prompt');
+  assert.match(context.playHTML(), /<option value="gemini-3.8-flash" selected>/);
+  assert.ok(patched.length >= 3);
+  context.S.play.busy = true;
+  assert.equal(context.pickPlayModel('claude-sonnet-5-5'), false, 'not while a prompt is running');
+});
+
+test('the account box lists the accounts serving the model, and drops a pick that does not', () => {
+  const { context } = load();
+  context.S.accounts = [
+    { id: 'c1', label: 'one@x', provider: 'codex', plan: 'Plus' },
+    { id: 'c2', label: 'two@x', provider: 'codex', plan: 'Plus' },
+    { id: 'c3', label: 'off@x', provider: 'codex', disabled: true },
+    { id: 'k1', label: 'kiro@x', provider: 'kiro' },
+  ];
+  context.S.routes.models = {
+    'gpt-5.5': [{ account: 'c1', state: 'ready' }, { account: 'c2', state: 'cooling' }, { account: 'c3', state: 'disabled' }],
+    'claude-sonnet-5-5': [{ account: 'k1', state: 'ready' }],
+  };
+  context.openPlay();
+  Object.assign(context.S.play, { model: 'gpt-5.5', account: 'c2' });
+  const html = context.playHTML();
+  assert.match(html, /<select id="play-account"><option value="">Any account \(routing picks\)<\/option>/);
+  assert.match(html, /<option value="c1">one@x · Codex · Plus<\/option>/);
+  assert.match(html, /<option value="c2" selected>two@x · Codex · Plus · cooling<\/option>/);
+  assert.doesNotMatch(html, /off@x|kiro@x/);
+  context.S.play.model = 'claude-sonnet-5-5';
+  assert.match(context.playAccountOptions(context.S.play), /<option value="k1">kiro@x/);
+  assert.equal(context.S.play.account, '', 'two@x does not serve Claude, so any account');
 });

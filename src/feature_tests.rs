@@ -1170,6 +1170,34 @@ async fn readiness_metrics_embeddings_webhooks_and_the_playground() {
     assert_eq!(played.status(), 200);
     assert!(played.headers().contains_key("x-fusebox-account"));
     assert!(played.text().await.unwrap().contains(":gpt-up"));
+
+    // Asked for one account, every prompt goes to that account.
+    let routes: Value = client.get(format!("{}/api/routes", s.proxy.url)).send().await.unwrap().json().await.unwrap();
+    let accounts: Value =
+        client.get(format!("{}/api/accounts", s.proxy.url)).send().await.unwrap().json().await.unwrap();
+    let serving: Vec<&str> =
+        routes["models"]["gpt-5.5"].as_array().unwrap().iter().map(|r| r["account"].as_str().unwrap()).collect();
+    assert_eq!(serving.len(), 2, "two accounts serve the same model");
+    for id in serving {
+        let label = accounts.as_array().unwrap().iter().find(|a| a["id"] == id).unwrap()["label"].as_str().unwrap();
+        for _ in 0..2 {
+            let played = client
+                .post(format!("{}/api/playground", s.proxy.url))
+                .json(&json!({"model":"gpt-5.5","prompt":"hi","account":id}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(played.status(), 200, "{id}");
+            assert_eq!(played.headers()["x-fusebox-account"], label, "{id}");
+        }
+    }
+    let unknown = client
+        .post(format!("{}/api/playground", s.proxy.url))
+        .json(&json!({"model":"gpt-up","prompt":"hi","account":"file:nobody.json"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown.status(), 404);
 }
 
 #[tokio::test]
