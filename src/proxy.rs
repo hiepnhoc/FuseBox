@@ -2535,6 +2535,17 @@ async fn execute_inner(app: Arc<App>, call: Call, budget: &mut RetryBudget) -> R
                 tracker.finish(status, &Usage::default(), Some(msg));
                 return Reply::Error(status, client_body);
             }
+            // Before the general out-of-credit check, which would match this too: an
+            // Anthropic key's refusal is kept, so that a pool with no other account gives
+            // the provider's own answer again instead of a rate limit.
+            if credit_exhausted(&acct, status, &msg) {
+                let reason = format!("API credit balance too low: {msg}");
+                acct.refuse(Utc::now() + Duration::minutes(30), &reason, status, &msg);
+                app.broadcast("accounts", Value::Null);
+                tried.push(acct.id.clone());
+                last_error = Some((status, client_body));
+                continue;
+            }
             if out_of_credit(&acct, status, &text) {
                 tracing::warn!(request_id = tracker.log.id, account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
                     status, "the key is out of credit; trying another account");
@@ -2551,14 +2562,6 @@ async fn execute_inner(app: Arc<App>, call: Call, budget: &mut RetryBudget) -> R
                 {
                     acct.name_limit(&model, until, claim, resets);
                 }
-                app.broadcast("accounts", Value::Null);
-                tried.push(acct.id.clone());
-                last_error = Some((status, client_body));
-                continue;
-            }
-            if credit_exhausted(&acct, status, &msg) {
-                let reason = format!("API credit balance too low: {msg}");
-                acct.refuse(Utc::now() + Duration::minutes(30), &reason, status, &msg);
                 app.broadcast("accounts", Value::Null);
                 tried.push(acct.id.clone());
                 last_error = Some((status, client_body));

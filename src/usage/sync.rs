@@ -524,7 +524,8 @@ mod tests {
         o.completeness = "complete".into();
         let s = c.price(&o);
         assert_eq!(s.cost_nanos, Some(5_800_000_000), "$1.40 in + $4.40 out: {s:?}");
-        assert_eq!(s.basis, "current_rate_equivalent");
+        // The default calculation is T3's, which names its basis after itself.
+        assert_eq!(s.basis, "t3_current_rate_equivalent");
         assert_eq!(base.price(&o).basis, "unknown_model");
     }
 }

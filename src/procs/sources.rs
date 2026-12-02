@@ -614,9 +614,10 @@ mod tests {
     #[test]
     fn codex_matches_a_fresh_rollout_over_a_resumed_one() {
         let dir = std::env::temp_dir().join(format!("fusebox-codex-{}", uuid::Uuid::new_v4()));
-        let day = dir.join("sessions/2026/10/29");
-        fs::create_dir_all(&day).unwrap();
         let now = Utc::now();
+        // Today's directory: a fixed date would age past the month that `walk` reads.
+        let day = dir.join(now.format("sessions/%Y/%m/%d").to_string());
+        fs::create_dir_all(&day).unwrap();
         let started = now - Duration::minutes(10);
         let write = |name: &str, id: &str, at: DateTime<Utc>| {
             let meta = format!(
