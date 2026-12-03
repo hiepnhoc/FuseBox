@@ -142,7 +142,13 @@ pub struct Turn {
     stop: tokio::time::Instant,
     deadline: Duration,
     deleted: bool,
+    /// Subscriptions sent again after muse.ai said it had no such thread yet.
+    resubscribed: u32,
 }
+
+/// How often a turn subscribes again when muse.ai answers 404: a VM that has just woken
+/// up can take the subscription before the thread it names exists.
+const RESUBSCRIBE: u32 = 10;
 
 fn delete_later(tunnel: Arc<Tunnel>, session: String) {
     if tokio::runtime::Handle::try_current().is_err() {
@@ -179,13 +185,21 @@ impl Turn {
             if ack.status != 200 {
                 bail!("muse.ai refused the message ({}): {}", ack.status, String::from_utf8_lossy(&first));
             }
-            Ok(())
+            Ok(first)
         }
         .await;
-        if let Err(e) = accepted {
-            delete_later(tunnel, session);
-            return Err(e);
-        }
+        let first = match accepted {
+            Ok(f) => f,
+            Err(e) => {
+                delete_later(tunnel, session);
+                return Err(e);
+            }
+        };
+        // muse.ai names the thread it made; it is ours, unless it chose another.
+        let session = serde_json::from_slice::<Value>(&first)
+            .ok()
+            .and_then(|v| v["session_id"].as_str().filter(|s| !s.is_empty()).map(String::from))
+            .unwrap_or(session);
         Ok(Turn {
             tunnel,
             session,
@@ -194,6 +208,7 @@ impl Turn {
             stop: tokio::time::Instant::now() + deadline,
             deadline,
             deleted: false,
+            resubscribed: 0,
         })
     }
 
@@ -217,6 +232,15 @@ impl Turn {
                 Err(_) if self.c.answered() => return Ok(None),
                 Err(_) => bail!("muse.ai did not answer within {} s", self.deadline.as_secs()),
             };
+            let status = self.lines.status();
+            if status == 404 && !self.c.answered() && self.resubscribed < RESUBSCRIBE {
+                self.resubscribed += 1;
+                tracing::debug!(attempt = self.resubscribed, "muse.ai has no such thread yet; subscribing again");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let body = json!({ "session_id": self.session });
+                self.lines = self.tunnel.send("POST", "/chat/subscribe", Some(&body))?.lines();
+                continue;
+            }
             let Some(line) = line else {
                 if self.c.answered() {
                     return Ok(None);
