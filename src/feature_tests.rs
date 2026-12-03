@@ -1198,6 +1198,27 @@ async fn readiness_metrics_embeddings_webhooks_and_the_playground() {
         .await
         .unwrap();
     assert_eq!(unknown.status(), 404);
+
+    // Images and videos: a prompt is required, only those two kinds exist, and a
+    // job nobody started is not found.
+    let empty = client
+        .post(format!("{}/api/playground/image", s.proxy.url))
+        .json(&json!({"model":"muse-image","prompt":"  "}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty.status(), 400);
+    let kind = client
+        .post(format!("{}/api/playground/audio", s.proxy.url))
+        .json(&json!({"model":"muse-image","prompt":"a song"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(kind.status(), 404);
+    let job = client.get(format!("{}/api/playground/image/muse_image_nobody", s.proxy.url)).send().await.unwrap();
+    assert_eq!(job.status(), 404);
+    let job = client.get(format!("{}/api/playground/video/muse_video_nobody", s.proxy.url)).send().await.unwrap();
+    assert_eq!(job.status(), 404);
 }
 
 #[tokio::test]

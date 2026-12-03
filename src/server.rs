@@ -8,7 +8,7 @@ use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{
     DefaultBodyLimit, Extension, FromRequest, FromRequestParts, Path, Query, RawQuery, Request, State,
 };
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -599,17 +599,7 @@ pub async fn playground(
     incoming: HeaderMap,
     axum::Json(b): axum::Json<PlaygroundBody>,
 ) -> Response {
-    let mut headers = HeaderMap::new();
-    // Where the dashboard user is, as `source::layer` resolved it.
-    if let Some(source) = incoming.get(crate::source::HEADER) {
-        headers.insert(crate::source::HEADER, source.clone());
-    }
-    let scope = crate::affinity::scope_for_key(Some("fusebox-dashboard-playground"));
-    if let (Ok(scope), Ok(client)) = (HeaderValue::from_str(&scope), HeaderValue::from_str("dashboard")) {
-        headers.insert(crate::affinity::SCOPE_HEADER, scope);
-        headers.insert(crate::usage::capture::CLIENT_HEADER, client);
-    }
-    headers.insert(header::USER_AGENT, HeaderValue::from_static("fusebox-playground"));
+    let headers = playground_headers(&incoming);
     let pinned_account = match b.account.as_deref().map(str::trim).filter(|id| !id.is_empty()) {
         None => None,
         Some(id) => {
@@ -642,6 +632,94 @@ pub async fn playground(
         pinned_account,
     };
     reply(Format::Chat, proxy::execute(app, call).await, false)
+}
+
+/// The headers a playground request carries: where the dashboard user is, as
+/// `source::layer` resolved it, the dashboard's own session scope and client name.
+fn playground_headers(incoming: &HeaderMap) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    if let Some(source) = incoming.get(crate::source::HEADER) {
+        headers.insert(crate::source::HEADER, source.clone());
+    }
+    let scope = crate::affinity::scope_for_key(Some("fusebox-dashboard-playground"));
+    if let (Ok(scope), Ok(client)) = (HeaderValue::from_str(&scope), HeaderValue::from_str("dashboard")) {
+        headers.insert(crate::affinity::SCOPE_HEADER, scope);
+        headers.insert(crate::usage::capture::CLIENT_HEADER, client);
+    }
+    headers.insert(header::USER_AGENT, HeaderValue::from_static("fusebox-playground"));
+    headers
+}
+
+#[derive(serde::Deserialize)]
+pub struct PlaygroundMediaBody {
+    model: String,
+    prompt: String,
+    /// `WIDTHxHEIGHT`; the model picks when it is left out.
+    #[serde(default)]
+    size: Option<String>,
+    /// A video's length.
+    #[serde(default)]
+    seconds: Option<u32>,
+}
+
+/// The playground's image and video requests: `kind` is `image` or `video`. Both
+/// answer with a job (`id`, `status`) for the dashboard to poll at
+/// `GET /api/playground/{kind}/{id}`, so a slow model outlives any proxy's timeout.
+pub async fn playground_media(
+    State(app): State<Arc<App>>,
+    Path(kind): Path<String>,
+    incoming: HeaderMap,
+    axum::Json(b): axum::Json<PlaygroundMediaBody>,
+) -> Response {
+    let mut headers = playground_headers(&incoming);
+    // muse.ai files are linked from the address the dashboard was opened at.
+    for name in
+        [header::HOST, HeaderName::from_static("x-forwarded-host"), HeaderName::from_static("x-forwarded-proto")]
+    {
+        if let Some(v) = incoming.get(&name) {
+            headers.insert(name, v.clone());
+        }
+    }
+    let model = b.model.trim().to_string();
+    if b.prompt.trim().is_empty() {
+        return outcome(Err(crate::media::fail(400, "`prompt` is required")));
+    }
+    let mut body = json!({ "model": model, "prompt": b.prompt });
+    if let Some(size) = b.size.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        body["size"] = size.into();
+    }
+    match kind.as_str() {
+        "image" => {
+            // A link, not the bytes, for muse.ai: its files are already kept on disk.
+            if crate::accounts::Provider::MuseAi.family(&model) {
+                body["response_format"] = "url".into();
+            }
+            let work = crate::media::images(app, headers, body, false);
+            outcome(Ok(crate::muse::jobs::submit("image", &model, work)))
+        }
+        "video" => {
+            if let Some(s) = b.seconds {
+                body["seconds"] = s.into();
+            }
+            outcome(crate::media::video_create(app, headers, body, "generations").await)
+        }
+        _ => outcome(Err(crate::media::fail(404, "unknown playground kind"))),
+    }
+}
+
+/// Where a playground image or video job is.
+pub async fn playground_media_status(
+    State(app): State<Arc<App>>,
+    Path((kind, id)): Path<(String, String)>,
+    incoming: HeaderMap,
+) -> Response {
+    match kind.as_str() {
+        "image" => outcome(
+            crate::muse::jobs::get(&id, Some("image")).ok_or_else(|| crate::media::fail(404, "unknown image task")),
+        ),
+        "video" => outcome(crate::media::video_status(app, playground_headers(&incoming), id).await),
+        _ => outcome(Err(crate::media::fail(404, "unknown playground kind"))),
+    }
 }
 
 /// Muse Code's catalog and settings, from Meta (see [`crate::muse_code`]).
