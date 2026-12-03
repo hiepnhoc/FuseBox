@@ -87,6 +87,89 @@ pub fn signed(m: &Minted, profile: &Path) -> crate::device::Signed {
     crate::device::Signed { oauth, file, extra }
 }
 
+/// A token copied from a signed-in muse.ai page, for machines without Chrome.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pasted {
+    pub token: String,
+    pub vm_id: String,
+    pub vm_name: Option<String>,
+    pub endpoint_url: Option<String>,
+}
+
+/// Reads what the dashboard's console snippet copies (`{"token", "vm_id", …}`), or a
+/// tunnel address (`wss://hatch.metaaivm.com/v1/noise?vm_id=…&auth_token=…`).
+pub fn parse_pasted(input: &str) -> Result<Pasted> {
+    let input = input.trim();
+    let field = |v: &Value, keys: &[&str]| {
+        keys.iter().find_map(|k| v[*k].as_str()).map(str::trim).filter(|s| !s.is_empty()).map(String::from)
+    };
+    let (token, vm_id, vm_name, endpoint_url) = if input.starts_with('{') {
+        let v: Value =
+            serde_json::from_str(input).map_err(|e| anyhow!("that isn't the JSON the snippet copies: {e}"))?;
+        (
+            field(&v, &["token", "auth_token", "access_token"]),
+            field(&v, &["vm_id", "vmId"]),
+            field(&v, &["vm_name", "vmName"]),
+            field(&v, &["endpoint_url", "endpointUrl"]),
+        )
+    } else if let Ok(u) = url::Url::parse(input) {
+        let q = |k: &str| u.query_pairs().find(|(n, _)| n == k).map(|(_, v)| v.into_owned()).filter(|v| !v.is_empty());
+        (q("auth_token"), q("vm_id"), None, None)
+    } else {
+        bail!("paste the JSON the snippet copied");
+    };
+    let token = token.ok_or_else(|| anyhow!("no token in what was pasted"))?;
+    let vm_id = vm_id.ok_or_else(|| anyhow!("no vm_id in what was pasted"))?;
+    if token.chars().any(char::is_whitespace) || vm_id.chars().any(|c| !(c.is_ascii_alphanumeric() || c == '-')) {
+        bail!("the token or vm_id looks damaged; copy it again");
+    }
+    Ok(Pasted { token, vm_id, vm_name, endpoint_url })
+}
+
+/// What a pasted token saves. It has no expiry date, so HiBox keeps it until muse.ai
+/// refuses it; the account then asks for a new one.
+pub fn pasted_signed(p: &Pasted) -> crate::device::Signed {
+    let mut extra: Vec<(&'static str, Value)> =
+        vec![("vm_id", p.vm_id.clone().into()), ("pasted", true.into()), ("notary_token", Value::Null)];
+    if let Some(n) = &p.vm_name {
+        extra.push(("vm_name", n.clone().into()));
+    }
+    if let Some(e) = &p.endpoint_url {
+        extra.push(("endpoint_url", e.clone().into()));
+    }
+    let raw = extra.iter().map(|(k, v)| ((*k).to_string(), v.clone())).collect();
+    let oauth = OAuth {
+        access_token: p.token.clone(),
+        refresh_token: String::new(),
+        expires_at: None,
+        email: None,
+        account_id: Some(p.vm_id.clone()),
+        base_url: None,
+        project_id: None,
+        raw,
+    };
+    let short = slug(&p.vm_id).chars().take(8).collect::<String>();
+    crate::device::Signed { oauth, file: format!("museai-{short}.json"), extra }
+}
+
+/// Opens a tunnel with a pasted token and asks for the chat list, so a bad paste is
+/// refused before it becomes an account.
+pub async fn check_pasted(p: &Pasted) -> Result<()> {
+    let creds = Creds { token: p.token.clone(), notary: None, vm_id: p.vm_id.clone() };
+    let tunnel = Tunnel::connect(&creds).await.map_err(|e| {
+        if e.downcast_ref::<super::tunnel::Refused>().is_some() {
+            anyhow!("muse.ai refused this token; copy a fresh one")
+        } else {
+            e
+        }
+    })?;
+    let (status, _) = tunnel.call("GET", "/api/session/list", None, std::time::Duration::from_secs(20)).await?;
+    if status != 200 {
+        bail!("muse.ai answered {status} with this token");
+    }
+    Ok(())
+}
+
 fn raw_str<'a>(raw: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
     raw.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
 }
@@ -122,6 +205,9 @@ pub fn profile(o: &OAuth) -> Result<PathBuf> {
 
 /// A new token for an account, from its Chrome profile, without a window.
 pub async fn refresh(old: &OAuth) -> Result<(OAuth, Vec<(&'static str, Value)>)> {
+    if raw_str(&old.raw, "chrome_profile").is_none() {
+        bail!("muse.ai refused this account's token; paste a new one");
+    }
     let dir = profile(old)?;
     let m = super::chrome::mint(&dir).await?;
     if old.account_id.as_deref().is_some_and(|id| id != m.vm_id) {
@@ -224,6 +310,35 @@ mod tests {
         assert_eq!(get("notary_token"), Some("endorsement.v1.n".into()));
         assert_eq!(get("chrome_profile"), Some("/a/muse-chrome/x".into()));
         assert_eq!(signed(&minted(None, None), Path::new("/p")).file, "museai-f43c4a0e.json");
+    }
+
+    #[test]
+    fn a_pasted_token_is_read_from_the_snippet_json_or_a_tunnel_address() {
+        let want = Pasted {
+            token: "muse-secret-a.b.c".into(),
+            vm_id: "f430b53a-ee7e".into(),
+            vm_name: Some("f430".into()),
+            endpoint_url: None,
+        };
+        let json = r#" {"museai":1,"token":"muse-secret-a.b.c","vm_id":"f430b53a-ee7e","vm_name":"f430"} "#;
+        assert_eq!(parse_pasted(json).unwrap(), want);
+        let url = "wss://hatch.metaaivm.com/v1/noise?vm_id=f430b53a-ee7e&auth_token=muse-secret-a.b.c&app_id=hatch-web";
+        assert_eq!(parse_pasted(url).unwrap(), Pasted { vm_name: None, ..want.clone() });
+        assert!(parse_pasted(r#"{"token":"x"}"#).is_err());
+        assert!(parse_pasted("hello").is_err());
+        assert!(parse_pasted(r#"{"token":"a b","vm_id":"x"}"#).is_err());
+    }
+
+    #[test]
+    fn a_pasted_token_never_expires_and_asks_for_a_new_paste_when_refused() {
+        let p = parse_pasted(r#"{"token":"muse-secret-t","vm_id":"f43c4a0e9b"}"#).unwrap();
+        let s = pasted_signed(&p);
+        assert_eq!(s.file, "museai-f43c4a0e.json");
+        assert_eq!(s.oauth.expires_at, None);
+        assert_eq!(s.oauth.account_id.as_deref(), Some("f43c4a0e9b"));
+        assert_eq!(s.oauth.raw["pasted"], true);
+        let err = tokio::runtime::Runtime::new().unwrap().block_on(refresh(&s.oauth)).unwrap_err();
+        assert!(format!("{err}").contains("paste a new one"), "{err}");
     }
 
     #[test]

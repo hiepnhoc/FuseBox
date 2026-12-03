@@ -552,6 +552,7 @@ pub fn router(app: Arc<App>) -> Router<Arc<App>> {
         .route("/keys", post(add_key))
         .route("/keys/models", post(list_key_models))
         .route("/vertex", post(import_vertex))
+        .route("/museai/token", post(import_museai_token))
         .route("/requests", get(requests))
         .route("/faults", get(faults))
         .route("/models", get(models))
@@ -1634,6 +1635,25 @@ struct VertexBody {
     json: String,
     #[serde(default)]
     location: String,
+}
+
+#[derive(Deserialize)]
+struct PasteBody {
+    input: String,
+}
+
+/// A muse.ai token pasted from a signed-in page: for machines without Chrome (Fly).
+async fn import_museai_token(State(app): State<Arc<App>>, Json(b): Json<PasteBody>) -> Response {
+    let result = async {
+        let pasted = crate::muse::account::parse_pasted(&b.input)?;
+        crate::muse::account::check_pasted(&pasted).await?;
+        save_signed(&app, Provider::MuseAi, crate::muse::account::pasted_signed(&pasted)).await
+    }
+    .await;
+    match result {
+        Ok(label) => Json(json!({ "ok": true, "label": label })).into_response(),
+        Err(e) => err(StatusCode::BAD_REQUEST, format!("{e:#}")),
+    }
 }
 
 async fn import_vertex(State(app): State<Arc<App>>, Json(b): Json<VertexBody>) -> Response {
