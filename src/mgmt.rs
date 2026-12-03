@@ -29,7 +29,8 @@ pub struct Login {
     pub message: Option<String>,
     pub url: String,
     pub callback: bool,
-    /// "redirect" (browser OAuth) or "device" (enter `user_code` at `url`).
+    /// "redirect" (browser OAuth), "device" (enter `user_code` at `url`) or "window"
+    /// (sign in to the Chrome window HiBox opened; muse.ai).
     pub kind: &'static str,
     pub user_code: Option<String>,
     #[serde(skip)]
@@ -207,6 +208,38 @@ pub async fn start_login_with(app: &Arc<App>, provider: Provider, opts: LoginOpt
                 created: Instant::now(),
             };
             remember(app, &state, &login);
+            Ok((state, login))
+        }
+        Provider::MuseAi => {
+            // muse.ai hands tokens only to its own page, so the user signs in to a Chrome
+            // window of HiBox's own and HiBox reads the token from that page.
+            let (mut browser, dir) = crate::muse::account::sign_in(&app.cfg().auth_dir()).await?;
+            let login = Login {
+                provider,
+                status: "pending",
+                message: None,
+                url: crate::muse::chrome::HOME.into(),
+                callback: true,
+                kind: "window",
+                user_code: None,
+                verifier: String::new(),
+                kiro: None,
+                created: Instant::now(),
+            };
+            remember(app, &state, &login);
+            let (app2, state2) = (app.clone(), state.clone());
+            tokio::spawn(async move {
+                let minted = crate::muse::account::wait_signed_in(&mut browser).await;
+                browser.close().await;
+                let result = match minted {
+                    Ok(m) => save_signed(&app2, provider, crate::muse::account::signed(&m, &dir)).await,
+                    Err(e) => {
+                        let _ = std::fs::remove_dir_all(&dir);
+                        Err(e)
+                    }
+                };
+                settle(&app2, &state2, &result);
+            });
             Ok((state, login))
         }
         Provider::Vertex => Err(anyhow!("Vertex uses a service account key: import the JSON instead")),

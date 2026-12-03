@@ -24,6 +24,7 @@ use crate::upstream::{self, Target};
 
 pub(crate) const DEFAULT_IMAGE_MODEL: &str = "gpt-image-2";
 pub(crate) const DEFAULT_VIDEO_MODEL: &str = "grok-imagine-video-1.5";
+pub(crate) const MUSE_VIDEO_MODEL: &str = "muse-video";
 /// Codex runs the image tool from a small chat model.
 const CODEX_IMAGE_HOST_MODEL: &str = "gpt-5.4-mini";
 
@@ -409,6 +410,7 @@ async fn image_once(app: &App, acct: &Account, headers: &HeaderMap, model: &str,
         Provider::Gemini | Provider::Vertex | Provider::Antigravity => {
             gemini_image(app, acct, headers, model, body).await
         }
+        Provider::MuseAi => crate::muse::media::image(app, acct, headers, body).await,
         p => Err(fail(400, format!("{} accounts can't generate images", p.as_str()))),
     }
 }
@@ -526,6 +528,20 @@ pub async fn images(app: Arc<App>, headers: HeaderMap, body: Value, edit: bool) 
         return Err(fail(400, "an `image` to edit is required"));
     }
     let model = body["model"].as_str().filter(|m| !m.is_empty()).unwrap_or(DEFAULT_IMAGE_MODEL).to_string();
+    // `"async": true` (muse2api) answers with a job to poll at
+    // `GET /v1/images/generations/{id}`; slow generations outlive proxies' timeouts.
+    if body["async"] == true {
+        let mut body = body;
+        if let Some(o) = body.as_object_mut() {
+            o.remove("async");
+            o.insert("response_format".into(), "url".into());
+        }
+        return Ok(crate::muse::jobs::submit("image", &model, images_now(app, headers, body, edit, model.clone())));
+    }
+    images_now(app, headers, body, edit, model).await
+}
+
+async fn images_now(app: Arc<App>, headers: HeaderMap, body: Value, edit: bool, model: String) -> Outcome {
     let app2 = app.clone();
     let session = crate::affinity::session_identity(&headers, &body);
     let client_headers = headers.clone();
@@ -573,8 +589,39 @@ pub async fn multipart_to_json(mut form: axum::extract::Multipart) -> Result<Val
 /// Remembers which account created a video so status polls reach it.
 static VIDEOS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
+/// `POST /v1/videos` (muse2api, Sora): a job on a muse.ai account, polled at
+/// `GET /v1/videos/{id}`.
+pub async fn video_job(app: Arc<App>, headers: HeaderMap, body: Value) -> Outcome {
+    if body["prompt"].as_str().is_none_or(|p| p.trim().is_empty()) {
+        return Err(fail(400, "`prompt` is required"));
+    }
+    let model = body["model"].as_str().filter(|m| !m.is_empty()).unwrap_or(MUSE_VIDEO_MODEL).to_string();
+    let job_model = model.clone();
+    let work = async move {
+        let session = crate::affinity::session_identity(&headers, &body);
+        let app2 = app.clone();
+        let client_headers = headers.clone();
+        with_accounts(&app, &model, "video", session, &client_headers, move |acct, _| {
+            let (app, headers, body) = (app2.clone(), headers.clone(), body.clone());
+            async move {
+                if acct.provider != Provider::MuseAi {
+                    return Err(fail(400, "this endpoint makes muse.ai videos; xAI videos use /v1/videos/generations"));
+                }
+                crate::muse::media::video(&app, &acct, &headers, &body).await
+            }
+        })
+        .await
+    };
+    Ok(crate::muse::jobs::submit("video", &job_model, work))
+}
+
 pub async fn video_create(app: Arc<App>, headers: HeaderMap, body: Value, kind: &str) -> Outcome {
     let model = body["model"].as_str().filter(|m| !m.is_empty()).unwrap_or(DEFAULT_VIDEO_MODEL).to_string();
+    if Provider::MuseAi.family(&model) && kind == "generations" {
+        let mut v = video_job(app, headers, body).await?;
+        v["request_id"] = v["id"].clone();
+        return Ok(v);
+    }
     let app2 = app.clone();
     let kind = kind.to_string();
     let session = crate::affinity::session_identity(&headers, &body);
@@ -605,6 +652,9 @@ pub async fn video_create(app: Arc<App>, headers: HeaderMap, body: Value, kind: 
 }
 
 pub async fn video_status(app: Arc<App>, headers: HeaderMap, id: String) -> Outcome {
+    if id.starts_with(crate::muse::jobs::PREFIX) {
+        return crate::muse::jobs::get(&id, Some("video")).ok_or_else(|| fail(404, "unknown video id"));
+    }
     let owner = VIDEOS.lock().iter().find(|(v, _)| *v == id).map(|(_, a)| a.clone());
     let candidates: Vec<Arc<Account>> = app
         .pool

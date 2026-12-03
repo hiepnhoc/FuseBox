@@ -32,6 +32,7 @@ mod media;
 mod metrics;
 mod mgmt;
 mod model_catalog;
+mod muse;
 mod muse_code;
 mod oauth;
 mod outlook;

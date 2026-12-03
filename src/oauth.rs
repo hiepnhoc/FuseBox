@@ -496,7 +496,7 @@ pub async fn ensure_fresh(app: &App, acct: &Arc<Account>, margin: chrono::Durati
     if let Some(answer) = refresh_gate(acct, force) {
         return answer;
     }
-    let self_minted = matches!(acct.provider, Provider::Vertex | Provider::Meta);
+    let self_minted = matches!(acct.provider, Provider::Vertex | Provider::Meta | Provider::MuseAi);
     if old.refresh_token.is_empty() && !self_minted {
         // Said once per access token, not on every minute's attempt.
         let access = crate::accounts::token_digest(&old.access_token);
@@ -584,7 +584,7 @@ fn lift_stale_hold(acct: &Account) {
 /// mints from a service account (`invalid_grant` there can be clock skew) and Meta mints
 /// its own keys, so neither is held. Only OpenAI's endpoint means a bare 401 for good.
 fn final_refresh_answer(provider: Provider, failure: &OAuthResponseFailure) -> bool {
-    if matches!(provider, Provider::Vertex | Provider::Meta) {
+    if matches!(provider, Provider::Vertex | Provider::Meta | Provider::MuseAi) {
         return false;
     }
     match failure.classification {
@@ -861,6 +861,12 @@ async fn refresh_locked(acct: &Arc<Account>, http: reqwest::Client, old: OAuth) 
         }
         Provider::Kiro => {
             let (new, more) = crate::kiro::refresh(&http, &old).await?;
+            extra.extend(more);
+            new
+        }
+        Provider::MuseAi => {
+            // A headless Chrome on the account's own profile asks muse.ai's page.
+            let (new, more) = crate::muse::account::refresh(&old).await?;
             extra.extend(more);
             new
         }
