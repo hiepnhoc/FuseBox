@@ -55,6 +55,7 @@ tracing-subscriber = { version = "0.3", features = ["json"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 webpki-roots = "1"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
 zstd = "0.14.3"
 yaml-edit = { version = "0.3.2", default-features = false }
 yaml-rust2 = { version = "0.13.0", default-features = false }

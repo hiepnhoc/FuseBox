@@ -554,6 +554,7 @@ fn views(app: &App) -> Vec<AccountView> {
                 Provider::Kimi => "Kimi",
                 Provider::Xai => "Grok",
                 Provider::Meta => "Meta",
+                Provider::MuseAi => "muse.ai",
                 Provider::Devin => "Devin",
                 Provider::Kiro => "Kiro",
                 Provider::Compat => compat.as_str(),

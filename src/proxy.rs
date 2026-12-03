@@ -2424,7 +2424,13 @@ async fn execute_inner(app: Arc<App>, call: Call, budget: &mut RetryBudget) -> R
             tokio::time::Instant::now() + std::time::Duration::from_secs(cfg.stream_limits.pre_output_timeout_seconds)
         });
         tracker.prepared_ms = Some(tracker.attempt_started.elapsed().as_millis() as u64);
-        let send = rb.body(payload).send();
+        // muse.ai is reached through its own tunnel, not HTTP; its answer reads like one.
+        let send: std::pin::Pin<Box<dyn std::future::Future<Output = reqwest::Result<reqwest::Response>> + Send>> =
+            if provider == Provider::MuseAi {
+                Box::pin(crate::muse::chat::send(app.clone(), acct.clone(), prepared.headers.clone(), payload))
+            } else {
+                Box::pin(rb.body(payload).send())
+            };
         // With no other account to move to, a slow first token is still the best answer
         // to wait for, so the deadline is longer (see `LONE_STALL_FACTOR`).
         let first_token = first_token.map(|limit| {

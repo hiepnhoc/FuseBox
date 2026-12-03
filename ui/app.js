@@ -113,7 +113,7 @@ applyTheme();
 
 const PROVIDER = {
   claude: 'Claude', codex: 'Codex', gemini: 'Gemini', vertex: 'Vertex AI', antigravity: 'Antigravity',
-  kimi: 'Kimi', xai: 'Grok', meta: 'Meta', devin: 'Devin', kiro: 'Kiro', 'openai-compat': 'Compatible',
+  kimi: 'Kimi', xai: 'Grok', meta: 'Meta', museai: 'muse.ai', devin: 'Devin', kiro: 'Kiro', 'openai-compat': 'Compatible',
 };
 // Accounts you can sign in to: [id, name, what it connects].
 const SIGNIN = [
@@ -123,6 +123,7 @@ const SIGNIN = [
   ['xai', 'Grok', 'SuperGrok or X Premium'],
   ['kimi', 'Kimi', 'Kimi Code membership'],
   ['meta', 'Meta', 'Muse Spark'],
+  ['museai', 'muse.ai', 'Meta’s Muse agent: chat, images, videos'],
   ['devin', 'Devin', 'Devin or Windsurf account'],
   ['kiro', 'Kiro', 'AWS Builder ID or IAM Identity Center'],
   ['vertex', 'Vertex AI', 'Google Cloud service account key'],
@@ -135,6 +136,7 @@ const LOGIN = {
   kimi: { name: 'Kimi', intro: 'Connect a Kimi Code membership.' },
   xai: { name: 'Grok', intro: 'Connect a SuperGrok or X Premium subscription.' },
   meta: { name: 'Meta', intro: 'Connect a Meta account for Muse models.' },
+  museai: { name: 'muse.ai', intro: 'Connect a muse.ai account for chat, images and videos.' },
   kiro: { name: 'Kiro', intro: 'Connect a Kiro account: AWS Builder ID, or your organisation’s IAM Identity Center.', example: 'http://127.0.0.1:…/oauth/callback?code=…&state=…' },
 };
 const DEVICE_CODE = new Set(['kimi', 'xai', 'meta']);
@@ -151,7 +153,7 @@ const COMPAT_LOGOS = [
 ];
 
 function logoId(provider, group, kind) {
-  let id = LOGOS.has(provider) ? provider : 'compat';
+  let id = LOGOS.has(provider) ? provider : provider === 'museai' ? 'meta' : 'compat';
   if (provider === 'xai' && kind === 'api-key') id = 'xai-api'; // xAI console keys; Grok is the subscription
   if (provider === 'openai-compat' || provider === 'compat') {
     const g = String(group || '').toLowerCase().replace(/[^a-z]/g, '');
@@ -2872,6 +2874,7 @@ function panelHTML() {
   if (S.panel === 'vertex') return vertexPanelHTML();
   if (S.panel === 'vertex-done') return doneHTML('Vertex AI', S.login);
   if (S.panel === 'kiro' && !S.login) return kiroPanelHTML();
+  if (S.panel === 'museai') return windowPanelHTML();
   if (LOGIN[S.panel]) return S.login && S.login.kind === 'device' ? devicePanelHTML() : loginPanelHTML();
   return '';
 }
@@ -2894,6 +2897,7 @@ function loginStatus(L, port) {
   if (L.status === 'done') return `<span class="ok">Connected ${esc(who(L.message) || '')}</span>`;
   if (L.status === 'error') return `<span class="err">${esc(hideEmails(L.message) || 'Sign-in failed')}</span>`;
   if (L.kind === 'device') return '<span class="wait"><span class="pulse"></span>Waiting for you to approve…</span>';
+  if (L.kind === 'window') return '<span class="wait"><span class="pulse"></span>Waiting for you to sign in in that window…</span>';
   if (L.callback) return '<span class="wait"><span class="pulse"></span>Waiting for you to approve in the browser…</span>';
   return `<span class="warn">This server can't receive the redirect${port ? ` (port ${port} is busy)` : ''}. Paste the URL below.</span>`;
 }
@@ -2947,6 +2951,24 @@ function devicePanelHTML() {
       <li><span class="n">1</span><div class="t">${openStep(L)}</div></li>
       <li><span class="n">2</span><div class="t"><b>Check the code matches</b> <span class="code-chip">${esc(L.user_code || '')}</span> <button class="linkbtn" type="button" data-act="copy" data-text="${esc(L.user_code || '')}" data-toast="Code copied">Copy</button></div></li>
       <li><span class="n">3</span><div class="t" aria-live="polite">${loginStatus(L)}</div></li>
+    </ol>
+    <div class="actions" style="margin-top:18px"><button class="btn ghost" type="button" data-act="close-panel">Cancel</button></div>
+  </div>`;
+}
+
+// muse.ai gives tokens only to its own page: HiBox opens a Chrome window of its own,
+// the user signs in there, and HiBox takes the token from that page.
+function windowPanelHTML() {
+  const L = S.login;
+  const info = LOGIN.museai;
+  if (L && L.status === 'done') return doneHTML(info.name, L);
+  const opening = !L || L.status === 'starting';
+  return `<div class="panel" role="region" aria-label="Sign in with ${info.name}">
+    <h3>Sign in with ${info.name}</h3>
+    <p>${info.intro} HiBox keeps a Chrome profile for the account on this machine and renews its token there.</p>
+    <ol class="steps">
+      <li><span class="n">1</span><div class="t">${opening ? '<span class="wait"><span class="pulse"></span>Opening a Chrome window…</span>' : '<b>Sign in to muse.ai</b> in the Chrome window HiBox opened on the computer it runs on. Then leave it: HiBox closes it.'}</div></li>
+      <li><span class="n">2</span><div class="t" aria-live="polite">${opening ? '' : loginStatus(L)}</div></li>
     </ol>
     <div class="actions" style="margin-top:18px"><button class="btn ghost" type="button" data-act="close-panel">Cancel</button></div>
   </div>`;

@@ -25,13 +25,16 @@ pub enum Provider {
     Kimi,
     Xai,
     Meta,
+    /// muse.ai, Meta's personal agent (not Muse Code): chat, images and videos.
+    #[serde(rename = "museai")]
+    MuseAi,
     Devin,
     Kiro,
     #[serde(rename = "openai-compat")]
     Compat,
 }
 
-pub const PROVIDERS: [Provider; 11] = [
+pub const PROVIDERS: [Provider; 12] = [
     Provider::Claude,
     Provider::Codex,
     Provider::Gemini,
@@ -40,6 +43,7 @@ pub const PROVIDERS: [Provider; 11] = [
     Provider::Kimi,
     Provider::Xai,
     Provider::Meta,
+    Provider::MuseAi,
     Provider::Devin,
     Provider::Kiro,
     Provider::Compat,
@@ -103,6 +107,9 @@ const DEVIN_MODELS: &[&str] = &[
     "swe-1-7-lightning",
 ];
 
+/// muse.ai's names, the same ones muse2api uses, so its clients work unchanged.
+pub const MUSEAI_MODELS: &[&str] = &["muse-chat", "muse-image", "muse-video"];
+
 /// What Kiro profiles were serving when this was written. Each account's own list
 /// (`ListAvailableModels`) replaces it: organisations switch models off.
 const KIRO_MODELS: &[&str] = &[
@@ -126,6 +133,7 @@ impl Provider {
             Provider::Kimi => "kimi",
             Provider::Xai => "xai",
             Provider::Meta => "meta",
+            Provider::MuseAi => "museai",
             Provider::Devin => "devin",
             Provider::Kiro => "kiro",
             Provider::Compat => "openai-compat",
@@ -143,6 +151,7 @@ impl Provider {
             "kimi" | "moonshot" => Provider::Kimi,
             "xai" | "grok" => Provider::Xai,
             "meta" | "muse" => Provider::Meta,
+            "museai" | "muse.ai" | "muse-ai" | "hatch" => Provider::MuseAi,
             "devin" | "windsurf" | "codeium" => Provider::Devin,
             "kiro" | "codewhisperer" | "amazon-q" => Provider::Kiro,
             "compat" | "openai-compat" | "openai-compatibility" => Provider::Compat,
@@ -159,6 +168,8 @@ impl Provider {
             Provider::Codex | Provider::Xai | Provider::Meta => &[Format::Responses],
             Provider::Gemini | Provider::Vertex | Provider::Antigravity => &[Format::Gemini],
             Provider::Kimi => &[Format::Chat, Format::Claude, Format::Responses],
+            // muse.ai's agent is reached through its own tunnel; requests reach it as Chat.
+            Provider::MuseAi => &[Format::Chat],
             // Devin (protobuf) and Kiro (conversation state) speak their own dialects, built from the IR.
             Provider::Devin | Provider::Kiro => &[],
             Provider::Compat => &[Format::Chat],
@@ -189,7 +200,8 @@ impl Provider {
             Provider::Vertex => m.starts_with("gemini-") || m.starts_with("imagen-"),
             Provider::Kimi => m.starts_with("kimi-") || m.starts_with("moonshot-"),
             Provider::Xai => m.starts_with("grok-"),
-            Provider::Meta => m.starts_with("muse-"),
+            Provider::Meta => m.starts_with("muse-") && !MUSEAI_MODELS.contains(&m.as_str()),
+            Provider::MuseAi => MUSEAI_MODELS.contains(&m.as_str()) || m.starts_with("museai-"),
             Provider::Antigravity | Provider::Devin | Provider::Kiro => {
                 self.builtin_models().iter().any(|b| b.eq_ignore_ascii_case(model))
             }
@@ -305,6 +317,7 @@ impl Provider {
                 "muse-spark-1.2",
                 "muse-spark-1.1",
             ],
+            Provider::MuseAi => MUSEAI_MODELS,
             Provider::Devin => DEVIN_MODELS,
             Provider::Kiro => KIRO_MODELS,
             Provider::Compat => &[],

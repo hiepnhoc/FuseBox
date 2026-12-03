@@ -55,7 +55,7 @@ pub fn targets(accounts: &[Arc<Account>], api: &Value) -> Vec<Target> {
                 };
                 compat_source(&name, base_url.as_deref(), api).map(|source| ("openai-compat", source, name))
             }
-            Provider::Antigravity | Provider::Devin | Provider::Kiro => None,
+            Provider::Antigravity | Provider::Devin | Provider::Kiro | Provider::MuseAi => None,
         };
         let Some((provider, source, label)) = target else { continue };
         if !api[&source]["models"].is_object() {

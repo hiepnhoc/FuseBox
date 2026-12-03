@@ -34,6 +34,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/completions", post(completions))
         .route("/v1/responses/compact", post(compact))
         .route("/v1/images/generations", post(image_generations))
+        .route("/v1/images/generations/{id}", get(image_job))
+        .route("/v1/videos", post(video_job))
         .route("/v1/images/edits", post(image_edits))
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/videos/{kind}", post(video_create).get(video_status))
@@ -71,6 +73,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/sw.js", get(service_worker))
         .route("/ui/icons/{file}", get(ui_icon))
         .route("/healthz", get(|| async { "ok" }))
+        // Generated media: names are random and links must open where no key is sent
+        // (an <img>, a video player), so this is outside the client-key check.
+        .route("/v1/media/{name}", get(muse_media))
         .route("/readyz", get(crate::metrics::readyz))
         .merge(
             Router::new()
@@ -664,6 +669,38 @@ async fn muse_code_send(
     let cfg = app.cfg();
     let client = auth.named(&cfg);
     crate::muse_code::relay(&app, client, Method::POST, &endpoint, query.as_deref(), &headers, body).await
+}
+
+async fn video_job(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
+    match parse_body(&app, Format::Chat, &headers, &body) {
+        Ok(mut v) => match model_denied(&app, &headers, &mut v, crate::media::MUSE_VIDEO_MODEL) {
+            Some(r) => r,
+            None => outcome(crate::media::video_job(app, headers, v).await),
+        },
+        Err(r) => *r,
+    }
+}
+
+async fn image_job(Path(id): Path<String>) -> Response {
+    outcome(crate::muse::jobs::get(&id, Some("image")).ok_or_else(|| crate::media::fail(404, "unknown image task")))
+}
+
+async fn muse_media(State(app): State<Arc<App>>, Path(name): Path<String>) -> Response {
+    let dir = crate::muse::media::dir(&app.cfg().auth_dir());
+    let Some(path) = crate::muse::media::path_of(&dir, &name) else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => (
+            [
+                (header::CONTENT_TYPE, crate::muse::media::mime_of(&name)),
+                (header::CACHE_CONTROL, "public, max-age=86400"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, "not found").into_response(),
+    }
 }
 
 async fn video_status(State(app): State<Arc<App>>, Path(id): Path<String>, headers: HeaderMap) -> Response {

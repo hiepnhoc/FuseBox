@@ -398,6 +398,7 @@ pub fn prepare(t: &Target, body: Value) -> Prepared {
         Xai | Meta => responses_api(t, body),
         Devin => crate::devin::prepare(t, body),
         Kiro => crate::kiro::prepare(t, body),
+        MuseAi => crate::muse::chat::prepare(t, body),
         Compat => compat(t, body),
     };
     push_custom(t.acct, t.client_headers, &mut p.headers);
