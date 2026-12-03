@@ -2958,11 +2958,44 @@ function devicePanelHTML() {
 
 // muse.ai gives tokens only to its own page: HiBox opens a Chrome window of its own,
 // the user signs in there, and HiBox takes the token from that page.
+// Run in the console of a signed-in muse.ai tab: it makes the same two calls the page
+// makes and copies the token and VM id. Kept in one line so it pastes whole.
+const MUSE_SNIPPET = "(async()=>{const s=await(await fetch('/api/session')).json();if(s.status!=='assigned')return console.log('Sign in to muse.ai first ('+s.status+')');const t=await(await fetch('/api/hatch/token',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({vmAddress:s.endpoint_url,vmName:s.vm_name})})).json();const j=JSON.stringify({museai:1,token:t.token,vm_id:s.vm_id,vm_name:s.vm_name,endpoint_url:s.endpoint_url});if(typeof copy==='function'){copy(j);console.log('Copied. Paste it into HiBox.')}else prompt('Copy this into HiBox',j)})()";
+
+// Two ways in: a Chrome window here (renews itself), or a token pasted from any
+// signed-in browser, for a HiBox without Chrome such as one on Fly.io.
+function museChoiceHTML(error) {
+  const info = LOGIN.museai;
+  return `<div class="panel" role="region" aria-label="Sign in with ${info.name}">
+    <h3>Sign in with ${info.name}</h3>
+    <p>${info.intro}</p>
+    ${error ? `<p class="msg err" role="alert">${esc(error)}</p>` : ''}
+    <ol class="steps">
+      <li><span class="n">A</span><div class="t"><b>On the computer HiBox runs on, with Chrome:</b> HiBox opens a window, you sign in there, and HiBox renews the token itself.
+        <div class="actions" style="margin-top:8px"><button class="btn primary" type="button" data-act="museai-window">Open a Chrome window</button></div></div></li>
+      <li><span class="n">B</span><div class="t"><b>Anywhere else (a server, Fly.io):</b> in any browser signed in to muse.ai, open the console on the muse.ai tab (F12, Console), paste this and press Enter. Chrome asks you to type <span class="mono">allow pasting</span> the first time.
+        <div class="actions" style="margin-top:8px"><button class="btn" type="button" data-act="copy" data-text="${esc(MUSE_SNIPPET)}" data-toast="Snippet copied">Copy the snippet</button></div></div></li>
+    </ol>
+    <form class="field" data-form="museai-token">
+      <label for="museai-token">Then paste what it copied</label>
+      <div class="inline">
+        <input id="museai-token" type="password" name="input" placeholder='{"museai":1,"token":"muse-secret-…","vm_id":"…"}' autocomplete="off" spellcheck="false" required>
+        <button class="btn" type="submit">Connect</button>
+      </div>
+      <small>The token has no expiry date. When muse.ai stops taking it, the account asks for a new paste.</small>
+      <p class="msg" id="museai-msg" aria-live="polite"></p>
+    </form>
+    <div class="actions" style="margin-top:18px"><button class="btn ghost" type="button" data-act="close-panel">Cancel</button></div>
+  </div>`;
+}
+
 function windowPanelHTML() {
   const L = S.login;
   const info = LOGIN.museai;
+  // A window that couldn't open (no Chrome here) leaves the paste way open.
+  if (!L || L.status === 'error') return museChoiceHTML(L && L.message);
   if (L && L.status === 'done') return doneHTML(info.name, L);
-  const opening = !L || L.status === 'starting';
+  const opening = L.status === 'starting';
   return `<div class="panel" role="region" aria-label="Sign in with ${info.name}">
     <h3>Sign in with ${info.name}</h3>
     <p>${info.intro} HiBox keeps a Chrome profile for the account on this machine and renews its token there.</p>
@@ -4002,11 +4035,11 @@ function bindLock() {
 
 async function startLogin(provider, opts) {
   S.panel = provider;
-  if (provider === 'vertex' || (provider === 'kiro' && !opts)) {
+  if (provider === 'vertex' || ((provider === 'kiro' || provider === 'museai') && !opts)) {
     S.login = null;
     if (S.route !== 'accounts' || S.sub) location.hash = '#/accounts';
     else { patch('acct-panel', panelHTML); patch('acct-head', accountHeadHTML); }
-    $(provider === 'vertex' ? 'textarea[name="json"]' : 'input[name="start_url"]')?.focus();
+    if (provider !== 'museai') $(provider === 'vertex' ? 'textarea[name="json"]' : 'input[name="start_url"]')?.focus();
     return;
   }
   S.login = { provider, status: 'starting' };
@@ -4067,6 +4100,26 @@ async function submitPaste(form) {
 function submitKiro(form) {
   const data = Object.fromEntries(new FormData(form).entries());
   return startLogin('kiro', { start_url: (data.start_url || '').trim(), region: (data.region || '').trim() });
+}
+
+async function submitMuseToken(form) {
+  const input = form.elements.input.value.trim();
+  const msg = $('#museai-msg');
+  const btn = form.querySelector('button[type="submit"]');
+  if (!input) return;
+  btn.disabled = true;
+  btn.textContent = 'Checking…';
+  try {
+    const r = await api('/museai/token', { method: 'POST', body: JSON.stringify({ input }) });
+    S.login = { provider: 'museai', status: 'done', message: r.label };
+    patch('acct-panel', panelHTML);
+    refreshAccounts();
+  } catch (e) {
+    msg.className = 'msg err';
+    msg.textContent = e.message;
+    btn.disabled = false;
+    btn.textContent = 'Connect';
+  }
 }
 
 async function submitVertex(form) {
@@ -4338,6 +4391,7 @@ document.addEventListener('click', (e) => {
       setup?.querySelector('[data-act="setup-gateway"]')?.focus();
       return;
     }
+    case 'museai-window': return startLogin('museai', {});
     case 'start-login':
       if (S.panel === el.dataset.provider && S.login && S.login.status === 'pending') return;
       return startLogin(el.dataset.provider);
@@ -4513,6 +4567,7 @@ document.addEventListener('submit', async (e) => {
   if (kind === 'add-model') return submitAddModel(form);
   if (kind === 'billing') return saveBilling(form.dataset.id, form.elements.date.value);
   if (kind === 'vertex') return submitVertex(form);
+  if (kind === 'museai-token') return submitMuseToken(form);
   if (kind === 'kiro') return submitKiro(form);
   if (kind === 'unlock') {
     S.key = form.elements.key.value.trim();
