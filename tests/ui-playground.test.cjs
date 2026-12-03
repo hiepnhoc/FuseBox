@@ -141,3 +141,77 @@ test('the account box lists the accounts serving the model, and drops a pick tha
   assert.match(context.playAccountOptions(context.S.play), /<option value="k1">kiro@x/);
   assert.equal(context.S.play.account, '', 'two@x does not serve Claude, so any account');
 });
+
+test('an image or video model sets what the card makes, and the sample prompt follows', () => {
+  const { context, listeners, elements } = load();
+  assert.equal(context.playKindOf('muse-image'), 'image');
+  assert.equal(context.playKindOf('gpt-image-2'), 'image');
+  assert.equal(context.playKindOf('muse-video'), 'video');
+  assert.equal(context.playKindOf('grok-imagine-video-1.5'), 'video');
+  assert.equal(context.playKindOf('muse-chat'), 'text');
+  context.openPlay();
+  assert.equal(context.S.play.kind, 'text');
+  elements['#play-model'] = { value: 'muse-video' };
+  listeners.change({ target: { id: 'play-model' } });
+  const P = context.S.play;
+  assert.equal(P.kind, 'video');
+  assert.match(P.prompt, /^A small boat/, 'an untouched sample prompt is swapped');
+  const html = context.playHTML();
+  assert.match(html, /id="play-shape"/);
+  assert.match(html, /id="play-seconds"/);
+  assert.doesNotMatch(html, /id="play-account"/, 'media goes wherever routing sends it');
+  assert.match(html, />Make video</);
+  delete elements['#play-model'];
+  P.prompt = 'my own words';
+  elements['#play-kind'] = { value: 'image' };
+  listeners.change({ target: { id: 'play-kind' } });
+  assert.equal(P.kind, 'image');
+  assert.equal(P.prompt, 'my own words', 'a typed prompt is kept');
+});
+
+test('a media job is started, polled until it has a file, and shown', async () => {
+  const { context } = load();
+  const calls = [];
+  const replies = [
+    { id: 'muse_video_1', status: 'queued' },
+    { id: 'muse_video_1', status: 'running' },
+    { id: 'muse_video_1', status: 'succeeded', model: 'muse-video', url: '/v1/media/a.mp4', result: { url: '/v1/media/a.mp4' } },
+  ];
+  Object.assign(context, {
+    performance: { now: () => 0 },
+    setTimeout: (fn) => { fn(); return 0; },
+    clearTimeout: () => {},
+    AbortController,
+    DOMException,
+    encodeURIComponent,
+    fetch: async (url, init) => {
+      calls.push([init.method, url, init.body && JSON.parse(init.body)]);
+      return { ok: true, json: async () => replies.shift() };
+    },
+  });
+  context.openPlay();
+  Object.assign(context.S.play, { model: 'muse-video', kind: 'video', prompt: 'a boat', shape: '720x1280', seconds: '99' });
+  await context.runPlayMedia();
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [
+    ['POST', '/api/playground/video', { model: 'muse-video', prompt: 'a boat', size: '720x1280', seconds: 60 }],
+    ['GET', '/api/playground/video/muse_video_1', null],
+    ['GET', '/api/playground/video/muse_video_1', null],
+  ]);
+  const P = context.S.play;
+  assert.equal(P.busy, false);
+  assert.equal(P.error, '');
+  assert.deepEqual(JSON.parse(JSON.stringify(P.media)), [{ type: 'video', src: '/v1/media/a.mp4', alt: 'a boat' }]);
+  assert.match(context.playHTML(), /<video src="\/v1\/media\/a.mp4" controls/);
+});
+
+test('a failed job says why; images come as links or bytes', () => {
+  const { context } = load();
+  assert.equal(context.playJobFailed({ status: 'failed', error: { message: 'muse.ai refused' } }), 'muse.ai refused');
+  assert.equal(context.playJobFailed({ status: 'running' }), '');
+  assert.equal(context.playJobDone({ status: 'done', video: { url: 'https://x/v.mp4' } }), true);
+  const media = context.playMediaOf({ result: { data: [{ url: '/v1/media/a.webp' }, { b64_json: 'AAAA' }] } }, 'image', 'apple');
+  assert.deepEqual(JSON.parse(JSON.stringify(media)), [
+    { type: 'image', src: '/v1/media/a.webp', alt: 'apple' },
+    { type: 'image', src: 'data:image/png;base64,AAAA', alt: 'apple' },
+  ]);
+});

@@ -1,7 +1,8 @@
 'use strict';
 
 // The Models page's "Try a model" card. Send a prompt: one prompt to one model,
-// through routing like any request, streamed back. Inspect a request: paste what a
+// through routing like any request, streamed back; an image or video model makes
+// one and shows it. Inspect a request: paste what a
 // client would send and see what Fusebox would send upstream for it (the model it
 // becomes, the account, passthrough or translated, the request with credentials
 // redacted, dropped controls or the refusal), without sending anything.
@@ -10,11 +11,25 @@
 // esc, patch and the other helpers it uses.
 
 const PLAY_FORMATS = [['', 'Detect'], ['responses', 'Responses'], ['chat', 'Chat Completions'], ['messages', 'Claude Messages'], ['gemini', 'Gemini']];
+// What a model makes, from its id; the Makes box can say otherwise.
+const PLAY_KINDS = [['text', 'Text'], ['image', 'Image'], ['video', 'Video']];
+const PLAY_SHAPES = [['', 'Model picks'], ['1280x720', 'Landscape 16:9'], ['720x1280', 'Portrait 9:16'], ['1024x1024', 'Square 1:1']];
+const PLAY_PROMPTS = { text: 'Say hello in one sentence.', image: 'A red apple on a wooden table, soft morning light', video: 'A small boat on a calm lake at sunset, the camera slowly drifting closer' };
+const PLAY_POLL_MS = 3000;
+
+function playKindOf(model) {
+  const m = String(model || '').toLowerCase();
+  if (/video/.test(m)) return 'video';
+  if (/image|imagen|dall-e|imagine/.test(m)) return 'image';
+  return 'text';
+}
+
 const PLAY_SAMPLE = '{\n  "model": "claude-sonnet-5-5",\n  "max_tokens": 256,\n  "messages": [{ "role": "user", "content": "Say hello in one sentence." }]\n}';
 
 function openPlay() {
   if (S.play) return closePlay();
-  S.play = { mode: 'send', model: S.models.find((m) => m.id.startsWith('claude-'))?.id || S.models[0]?.id || '', account: '', prompt: 'Say hello in one sentence.', out: '', error: '', meta: '', busy: false, abort: null,
+  const model = S.models.find((m) => m.id.startsWith('claude-'))?.id || S.models[0]?.id || '';
+  S.play = { mode: 'send', model, kind: playKindOf(model), shape: '', seconds: '10', account: '', prompt: PLAY_PROMPTS[playKindOf(model)], out: '', error: '', meta: '', media: [], busy: false, abort: null,
     request: PLAY_SAMPLE, format: '', headers: '', client: '', inspected: null, inspectError: '' };
   patch('models-play', playHTML);
   for (const b of $$('[data-act="open-play"]')) b.setAttribute('aria-expanded', 'true');
@@ -47,7 +62,7 @@ function keepPlayDraft() {
   const P = S.play;
   const val = (sel) => $(sel)?.value;
   if (!P) return;
-  for (const [key, sel] of [['model', '#play-model'], ['account', '#play-account'], ['prompt', '#play-prompt'], ['request', '#play-request'], ['format', '#play-format'], ['headers', '#play-headers'], ['client', '#play-client']]) {
+  for (const [key, sel] of [['model', '#play-model'], ['kind', '#play-kind'], ['shape', '#play-shape'], ['seconds', '#play-seconds'], ['account', '#play-account'], ['prompt', '#play-prompt'], ['request', '#play-request'], ['format', '#play-format'], ['headers', '#play-headers'], ['client', '#play-client']]) {
     const v = val(sel);
     if (v != null) P[key] = v;
   }
@@ -63,15 +78,31 @@ function playHTML() {
 }
 
 function sendFormHTML(P) {
+  const opts = (list, picked) => list.map(([v, label]) => `<option value="${v}"${v === picked ? ' selected' : ''}>${label}</option>`).join('');
+  // Images and videos go wherever routing sends them; text can be pinned to one account.
+  const side = P.kind === 'text'
+    ? `<label for="play-account">Account</label><select id="play-account">${playAccountOptions(P)}</select>`
+    : `<label for="play-shape">Shape</label><select id="play-shape">${opts(PLAY_SHAPES, P.shape)}</select>
+        ${P.kind === 'video' ? `<label for="play-seconds">Seconds</label><input id="play-seconds" type="number" min="1" max="60" inputmode="numeric" value="${esc(P.seconds)}">` : ''}`;
+  const verb = { text: ['Send', 'Sending…'], image: ['Make image', 'Making…'], video: ['Make video', 'Making…'] }[P.kind];
   return `<form id="play-form" class="play-form">
       <div class="field"><label for="play-model">Model</label><select id="play-model" required>${playModelOptions(P.model)}</select>
-        <label for="play-account">Account</label><select id="play-account">${playAccountOptions(P)}</select></div>
+        <label for="play-kind">Makes</label><select id="play-kind">${opts(PLAY_KINDS, P.kind)}</select>
+        ${side}</div>
       <div class="field"><label for="play-prompt">Prompt</label><textarea id="play-prompt" rows="3" required>${esc(P.prompt)}</textarea></div>
-      <div class="play-actions"><button class="btn primary" type="submit"${P.busy ? ' disabled' : ''}>${P.busy ? 'Sending…' : 'Send'}</button>
+      <div class="play-actions"><button class="btn primary" type="submit"${P.busy ? ' disabled' : ''}>${P.busy ? verb[1] : verb[0]}</button>
         ${P.busy ? '<button class="btn ghost" type="button" data-act="stop-play">Stop</button>' : ''}
-        <span class="meta" id="play-meta" role="status">${esc(P.meta || 'Shows on the Usage page as the client dashboard.')}</span></div>
+        <span class="meta" id="play-meta" role="status">${esc(P.meta || (P.kind === 'video' ? 'A video takes about a minute. Shows on the Usage page as the client dashboard.' : 'Shows on the Usage page as the client dashboard.'))}</span></div>
     </form>
-    <pre class="play-out${P.error ? ' err' : ''}" id="play-out"${P.out || P.error ? '' : ' hidden'}>${esc(P.error || P.out)}</pre>`;
+    <pre class="play-out${P.error ? ' err' : ''}" id="play-out"${P.out || P.error ? '' : ' hidden'}>${esc(P.error || P.out)}</pre>
+    ${P.media.length ? `<div class="play-media">${P.media.map(playMediaHTML).join('')}</div>` : ''}`;
+}
+
+function playMediaHTML(m) {
+  const el = m.type === 'video'
+    ? `<video src="${esc(m.src)}" controls playsinline preload="metadata"></video>`
+    : `<img src="${esc(m.src)}" alt="${esc(m.alt)}">`;
+  return `<figure>${el}<figcaption><a class="link" href="${esc(m.src)}" target="_blank" rel="noopener" download>Open ${m.type}</a></figcaption></figure>`;
 }
 
 // Every id a prompt can go to, as a real list: model groups first, then the models
@@ -120,7 +151,10 @@ function pickPlayModel(id) {
   if (!P || P.busy || !id) return false;
   if (P.mode !== 'send') { keepPlayDraft(); P.mode = 'send'; }
   else keepPlayDraft();
+  const was = P.kind;
   P.model = id;
+  P.kind = playKindOf(id);
+  if (P.kind !== was && P.prompt === PLAY_PROMPTS[was]) P.prompt = PLAY_PROMPTS[P.kind];
   patch('models-play', playHTML);
   $('.play')?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
   $('#play-prompt')?.focus();
@@ -200,11 +234,13 @@ async function runInspect() {
 async function runPlay(form) {
   const P = S.play;
   if (!P || P.busy) return;
+  keepPlayDraft();
+  if (P.kind !== 'text') return runPlayMedia();
   P.model = form.querySelector('#play-model').value.trim();
   P.account = form.querySelector('#play-account')?.value || '';
   P.prompt = form.querySelector('#play-prompt').value;
   if (!P.model || !P.prompt.trim()) return;
-  Object.assign(P, { busy: true, out: '', error: '', meta: '', abort: new AbortController() });
+  Object.assign(P, { busy: true, out: '', error: '', meta: '', media: [], abort: new AbortController() });
   patch('models-play', playHTML);
   const started = performance.now();
   let first = null;
@@ -258,16 +294,96 @@ async function runPlay(form) {
   if (S.play === P) patch('models-play', playHTML);
 }
 
+// An image or video: start a job, then poll it until it has a file. Stop only stops
+// the waiting; the job finishes on the server.
+async function runPlayMedia() {
+  const P = S.play;
+  if (!P.model || !P.prompt.trim()) return;
+  const kind = P.kind;
+  Object.assign(P, { busy: true, out: '', error: '', meta: '', media: [], abort: new AbortController() });
+  patch('models-play', playHTML);
+  const started = performance.now();
+  const signal = P.abort.signal;
+  const headers = { 'content-type': 'application/json' };
+  if (S.key) headers.authorization = `Bearer ${S.key}`;
+  const call = async (method, path, body) => {
+    const res = await fetch(path, { method, headers, body: body && JSON.stringify(body), signal });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error?.message || data.error || res.statusText);
+    return data;
+  };
+  const tick = () => {
+    const meta = $('#play-meta');
+    if (meta && S.play === P && P.busy) meta.textContent = `Making ${kind === 'video' ? 'a video' : 'an image'}… ${ms(Math.round(performance.now() - started))}`;
+  };
+  try {
+    const ask = { model: P.model, prompt: P.prompt, size: P.shape || undefined };
+    if (kind === 'video') ask.seconds = Math.max(1, Math.min(60, parseInt(P.seconds, 10) || 10));
+    let job = await call('POST', `/api/playground/${kind}`, ask);
+    const id = job.id || job.task_id || job.request_id;
+    for (;;) {
+      if (playJobDone(job)) break;
+      const failed = playJobFailed(job);
+      if (failed) throw new Error(failed);
+      if (!id) throw new Error('The model answered without a job to follow');
+      tick();
+      await new Promise((ok, no) => {
+        const t = setTimeout(ok, PLAY_POLL_MS);
+        signal.addEventListener('abort', () => { clearTimeout(t); no(new DOMException('Stopped', 'AbortError')); }, { once: true });
+      });
+      job = await call('GET', `/api/playground/${kind}/${encodeURIComponent(id)}`);
+    }
+    P.media = playMediaOf(job, kind, P.prompt);
+    if (!P.media.length) throw new Error('The job finished without a file');
+    P.meta = [`Made in ${ms(Math.round(performance.now() - started))}`, job.model && `by ${job.model}`].filter(Boolean).join(' ');
+  } catch (e) {
+    if (e.name === 'AbortError') P.meta = 'Stopped waiting. The job may still finish on the server.';
+    else P.error = e.message;
+  }
+  Object.assign(P, { busy: false, abort: null });
+  if (S.play === P) patch('models-play', playHTML);
+}
+
+// muse.ai jobs say succeeded; xAI says done; either way a file means done.
+function playJobDone(job) {
+  return ['succeeded', 'completed', 'done'].includes(job.status) || (!job.status && playMediaOf(job, 'image', '').length > 0);
+}
+
+function playJobFailed(job) {
+  if (!['failed', 'expired', 'error', 'cancelled'].includes(job.status)) return '';
+  return job.error?.message || (typeof job.error === 'string' ? job.error : '') || `The job ${job.status}`;
+}
+
+function playMediaOf(job, kind, prompt) {
+  const r = job.result || job;
+  const out = [];
+  for (const d of r.data || []) {
+    if (d.url) out.push({ type: kind, src: d.url, alt: prompt });
+    else if (d.b64_json) out.push({ type: kind, src: `data:${d.mime_type || 'image/png'};base64,${d.b64_json}`, alt: prompt });
+  }
+  const url = r.url || r.video?.url || job.url || job.video?.url;
+  if (!out.length && url) out.push({ type: kind, src: url, alt: prompt });
+  return out;
+}
+
 document.addEventListener('submit', (e) => {
   if (e.target.id === 'play-form') { e.preventDefault(); runPlay(e.target); }
   else if (e.target.id === 'inspect-form') { e.preventDefault(); runInspect(); }
 });
-// A new model keeps the account only when that account serves it.
+// A new model keeps the account only when that account serves it, and sets what
+// the card makes; an untouched sample prompt follows along.
 document.addEventListener('change', (e) => {
-  if (e.target.id !== 'play-model' || !S.play) return;
+  const P = S.play;
+  if (!P || !['play-model', 'play-kind'].includes(e.target.id)) return;
+  const was = P.kind;
   keepPlayDraft();
+  if (e.target.id === 'play-model') P.kind = playKindOf(P.model);
+  if (P.kind !== was) {
+    if (P.prompt === PLAY_PROMPTS[was]) P.prompt = PLAY_PROMPTS[P.kind];
+    return patch('models-play', playHTML);
+  }
   const box = $('#play-account');
-  if (box) box.innerHTML = playAccountOptions(S.play);
+  if (box) box.innerHTML = playAccountOptions(P);
 });
 document.addEventListener('keydown', (e) => {
   if (!(e.key === 'Enter' && (e.metaKey || e.ctrlKey))) return;
