@@ -541,6 +541,8 @@ pub fn router(app: Arc<App>) -> Router<Arc<App>> {
         .route("/client-identities", get(client_identities))
         .route("/client-identities/reset", post(reset_client_identities))
         .route("/playground", post(crate::server::playground))
+        .route("/playground/{kind}", post(crate::server::playground_media))
+        .route("/playground/{kind}/{id}", get(crate::server::playground_media_status))
         .route("/procs", get(procs))
         .route("/procs/signal", post(procs_signal))
         // A pasted request may be as large as one a client sends.

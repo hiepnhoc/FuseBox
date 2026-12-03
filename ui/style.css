@@ -1558,6 +1558,10 @@ button.u-sp-row:hover { background: var(--row-hover); }
 .play-actions .meta { font-size: 12.5px; }
 .play-out { margin: 0; padding: 12px 14px; max-height: 360px; overflow: auto; font: 400 13px/1.6 var(--sans); white-space: pre-wrap; overflow-wrap: anywhere; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; }
 .play-out.err { color: var(--err); font-family: var(--mono); font-size: 12.5px; }
+.play-media { display: flex; flex-wrap: wrap; gap: 12px; }
+.play-media figure { margin: 0; display: flex; flex-direction: column; gap: 6px; max-width: 100%; }
+.play-media img, .play-media video { display: block; max-width: min(100%, 640px); max-height: 520px; height: auto; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); }
+.play-media figcaption { font-size: 12.5px; }
 @media (max-width: 759px) { .play-form { grid-template-columns: 1fr; } }
 .play .card-head { gap: 10px; }
 .inspect-form .field { display: flex; flex-direction: column; gap: 6px; }
