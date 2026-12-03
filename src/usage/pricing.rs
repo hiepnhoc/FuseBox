@@ -131,6 +131,18 @@ impl ServerToolFees {
     }
 }
 
+/// Tokens counted here, because the provider reported none, are priced like any others
+/// and say so, under either calculation.
+fn label_estimated_tokens(o: &Observation, snapshot: &mut Snapshot) {
+    if snapshot.cost_nanos.is_some()
+        && ["estimated_input_tokens", "estimated_output_tokens"]
+            .iter()
+            .any(|k| o.numeric_metadata.get(*k).is_some_and(|n| *n > 0))
+    {
+        snapshot.basis = "estimated_tokens".into();
+    }
+}
+
 /// Adds per-call server-tool fees to a token cost. A counted call whose fee
 /// is unknown (code execution's time-based pricing, an unlisted provider)
 /// marks the snapshot partial and keeps the token cost, never treating the
@@ -541,13 +553,7 @@ impl Catalogue {
             "unsupported_rate_or_overflow"
         }
         .into();
-        if snapshot.cost_nanos.is_some()
-            && ["estimated_input_tokens", "estimated_output_tokens"]
-                .iter()
-                .any(|k| o.numeric_metadata.get(*k).is_some_and(|n| *n > 0))
-        {
-            snapshot.basis = "estimated_tokens".into();
-        }
+        label_estimated_tokens(o, &mut snapshot);
         add_server_tool_fees(o, &mut snapshot);
         if self.local_override {
             snapshot.basis = format!("local_override:{}", snapshot.basis);
@@ -628,6 +634,7 @@ impl Catalogue {
             "unsupported_rate_or_overflow"
         }
         .into();
+        label_estimated_tokens(o, &mut snapshot);
         add_server_tool_fees(o, &mut snapshot);
         if self.local_override {
             snapshot.basis = format!("local_override:{}", snapshot.basis);

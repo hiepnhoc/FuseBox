@@ -651,6 +651,11 @@ mod tests {
         let mut c = Collector::new();
         let v = c.tick(Utc::now(), 200);
         assert!(v.available);
+        // Only macOS has a process table to read; elsewhere the scan, and so the view, is empty.
+        if !cfg!(target_os = "macos") {
+            assert!(v.agents.is_empty() && v.others.is_empty());
+            return;
+        }
         // Run from a terminal this process is one of the others; run by an agent (a test
         // under Claude Code) it sits inside that agent's tree. Either way it is never an
         // agent row, and as one of the others it carries no actions.
@@ -667,6 +672,10 @@ mod tests {
                 assert!(o.system, "{}", o.exe);
             }
         }
+    }
+
+    #[test]
+    fn sizes_and_durations_are_written_short() {
         assert!(fmt_bytes(3 * (1 << 30) / 2).starts_with("1.5G"));
         assert_eq!(fmt_dur(Duration::seconds(3700)), "1h01m");
     }

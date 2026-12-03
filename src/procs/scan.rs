@@ -179,6 +179,7 @@ fn basename(p: &str) -> &str {
 }
 
 /// Takes repeated scans; CPU percentages come from the delta between consecutive ones.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Default)]
 pub struct Scanner {
     prev: HashMap<i32, (f64, Instant)>,
@@ -189,6 +190,7 @@ pub struct Scanner {
 }
 
 /// A process's command line, valid while its start time matches.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Default)]
 struct Cached {
     started: Option<DateTime<Utc>>,
@@ -305,6 +307,7 @@ pub struct Host {
 }
 
 /// Reads host load; `prev_ticks` is the CPU tick reading from the previous call.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Default)]
 pub struct HostReader {
     prev_ticks: Option<[u64; 4]>,
