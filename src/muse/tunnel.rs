@@ -47,6 +47,18 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
+/// muse.ai's gateway answers 502 to 504 while the account's VM is asleep.
+#[derive(Debug)]
+pub struct Asleep(pub String);
+
+impl std::fmt::Display for Asleep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "muse.ai tunnel: {}", self.0)
+    }
+}
+
+impl std::error::Error for Asleep {}
+
 pub fn url(c: &Creds) -> String {
     let mut q = url::form_urlencoded::Serializer::new(String::new());
     q.append_pair("vm_id", &c.vm_id).append_pair("auth_token", &c.token);
@@ -61,7 +73,11 @@ pub fn url(c: &Creds) -> String {
 
 impl Tunnel {
     pub async fn connect(c: &Creds) -> Result<Tunnel> {
-        let (ws, _) = match tokio::time::timeout(HANDSHAKE_TIMEOUT, tokio_tungstenite::connect_async(url(c))).await {
+        Self::connect_to(url(c)).await
+    }
+
+    async fn connect_to(url: String) -> Result<Tunnel> {
+        let (ws, _) = match tokio::time::timeout(HANDSHAKE_TIMEOUT, tokio_tungstenite::connect_async(url)).await {
             Err(_) => bail!("muse.ai tunnel: connect timed out"),
             Ok(Err(tokio_tungstenite::tungstenite::Error::Http(resp))) => {
                 let status = resp.status().as_u16();
@@ -69,6 +85,9 @@ impl Tunnel {
                 let msg = format!("{status} {}", body.chars().take(200).collect::<String>());
                 if matches!(status, 401 | 403) {
                     return Err(Refused(msg).into());
+                }
+                if matches!(status, 502..=504) {
+                    return Err(Asleep(msg).into());
                 }
                 bail!("muse.ai tunnel: {msg}");
             }
@@ -300,5 +319,37 @@ impl Lines {
 
     pub fn status(&self) -> u16 {
         self.reply.status
+    }
+}
+
+#[cfg(test)]
+mod gateway_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A gateway that answers every upgrade with `status`.
+    async fn gateway(status: &'static str) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let reply = format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                let _ = sock.write_all(reply.as_bytes()).await;
+            }
+        });
+        format!("ws://{addr}/v1/noise")
+    }
+
+    #[tokio::test]
+    async fn a_sleeping_vm_and_a_refused_token_are_told_apart() {
+        let asleep = Tunnel::connect_to(gateway("502 Bad Gateway").await).await.err().unwrap();
+        assert!(asleep.downcast_ref::<Asleep>().is_some(), "{asleep:#}");
+        assert!(asleep.to_string().starts_with("muse.ai tunnel: 502"));
+        let refused = Tunnel::connect_to(gateway("403 Forbidden").await).await.err().unwrap();
+        assert!(refused.downcast_ref::<Refused>().is_some(), "{refused:#}");
+        let other = Tunnel::connect_to(gateway("404 Not Found").await).await.err().unwrap();
+        assert!(other.downcast_ref::<Asleep>().is_none() && other.downcast_ref::<Refused>().is_none());
     }
 }
