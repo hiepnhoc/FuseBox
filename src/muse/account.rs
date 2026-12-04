@@ -12,7 +12,7 @@ use parking_lot::Mutex;
 use serde_json::{Map, Value};
 
 use super::chrome::{Browser, Minted, Probe};
-use super::tunnel::{Creds, Tunnel};
+use super::tunnel::{Asleep, Creds, Tunnel};
 use crate::accounts::{Account, Credential, OAuth};
 
 /// Chrome profiles live beside the credential files, one folder per sign-in. The
@@ -234,9 +234,61 @@ pub async fn tunnel(acct: &Account) -> Result<Arc<Tunnel>> {
     {
         return Ok(open.tunnel.clone());
     }
-    let tunnel = Arc::new(Tunnel::connect(&c).await?);
+    let tunnel = match Tunnel::connect(&c).await {
+        Ok(t) => t,
+        Err(e) if e.downcast_ref::<Asleep>().is_some() => wake(acct, &c, e).await?,
+        Err(e) => return Err(e),
+    };
+    let tunnel = Arc::new(tunnel);
     TUNNELS.lock().insert(acct.id.clone(), Open { token: c.token, tunnel: tunnel.clone() });
     Ok(tunnel)
+}
+
+/// How long a sleeping VM gets to wake up, and how often the tunnel is tried meanwhile.
+const WAKE_FOR: Duration = Duration::from_secs(90);
+const WAKE_TRY_EVERY: Duration = Duration::from_secs(3);
+
+/// One wake-up at a time: each opens a Chrome window.
+static WAKING: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
+
+/// muse.ai lets an account's VM sleep and wakes it when the web app opens, so a
+/// gateway 502 opens muse.ai in a headless Chrome on the account's profile and
+/// tries the tunnel until the VM answers. A pasted account has no profile.
+async fn wake(acct: &Account, c: &Creds, asleep: anyhow::Error) -> Result<Tunnel> {
+    let dir = match &*acct.cred.read() {
+        Credential::OAuth(o) if raw_str(&o.raw, "chrome_profile").is_some() => profile(o)?,
+        _ => bail!(
+            "{asleep:#}: muse.ai's VM for this account is asleep; open muse.ai in a browser to wake it, then try again"
+        ),
+    };
+    let _one = WAKING.lock().await;
+    // Another request may have woken it while this one waited.
+    if let Ok(t) = Tunnel::connect(c).await {
+        return Ok(t);
+    }
+    tracing::info!(account = %acct.id, "muse.ai VM is asleep; opening muse.ai to wake it");
+    let browser = Browser::launch(&dir, true).await?;
+    let started = std::time::Instant::now();
+    let mut last = asleep;
+    let woke = loop {
+        tokio::time::sleep(WAKE_TRY_EVERY).await;
+        match Tunnel::connect(c).await {
+            Ok(t) => break Some(t),
+            Err(e) if e.downcast_ref::<Asleep>().is_some() && started.elapsed() < WAKE_FOR => last = e,
+            Err(e) => {
+                last = e;
+                break None;
+            }
+        }
+    };
+    browser.close().await;
+    match woke {
+        Some(t) => {
+            tracing::info!(account = %acct.id, secs = started.elapsed().as_secs(), "muse.ai VM woke up");
+            Ok(t)
+        }
+        None => Err(last.context("muse.ai's VM did not wake up")),
+    }
 }
 
 /// Drops an account's tunnel, so the next request opens one with fresh credentials.
