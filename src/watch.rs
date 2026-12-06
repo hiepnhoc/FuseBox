@@ -252,6 +252,8 @@ pub fn apply_live(app: &App, ingested: IngestedLive) {
             input_tokens: turn.tokens.input.unwrap_or(0).saturating_add(turn.tokens.cache_write.unwrap_or(0)),
             output_tokens: turn.tokens.output.unwrap_or(0),
             cache_tokens: turn.tokens.cache_read.unwrap_or(0),
+            // T3 Code reports tokens, not a provider credit charge.
+            credits: None,
             usage_completeness,
             failure_kind: if turn.status == 499 { Some("downstream_disconnect") } else { None },
             stream: true,
