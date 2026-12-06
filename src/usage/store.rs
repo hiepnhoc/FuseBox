@@ -57,7 +57,7 @@ const LEGACY_ENTRY_COLUMNS: &str = "id,source,origin_id,source_event_id,canonica
 const LEGACY_WINNER_ORDER: &str = "trust_rank,CASE completeness WHEN 'complete' THEN 0 WHEN 'partial' THEN 1 ELSE 2 END,known_fields DESC,COALESCE(output,-1) DESC,source,origin_id,source_event_id,fingerprint";
 // Compare TTL evidence only after the primary categories. Schema-4 rows have no
 // OpenAI lifetimes, so existing winners remain stable through migration.
-const WINNER_ORDER: &str = "trust_rank,CASE completeness WHEN 'complete' THEN 0 WHEN 'partial' THEN 1 ELSE 2 END,known_fields DESC,((write_30m IS NOT NULL)+(write_12h IS NOT NULL)) DESC,COALESCE(output,-1) DESC,source,origin_id,source_event_id,fingerprint";
+const WINNER_ORDER: &str = "trust_rank,CASE completeness WHEN 'complete' THEN 0 WHEN 'partial' THEN 1 ELSE 2 END,known_fields DESC,((write_30m IS NOT NULL)+(write_12h IS NOT NULL)) DESC,COALESCE(output,-1) DESC,(account_id IS NOT NULL) DESC,source,origin_id,source_event_id,fingerprint";
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
 enum Command {
     Observe(Box<Observation>),
@@ -1179,7 +1179,7 @@ pub fn suppress_source_event(
     source_event_id: &str,
     reason: &str,
 ) -> Result<Value> {
-    if !matches!(source, "codex" | "claude_code") {
+    if !matches!(source, "codex" | "claude_code" | "antigravity" | "t3_code") {
         bail!("only native fallback observations may be suppressed");
     }
     super::types::valid_label(source_event_id).map_err(|e| anyhow!(e))?;
@@ -1193,7 +1193,7 @@ pub fn suppress_origin_event(
     origin: &str,
     reason: &str,
 ) -> Result<Value> {
-    if !matches!(source, "codex" | "claude_code") {
+    if !matches!(source, "codex" | "claude_code" | "antigravity" | "t3_code") {
         bail!("only native fallback observations may be suppressed");
     }
     for label in [source_event_id, origin, reason] {

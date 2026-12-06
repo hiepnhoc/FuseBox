@@ -140,8 +140,8 @@ const LOGIN = {
   kiro: { name: 'Kiro', intro: 'Connect a Kiro account: AWS Builder ID, or your organisation’s IAM Identity Center.', example: 'http://127.0.0.1:…/oauth/callback?code=…&state=…' },
 };
 const DEVICE_CODE = new Set(['kimi', 'xai', 'meta']);
-const CLIENT = { openai: 'OpenAI', responses: 'Responses', claude: 'Anthropic', gemini: 'Gemini' };
-const ENDPOINT = { openai: '/v1/chat/completions', responses: '/v1/responses', claude: '/v1/messages', gemini: '/v1beta/models' };
+const CLIENT = { openai: 'OpenAI', responses: 'Responses', claude: 'Anthropic', gemini: 'Gemini', t3_code: 'T3 Code' };
+const ENDPOINT = { openai: '/v1/chat/completions', responses: '/v1/responses', claude: '/v1/messages', gemini: '/v1beta/models', t3_code: 'T3 Code (collector)' };
 
 // Real provider logos live in the inline sprite (ui/logos.svg). OpenAI-compatible
 // groups get their vendor's logo when the name gives it away.
@@ -331,7 +331,7 @@ async function loadAll() {
   const [overview, accounts, requests, models, routeData] = await Promise.all([
     api('/overview'), api('/accounts'), api(requestsPath(full)), api('/models'), routes ? api('/routes') : null,
   ]);
-  Object.assign(S, { overview, accounts, requests, models, requestsFull: wholeLog(requests, full), locked: null });
+  Object.assign(S, { overview, accounts: withGroupWindows(accounts), requests, models, requestsFull: wholeLog(requests, full), locked: null });
   if (routeData) Object.assign(S, { routes: routeData, routesStale: false });
   overviewAt = Date.now();
 }
@@ -422,7 +422,7 @@ async function runRefresh() {
         ]);
         if (controller.signal.aborted || S.locked || results.some((r) => r.status === 'rejected')) continue;
         const [accounts, overview, models, routeData] = results.map((r) => r.value);
-        if (accounts) S.accounts = accounts;
+        if (accounts) S.accounts = withGroupWindows(accounts);
         if (overview) { S.overview = overview; overviewAt = Date.now(); }
         if (models) { S.models = models; refreshSetups(); }
         if (routeData) Object.assign(S, { routes: routeData, routesStale: false });
@@ -780,7 +780,6 @@ function refreshViews() {
     patchFigures();
     patchBars();
     patch('ov-subs', ovSubsHTML);
-    patchChanged('ov-pool', ovPoolHTML);
     patch('ov-other', ovOtherHTML);
     patch('recent', recentHTML);
   } else if (S.route === 'accounts') {
@@ -920,7 +919,9 @@ const CODEX_PLAN_NAMES = new Map([['chatgptprolite', 'Pro 100'], ['chatgptpro', 
 // Claude renamed Max 5x and Max 20x on 30 October 2026; their tier identifiers stayed.
 const CLAUDE_PLAN_NAMES = new Map([['max_5x', 'Max'], ['max_20x', 'Ultra']]);
 // A provider-reported display name (Claude's, Meta's tier name) wins over any tier identifier.
+// Google names Antigravity's plans "Google AI Ultra", "Google AI Pro": the list says "Ultra".
 const planName = (a) => (a.provider === 'codex' && CODEX_PLAN_NAMES.get(a.quota?.subscription_plan))
+  || (a.provider === 'antigravity' && a.quota?.plan_name && a.quota.plan_name.replace(/^Google AI\s+/i, ''))
   || a.quota?.plan_name
   || (a.provider === 'claude' && CLAUDE_PLAN_NAMES.get(a.quota?.plan))
   || (a.quota && a.quota.plan ? cap(String(a.quota.plan).replace(/[_-]+/g, ' ')) : '');
@@ -928,6 +929,7 @@ const planName = (a) => (a.provider === 'codex' && CODEX_PLAN_NAMES.get(a.quota?
 // "Claude · OAuth · token valid 5h 11m"
 function acctSub(a) {
   const parts = [provName(a), authName(a)];
+  if (a.watch) return [...parts, watchReadText(a)].join(' · ');
   if (a.kind === 'oauth' && a.expires_at) {
     const secs = (Date.parse(a.expires_at) - Date.now()) / 1000;
     parts.push(secs > 0 ? `token valid ${span(secs)}` : 'token expired');
@@ -941,9 +943,41 @@ const accountOf = (r) => (r.account_id && accountById(r.account_id)) || (S.accou
 
 const SIGNIN_ERR = /invalid_grant|refresh token|sign in again|re-?authenticat|unauthori[sz]ed|\b401\b|token (?:has )?expired|expired token|revoked/i;
 
+// Watch-only Antigravity accounts (src/watch.rs): a usage collector reads their quota
+// automatically with Google's own agy CLI. Fusebox has no sign-in for them and never
+// sends requests to them.
+const WATCH_STALE_MS = 20 * 60 * 1000;
+const watchWhere = (a) => (S.private && a.watch?.collector_label ? HIDDEN : a.watch?.collector_label || 'its collector');
+// "read by The Dragon 3m ago", or why there is no reading.
+function watchReadText(a) {
+  const w = a.watch;
+  if (!w?.read_at) return `waiting for ${watchWhere(a)}`;
+  return `read by ${watchWhere(a)} ${ago(w.read_at)}`;
+}
+// Only what needs someone at the collector: the numbers on the account stay as they were.
+function watchAlert(a, st) {
+  const shown = a.watch.numbers_read_at ? ` The numbers shown were read ${ago(a.watch.numbers_read_at)}.` : '';
+  const detail = a.watch.revoked
+    ? `Its collector was revoked. Choose another collector for it, or remove the account.${shown}`
+    : `agy on ${watchWhere(a)} has no Google sign-in. Run agy there once and sign in.${shown}`;
+  return { lvl: 'warn', id: a.id, title: st.word, detail, act: 'View' };
+}
+function watchState(a) {
+  const w = a.watch;
+  if (w.revoked) return { cls: 'error', dot: 'err', word: 'Collector revoked' };
+  if (!w.state) return { cls: 'watch', dot: 'idle', word: 'Waiting' };
+  if (w.state === 'signed_out') return { cls: 'error', dot: 'err', word: 'agy signed out' };
+  if (w.state === 'unavailable') return { cls: 'watch stale', dot: 'warn', word: 'No reading' };
+  if (Date.now() - Date.parse(w.read_at) > WATCH_STALE_MS) return { cls: 'watch stale', dot: 'warn', word: 'Stale' };
+  return { cls: 'watch', dot: 'ok', word: 'Ready' };
+}
+
 // What state an account is in, and the word the dashboard uses for it.
 function acctState(a) {
+  if (a.watch) return watchState(a);
   if (a.disabled) return { cls: 'disabled', dot: 'idle', word: 'Disabled' };
+  // Google holds an Antigravity account out until its owner appeals or verifies.
+  if (a.google_hold) return { cls: 'error', dot: 'err', word: a.google_hold.kind === 'suspended' ? 'Suspended' : 'Verify', hold: a.google_hold };
   const cds = Object.entries(a.cooldowns || {}).sort((x, y) => Date.parse(y[1]) - Date.parse(x[1]));
   if (cds.length) {
     const [model, until] = cds[0];
@@ -960,19 +994,23 @@ function acctState(a) {
 const inFlight = (a) => (S.load && S.load[a.id] ? S.load[a.id].in_flight : 0);
 const liveSessions = (a) => (S.load && S.load[a.id] ? S.load[a.id].sessions : 0);
 
-// A ready account carrying requests lights its lamp and reads Serving.
+// A ready account carrying requests lights its lamp and reads Serving; a watch-only
+// account with active collector runs does the same.
 function statusHTML(a, size = '') {
   const st = acctState(a);
-  const n = st.cls === 'ready' ? inFlight(a) : 0;
+  const n = st.cls === 'ready' || st.cls === 'watch' ? inFlight(a) : 0;
   const attrs = `data-status="${esc(a.id)}"${size ? ` data-size="${size}"` : ''}`;
   const dot = (cls) => `<span class="dot ${cls}${size ? ` s${size}` : ''}"></span>`;
-  if (n) return `<span class="status serving" ${attrs} title="${plural(n, 'request')} in flight">${dot('ok lamp')}<span>Serving ${fmt(n)}</span></span>`;
+  if (n) {
+    const tip = st.cls === 'watch' ? `${plural(n, 'run')} active in T3 Code` : `${plural(n, 'request')} in flight`;
+    return `<span class="status serving" ${attrs} title="${tip}">${dot('ok lamp')}<span>Serving ${fmt(n)}</span></span>`;
+  }
   return `<span class="status ${st.cls}" ${attrs}>${dot(st.dot)}<span>${st.html || st.word}</span></span>`;
 }
 const statusWord = (a) => {
   const st = acctState(a);
   if (st.cls === 'cooling') return st.resetUnknown ? st.word : `Cooling ${left(st.until)}`;
-  return st.cls === 'ready' && inFlight(a) ? `Serving ${fmt(inFlight(a))}` : st.word;
+  return (st.cls === 'ready' || st.cls === 'watch') && inFlight(a) ? `Serving ${fmt(inFlight(a))}` : st.word;
 };
 
 // When an account was last busy, and how many coding sessions are on it.
@@ -1031,8 +1069,53 @@ const noShortNote = (a) => (noShortLimit(a) ? ' · no 5h limit' : '')
   // Meta's key mint says when the subscription has lapsed; its meters then stop moving.
   + (a.quota?.subscription_inactive ? ' · subscription inactive' : '');
 
+// ---------------------------------------------------------------- model group windows
+
+// Antigravity reports a 5-hour and a weekly limit for each group of models ("Gemini
+// Models", "Claude and GPT models"), not for the account, as limits named "<group> ·
+// <window>". They are drawn as windows: Gemini's as the account's own meters, every other
+// group as a child row ("↳ Claude & GPT"), as Claude's Fable weekly is. `group` names the
+// group and `covers` keeps which models it limits.
+const GROUP_WINDOWS = { '5h': '5h', weekly: 'week', week: 'week', daily: 'day', day: 'day' };
+const groupLabel = (name) => String(name).replace(/\s+models$/i, '').replace(/\s+and\s+/gi, ' & ').trim();
+function groupWindows(a) {
+  const q = a.quota;
+  if (!q || q.windows?.length || !q.limits?.length) return a;
+  const found = [];
+  const rest = [];
+  for (const l of q.limits) {
+    const m = /^(.+) · (\S+)$/.exec(l.name || '');
+    const name = m && GROUP_WINDOWS[m[2].toLowerCase()];
+    const kind = l.scope?.kind;
+    if (!name || !['model_families', 'models'].includes(kind) || typeof l.used_percent !== 'number' || l.enabled === false) rest.push(l);
+    else found.push({ group: groupLabel(m[1]), name, used: l.used_percent, resets_at: l.resets_at, covers: l.scope });
+  }
+  if (!found.length) return a;
+  const groups = [...new Set(found.map((w) => w.group))];
+  const main = groups.find((g) => /^gemini$/i.test(g)) || groups.find((g) => /gemini/i.test(g)) || groups[0];
+  const windows = found.map((w) => (w.group === main ? w : { ...w, model: w.group }))
+    .sort((x, y) => (x.group === main ? 0 : 1) - (y.group === main ? 0 : 1) || groups.indexOf(x.group) - groups.indexOf(y.group)
+      || (windowSeconds(x) || 0) - (windowSeconds(y) || 0));
+  return { ...a, quota: { ...q, windows, limits: rest } };
+}
+
+const withGroupWindows = (list) => list.map(groupWindows);
+
+// Whether a window's model group limits `model` (every window without a group does).
+// Families are name prefixes or `*` patterns, less `!` ones (as `in_families` in src/quota.rs).
+function covers(w, model) {
+  const scope = w?.covers;
+  if (!scope || model === '*') return true;
+  const id = String(model).toLowerCase();
+  if (scope.kind === 'models') return scope.value.some((m) => m.toLowerCase() === id);
+  const literal = (x) => x.replace(/[.+?^${}()|[\]\\]/g, '\\$&');
+  const match = (p) => (p.includes('*') ? new RegExp('^' + p.split('*').map(literal).join('.*') + '$', 'i').test(id) : id.startsWith(p.toLowerCase()));
+  return scope.value.some((p) => !p.startsWith('!') && match(p)) && !scope.value.some((p) => p.startsWith('!') && match(p.slice(1)));
+}
+
 const windowLabel = (w, short) => (w && w.name === 'month' ? 'MO' : w && !['week', 'day'].includes(w.name) ? w.name.toUpperCase() : short ? '5H' : w && w.name === 'day' ? 'DAY' : 'WK');
-const windowTitle = (w) => (/^\d+h$/.test(w.name) ? `${w.name.replace('h', '')}-hour` : w.name === 'day' ? 'Daily' : w.name === 'month' ? 'Monthly' : w.name.startsWith('week') ? (w.name === 'week' ? 'Weekly' : `Weekly · ${w.name.slice(5)}`) : w.name);
+const windowTitle = (w) => (w.group && !w.model ? `${w.group} ${plainTitle(w).toLowerCase()}` : plainTitle(w));
+const plainTitle = (w) => (/^\d+h$/.test(w.name) ? `${w.name.replace('h', '')}-hour` : w.name === 'day' ? 'Daily' : w.name === 'month' ? 'Monthly' : w.name.startsWith('week') ? (w.name === 'week' ? 'Weekly' : `Weekly · ${w.name.slice(5)}`) : w.name);
 
 // A window's length from its name ("5h", "day", "week"), in seconds. A model's window
 // ("week fable") is as long as its first word says, as in src/attribution.rs.
@@ -1059,7 +1142,7 @@ function windowSpent(a, w) {
   if (!w || !w.resets_at) return false;
   const renews = Date.parse(w.resets_at) - 60000;
   const kinds = a.cooldown_kinds || {};
-  return Object.entries(a.cooldowns || {}).some(([model, until]) => kinds[model] === 'quota' && Date.parse(until) >= renews);
+  return Object.entries(a.cooldowns || {}).some(([model, until]) => kinds[model] === 'quota' && covers(w, model) && Date.parse(until) >= renews);
 }
 
 // 20 segments of 5%, lit for the displayed share, coloured by how much is used. A thin
@@ -1109,21 +1192,26 @@ const metersHTML = (a) => `<div class="meters">${!a.quota?.windows?.length && a.
 // account's or pool's rows, "↳ Fable", and takes its state colour as a whole when it runs
 // low. A wide list gives it a line of its own, its label under the name and its meter
 // under WK; on a phone it follows WK in the meters.
-function childRowHTML(model, cells, cls, wide) {
+// A model with several windows (Antigravity's Claude & GPT group: 5-hour and weekly) labels
+// each row by its window, "5H" and "WK", and names the model once, on the first; a phone
+// gives that name a line of its own.
+function childRowHTML(model, cells, cls, wide, windowCap = '', named = true) {
   const label = `<span class="sub-label"><span aria-hidden="true">↳ </span>${esc(cap(model))}</span>`;
   const level = cls ? ` data-level="${cls}"` : '';
-  return wide
-    ? `<div class="subline"${level}><span class="c-idx"></span>${label}<div class="meters"><div class="mrow"><span class="capsm"></span>${cells}</div></div></div>`
-    : `<div class="mrow sub-row"${level}>${label}${cells}</div>`;
+  if (wide) return `<div class="subline"${level}><span class="c-idx"></span>${named ? label : '<span class="sub-label"></span>'}<div class="meters"><div class="mrow"><span class="capsm">${esc(windowCap)}</span>${cells}</div></div></div>`;
+  if (!windowCap) return `<div class="mrow sub-row"${level}>${label}${cells}</div>`;
+  return `${named ? `<div class="mrow sub-row sub-head">${label}</div>` : ''}<div class="mrow sub-row"${level}><span class="capsm">${esc(windowCap)}</span>${cells}</div>`;
 }
 
 // An account's model windows as child rows, each drawn as its own rows are.
 function scopedRowsHTML(a, wide) {
-  return scopedWindows(a).map((w) => {
+  const list = scopedWindows(a);
+  return list.map((w, i) => {
     const title = scopedTitle(w);
     const tip = w.resets_at ? ` title="${esc(title)} window resets ${esc(fullResetTime(w.resets_at))}"` : '';
     const cells = `${segsHTML(w, `${title} window`)}${pctHTML(w)}<span class="rst"${tip}>${w.resets_at ? `↺ ${liveLeft(w.resets_at, true)}` : ''}</span>`;
-    return childRowHTML(w.model, cells, quotaOf(w)?.cls, wide);
+    const several = list.filter((x) => x.model === w.model).length > 1;
+    return childRowHTML(w.model, cells, quotaOf(w)?.cls, wide, several ? windowLabel(w, /^\d+h$/.test(w.name)) : '', i === 0 || list[i - 1].model !== w.model);
   }).join('');
 }
 
@@ -1175,7 +1263,7 @@ function quotaLimitsHTML(a, compact = false) {
 
 // Windows limited to one model ("week opus" on some Claude plans), shown on the account page.
 const scopedWindows = (a) => ((a.quota && a.quota.windows) || []).filter((w) => w.model && quotaOf(w))
-  .sort((x, y) => String(x.name).localeCompare(String(y.name)));
+  .sort((x, y) => String(x.model).localeCompare(String(y.model)) || (windowSeconds(x) || 0) - (windowSeconds(y) || 0));
 const scopedTitle = (w) => `${cap(w.model)} ${windowTitle({ name: w.name.split(' ')[0] }).toLowerCase()}`;
 
 function windowBlockHTML(a, w, title, size) {
@@ -1288,6 +1376,10 @@ function alertsList() {
   for (const a of accounts) {
     if (a.disabled) continue;
     const st = acctState(a);
+    if (a.watch) {
+      if (st.cls === 'error') out.push(watchAlert(a, st));
+      continue;
+    }
     if (st.cls === 'cooling' && st.kind === 'quota') {
       const spent = [windowOf(a, true), windowOf(a, false)].find((w) => w && w.used >= 100);
       const back = spent?.resets_at || st.until;
@@ -1301,7 +1393,9 @@ function alertsList() {
       out.push({ lvl: 'warn', id: a.id, title: 'Rate limited',
         detail: `${st.model === '*' ? 'Every model' : st.model} is paused until ${when(st.until)}, in ${left(st.until)}.`, act: 'View' });
     }
-    if (st.cls === 'error') {
+    if (st.hold) {
+      out.push({ lvl: 'err', id: a.id, title: holdTitle(st.hold), detail: holdDetail(st.hold), act: 'View' });
+    } else if (st.cls === 'error') {
       out.push(st.signin
         ? { lvl: 'err', id: a.id, title: 'Sign-in expired', detail: 'Token refresh failed. Sign in again to put it back in rotation.', act: 'Sign in', signin: true }
         : { lvl: 'err', id: a.id, title: 'Account error', detail: String(hideEmails(a.last_error)).slice(0, 160), act: 'View' });
@@ -1315,21 +1409,29 @@ function alertsList() {
   return out.sort((x, y) => (x.lvl === y.lvl ? 0 : x.lvl === 'err' ? -1 : 1));
 }
 
+// Google's hold on an Antigravity account: suspended, or waiting to be verified.
+const holdTitle = (h) => (h.kind === 'suspended' ? 'Suspended by Google' : 'Google asks to verify this account');
+const holdDetail = (h) => (h.kind === 'suspended'
+  ? 'Google suspended it for a terms-of-service violation. Requests skip it until you appeal and clear its error.'
+  : 'Requests skip it until you verify it with Google. Fusebox checks every 10 minutes.');
+// Google's appeal or verify page, shown only as an https link to a Google domain.
+const holdLink = (h) => (h?.link && /^https:\/\/([a-z0-9-]+\.)*google\.com(\/|$)/i.test(h.link) ? h.link : null);
+
 function runAlert(i) {
   const al = faultsList()[Number(i)];
   if (!al) return;
   closeFaults();
   if (al.kind === 'storage') { location.hash = al.path || '#/usage'; return; }
-  if (!al.id) return showPools();
+  if (!al.id) return showSubscriptions();
   const a = accountById(al.id);
   if (al.signin && a) return signInAgain(a);
   openAccount(al.id);
 }
 
-// A provider's pace warning opens on the overview's combined limits, after the route
-// change has scrolled to the top.
-function showPools() {
-  const show = () => $('#ov-pool')?.scrollIntoView({ block: 'start' });
+// A provider's warning opens on the overview's subscriptions, after the route change has
+// scrolled to the top.
+function showSubscriptions() {
+  const show = () => $('#ov-subs')?.scrollIntoView({ block: 'start' });
   if (S.route === 'overview') return show();
   addEventListener('hashchange', show, { once: true });
   location.hash = '#/overview';
@@ -1344,15 +1446,14 @@ function overviewHTML() {
       <div class="bars" id="bars">${barsHTML()}</div>
       <div class="axis" aria-hidden="true"><span>60 min ago</span><span>now</span></div></section>`;
   const subs = `<section class="sec" id="ov-subs" aria-label="Subscriptions">${ovSubsHTML()}</section>`;
-  const pool = `<section class="sec" id="ov-pool" aria-label="Combined weekly quota">${ovPoolHTML()}</section>`;
   const other = `<section class="sec" id="ov-other" aria-label="Other circuits">${ovOtherHTML()}</section>`;
   const latest = `<section class="sec" aria-labelledby="latest-title"><div class="sec-head"><h2 class="h-sec" id="latest-title">Latest requests</h2><span class="grow"></span><a class="link" href="#/requests">All requests →</a></div>
       <div id="recent">${recentHTML()}</div></section>`;
   if (mob()) {
     const loadSec = `<section class="sec" aria-labelledby="load-title-m"><h2 class="h-sec" id="load-title-m">Load · last 60 min</h2>${load.replace(' aria-labelledby="load-title"', '').replace('<h2 class="label" id="load-title">Load · last 60 min</h2>', '')}</section>`;
-    return main + subs + pool + loadSec + other + latest;
+    return main + subs + loadSec + other + latest;
   }
-  return `${main}${load}${subs}${pool}${other}${latest}`;
+  return `${main}${load}${subs}${other}${latest}`;
 }
 
 function figuresHTML() {
@@ -1443,10 +1544,16 @@ function routingSentence(short = false) {
   return text ? `${o.session_affinity === false ? 'requests' : 'new sessions'} ${text}` : '';
 }
 
+// The overview leaves disabled accounts out; the Accounts page still lists them.
+const ovAccounts = () => (S.accounts || []).filter((a) => !a.disabled);
+
 // "2 serving · 5 of 6 ready · smart routing…"; serving is left out while disconnected.
 function subsMeta(short = false) {
-  const subs = (S.accounts || []).filter(metered);
-  const ready = subs.filter((a) => acctState(a).cls === 'ready');
+  const subs = ovAccounts().filter(metered);
+  const ready = subs.filter((a) => {
+    const st = acctState(a);
+    return st.cls === 'ready' || (st.cls === 'watch' && st.dot === 'ok');
+  });
   const serving = S.load ? `${fmt(ready.filter((a) => inFlight(a)).length)} serving · ` : '';
   return `${serving}${fmt(ready.length)} of ${fmt(subs.length)} ready · ${routingSentence(short)}`;
 }
@@ -1464,7 +1571,7 @@ function ovSubsHTML() {
         <button class="btn" type="button" data-act="open-panel" data-panel="key">Add API key</button>
       </div></div></div>`;
   }
-  const subs = list.filter(metered);
+  const subs = ovAccounts().filter(metered);
   if (!subs.length) return '';
   // On a phone a model's child row ("↳ Fable") widens every label, so the meters stay in one column.
   const scoped = subs.some((a) => scopedWindows(a).length) ? ' scoped' : '';
@@ -1498,162 +1605,12 @@ function ovSubsHTML() {
       ${rows}</div>`;
 }
 
-// Plans count by Claude's published weekly allowance; the weights themselves are in src/pools.rs.
-const PLAN_WEIGHT_NOTE = 'Each account counts by its plan’s weekly allowance: Claude Pro 1, Max 5, Ultra 10';
-
-// How many accounts are on each known plan, most first: [["Ultra", 2], ["Pro", 1]].
-function planCounts(list) {
-  const counts = new Map();
-  for (const a of list) {
-    const name = planName(a);
-    if (name) counts.set(name, (counts.get(name) || 0) + 1);
-  }
-  return [...counts].sort((x, y) => y[1] - x[1] || x[0].localeCompare(y[0]));
-}
-
-// Server forecasts for each provider with several subscriptions; quota and resets
-// are weighted consistently in src/pools.rs and src/outlook.rs. A provider's weeks
-// limited to one model (Claude's Fable) come along as `scoped`, drawn under its own.
-function weeklyPools() {
-  const all = (S.overview && S.overview.pools) || [];
-  return all.filter((p) => p.window === 'week' && !p.model).map((p) => {
-    const list = (p.account_ids || []).map(accountById).filter(Boolean);
-    const scoped = all.filter((m) => m.provider === p.provider && m.model && String(m.window).split(' ')[0] === 'week')
-      .sort((x, y) => String(x.model).localeCompare(String(y.model)));
-    return list.length ? { ...p, account: list[0], plans: planCounts(list), scoped } : null;
-  }).filter(Boolean);
-}
-
-// A pooled window's first renewal, from its members' own readings: the forecast that
-// names the weekly one leaves model windows out.
-function poolNextReset(p) {
-  const now = Date.now();
-  let next = null;
-  for (const a of (p.account_ids || []).map(accountById).filter(Boolean)) {
-    const w = (a.quota?.windows || []).find((x) => x.name === p.window && (x.model || null) === (p.model || null));
-    const at = Date.parse(w?.resets_at);
-    if (at > now && !(Date.parse(next) <= at)) next = w.resets_at;
-  }
-  return next;
-}
-
-// The status beside the bar comes from this forecast; the bar itself is current quota.
-const POOL_OUTLOOK_NOTE = 'Forecast of the next 7 days from recent consumption and each account’s scheduled resets. Assumes usage can move between accounts. Five-hour and model limits are separate; banked resets are not predicted.';
-
-// Current combined quota, once every account reports its weekly window.
-function poolQuota(p) {
-  return p.accounts > 0 && p.reported === p.accounts ? quotaOf({ used: p.used }) : null;
-}
-
-// What the forecast assumes: the daily use, and the shortest account history behind it.
-function poolRateText(o) {
-  if (!Number.isFinite(o.rate_per_day)) return '';
-  const h = Math.floor(o.observed_hours);
-  const age = h >= 24 ? `${Math.floor(h / 24)}d${h % 24 ? ` ${h % 24}h` : ''}` : `${h}h`;
-  const short = Number.isFinite(o.observed_hours) && o.observed_hours < 168 ? ` The shortest account history is ${age}.` : '';
-  return ` · Recent use is ${quotaPercent(o.rate_per_day)} of the combined quota a day, the average of the last day and the last week of readings.${short}`;
-}
-
-function poolStatus(p) {
-  const o = p.outlook || {};
-  if (o.state === 'run_out') return { text: 'Quota gap expected', cls: 'err' };
-  if (o.state === 'tight') return { text: 'Low reserve', cls: 'warn' };
-  if (o.state === 'on_track') return { text: 'Expected to last', cls: 'good' };
-  if (o.state === 'learning') return { text: 'Learning usage', cls: '' };
-  return { text: 'Forecast unavailable', cls: '' };
-}
-
-// A pooled window as an account's row: the current quota in the selected mode with the
-// even-pace mark and the next account's reset.
-function poolCellsHTML(p, w, what, resetsAt, resetText) {
-  const q = poolQuota(w);
-  const pct = q ? `<span class="pct ${q.cls}">${esc(quotaPercent(q[S.quotaDisplay]))}</span>` : '<span class="pct dim" title="Quota not reported">–</span>';
-  const reset = resetsAt ? `<span class="rst" title="${esc(`${resetText} ${fullResetTime(resetsAt)}`)}">↺ ${liveLeft(resetsAt, true)}</span>` : '<span class="rst"></span>';
-  return `${meterHTML(q, q && w.pace, `${provName(p.account)} combined ${what}`)}${pct}${reset}`;
-}
-
-// The provider's model weeks (Fable) as child rows of its combined week.
-function poolChildRowsHTML(p, wide) {
-  return (p.scoped || []).map((m) => {
-    const name = cap(m.model);
-    return childRowHTML(m.model, poolCellsHTML(p, m, `${name} weekly`, poolNextReset(m), `Next account’s ${name} weekly limit resets`), poolQuota(m)?.cls, wide);
-  }).join('');
-}
-
-// The combined week's meter; on a phone its model weeks follow inside it, while a wide
-// row gives them lines of their own.
-function poolMeterHTML(p, wide = false) {
-  const week = `<div class="mrow"><span class="capsm">WK</span>${poolCellsHTML(p, p, 'weekly', p.outlook?.next_reset_at, 'Next account resets')}</div>`;
-  return `<div class="meters">${week}${wide ? '' : poolChildRowsHTML(p, false)}</div>`;
-}
-
-function poolStatusHTML(p) {
-  const o = p.outlook || {};
-  const status = poolStatus(p);
-  let detail = 'Next 7 days at recent usage';
-  if (o.state === 'run_out') {
-    detail = o.exhausts_at && o.recovers_at ? `Runs out ${when(o.exhausts_at)} · Back ${when(o.recovers_at)}` : 'Expected to exhaust weekly quota';
-  } else if (o.state === 'learning') {
-    detail = o.learning_until ? `Estimate after ${when(o.learning_until)}` : 'Needs 6h of recent quota readings';
-  } else if (!['on_track', 'tight'].includes(o.state)) {
-    detail = ({ stale_readings: 'Quota readings are stale', missing_quota: 'Waiting for every account’s weekly quota',
-      missing_reset: 'Waiting for every account’s reset time', awaiting_reset: 'Waiting for reset confirmation',
-      unavailable_account: 'An account needs to sign in again' })[o.reason] || 'Waiting for quota history';
-  }
-  const title = ['on_track', 'tight', 'run_out'].includes(o.state) ? POOL_OUTLOOK_NOTE + poolRateText(o) : '';
-  return `<span class="pool-gap ${status.cls}"${title ? ` title="${esc(title)}"` : ''}>${status.text}</span><span class="pool-note">${esc(detail)}</span>`;
-}
-
-// "3 accounts · Ultra" when they share a plan, "2 Ultra, 1 Pro" when every plan is known
-// and they differ, and the count first whenever some plan or weekly window is missing.
-function poolCount(p) {
-  const count = p.reported < p.accounts ? `${fmt(p.reported)} of ${plural(p.accounts, 'account')} reporting` : plural(p.accounts, 'account');
-  const plans = p.plans || [];
-  const known = plans.reduce((sum, [, n]) => sum + n, 0);
-  if (plans.length === 1 && known === p.accounts) return `${count} · ${plans[0][0]}`;
-  const mix = plans.map(([name, n]) => `${fmt(n)} ${name}`).join(', ');
-  if (mix && known === p.accounts && p.reported === p.accounts) return mix;
-  return [count, mix].filter(Boolean).join(' · ');
-}
-
-// How the accounts of each pool count: by plan allowance, or equally when a plan is unknown.
-function poolBasis(pools) {
-  const names = (priced) => pools.filter((p) => !!p.priced === priced).map((p) => provName(p.account)).join(', ');
-  const [priced, equal] = [names(true), names(false)];
-  if (!equal) return 'Each provider’s subscriptions together, weighted by plan allowance';
-  if (!priced) return 'Each provider’s subscriptions together, weighted equally';
-  return `${priced} weighted by plan allowance, ${equal} equally`;
-}
-// Each provider's weekly quota now; the status says whether it lasts until the coming resets.
-function ovPoolHTML() {
-  const pools = weeklyPools();
-  if (!pools.length) return '';
-  const note = pools.some((p) => p.priced) ? ` title="${esc(PLAN_WEIGHT_NOTE)}"` : '';
-  const heading = `<div class="sec-head"><h2 class="h-sec">Combined weekly quota</h2><span class="meta"${note}>${esc(poolBasis(pools))}</span></div>`;
-  const scoped = pools.some((p) => p.scoped.length) ? ' scoped' : '';
-  if (mob()) {
-    const items = pools.map((p) => `<div class="item">
-        <div class="item-top">${acctLogo(p.account, 18)}<div class="cell2"><span>${esc(provName(p.account))}</span><span>${esc(poolCount(p))}</span></div></div>
-        <div class="indent">${poolMeterHTML(p)}<div class="c-status">${poolStatusHTML(p)}</div></div>
-      </div>`).join('');
-    return `${heading}<div class="card stack-list pool${scoped}">${items}</div>`;
-  }
-  const rows = pools.map((p) => `<div class="tr">
-      <span class="c-idx"></span>
-      <div class="who">${acctLogo(p.account)}<div class="cell2"><span class="pool-name">${esc(provName(p.account))}</span><span class="sub">${esc(poolCount(p))}</span></div></div>
-      ${poolMeterHTML(p, true)}
-      <div class="c-status">${poolStatusHTML(p)}</div>
-      ${poolChildRowsHTML(p, true)}
-    </div>`).join('');
-  return `${heading}<div class="card table subs pool">${rows}</div>`;
-}
-
 function ovOtherHTML() {
-  const others = (S.accounts || []).filter((a) => !metered(a));
+  const others = ovAccounts().filter((a) => !metered(a));
   if (!others.length) return '';
   const cards = others.map((a) => {
     const st = acctState(a);
-    return `<button class="circuit${a.disabled ? ' off' : ''}" type="button" data-act="open-acc" data-id="${esc(a.id)}">
+    return `<button class="circuit" type="button" data-act="open-acc" data-id="${esc(a.id)}">
       <span class="dot s7 ${st.dot}"></span>${acctLogo(a, 16)}
       <span class="cell2"><span class="prov">${esc(provName(a))}</span><span class="acc">${esc(acctLabel(a))}</span></span>
       <span class="right"><span class="${st.cls === 'ready' ? 'fg2' : `status ${st.cls}`}">${esc(statusWord(a))}</span><span class="dim">${fmt(a.counters.requests)} req</span></span>
@@ -1844,6 +1801,7 @@ const ROUTING_REASON = {
   expiring_reset: 'Expiring reset',
   new_session: 'New session',
   session_reused: 'Same session',
+  observed_via_collector: 'Direct',
   quota_exhausted: 'Moved: quota used up',
   out_of_credit: 'Moved: key out of credit',
   account_disabled: 'Moved: account disabled',
@@ -1868,6 +1826,7 @@ const SESSION_SOURCE = {
   generated_response: 'a generated response ID',
   prompt_cache_key: 'the prompt cache key',
   conversation_start: 'the conversation’s first message, as the client sent no session ID',
+  t3_code: 'T3 Code thread',
 };
 const STRATEGY_PICK = {
   'least-used': 'the account with the most quota left',
@@ -1897,6 +1856,7 @@ function whySentence(r) {
     missing_session: `The client sent no session id, so this request went to ${pick} on its own.`,
     affinity_disabled: `Session affinity is off, so each request goes to ${pick}.`,
     retry_same: 'Retried on the same account.',
+    observed_via_collector: 'Ran directly in T3 Code and was reported by a collector. Fusebox did not route this request.',
   }[r.routing_reason] || (r.account ? `It went to ${pick}.` : 'No account could take this request.');
   const tries = r.attempts > 1 ? ` It took ${COUNT[r.attempts] || r.attempts} tries.` : '';
   let end = '';
@@ -2038,15 +1998,23 @@ function renderDrawer() {
 
 function accountErrorHTML(a) {
   const local = S.errorClears[a.id];
-  if (!a.last_error && !local?.error) return '';
+  if (!a.last_error && !a.google_hold && !local?.error) return '';
   const billing = a.provider === 'claude' && /third-party apps now draw from your extra usage/i.test(a.last_error || '');
   return `<section class="account-error block" aria-label="Last error" aria-busy="${!!local?.busy}">
     ${a.last_error ? `<div class="account-error-head"><span class="label">Last error</span><button class="btn sm" type="button" data-act="clear-error" data-id="${esc(a.id)}" aria-label="Clear error for ${esc(acctLabel(a))}" ${local?.busy || !a.last_error_id ? 'disabled' : ''}>${local?.busy ? 'Clearing…' : 'Clear error'}</button></div>
     <div class="errbox">${esc(hideEmails(a.last_error))}</div>
-    <p class="meta">Clears the saved message. A new failure will appear again.</p>
+    ${a.google_hold ? holdHTML(a.google_hold) : '<p class="meta">Clears the saved message. A new failure will appear again.</p>'}
     ${billing ? '<a class="link" href="https://claude.ai/settings/usage" target="_blank" rel="noopener noreferrer">Manage extra usage</a>' : ''}` : ''}
+    ${!a.last_error && a.google_hold ? holdHTML(a.google_hold) : ''}
     ${local?.error ? `<p class="msg err" role="alert">${esc(local.error)}</p>` : ''}
   </section>`;
+}
+
+function holdHTML(h) {
+  const link = holdLink(h);
+  const what = h.kind === 'suspended' ? 'Appeal with Google' : 'Verify with Google';
+  return `<p class="meta">${esc(holdDetail(h))} Clearing the error puts it back in rotation.</p>
+    ${link ? `<a class="link" href="${esc(link)}" target="_blank" rel="noopener noreferrer">${esc(h.link_text || what)}</a>` : ''}`;
 }
 
 function drawerHTML(a) {
@@ -2106,6 +2074,7 @@ function drawerActionsHTML(a) {
   const result = tested && tested.result ? (tested.result.ok
     ? `<span class="meta" role="status">Replied “${esc(tested.result.reply || 'ok')}” in ${ms(tested.result.ms)} · ${esc(tested.result.model)}</span>`
     : `<span class="meta warn" role="status">HTTP ${tested.result.status} · ${esc(tested.result.error || 'failed')}</span>`) : '';
+  if (a.watch) return `<span class="grow"></span><button class="btn danger" type="button" data-act="confirm-delete" data-id="${esc(a.id)}">Remove</button>`;
   return `${a.kind === 'oauth' ? `<button class="btn" type="button" data-act="refresh" data-id="${esc(a.id)}">Refresh</button>` : ''}
     <button class="btn" type="button" data-act="test" data-id="${esc(a.id)}" ${a.disabled || tested?.running ? 'disabled' : ''} title="Sends one small request to this account only — no other account is tried. It counts against quota and may start a 5-hour window.">${tested?.running ? 'Testing…' : 'Test'}</button>
     ${result}
@@ -2387,8 +2356,8 @@ function breakerHTML(a) {
     return `<div class="breaker"><span class="confirm"><button class="btn sm ghost" type="button" data-act="cancel-delete">Keep</button><button class="btn sm danger" type="button" data-act="delete" data-id="${esc(a.id)}" aria-label="Confirm removing ${esc(acctLabel(a))}">Remove</button></span></div>`;
   }
   return `<div class="breaker">
-    ${a.kind === 'oauth' ? `<button class="icon-btn row" type="button" data-act="refresh" data-id="${esc(a.id)}" aria-label="Refresh ${esc(acctLabel(a))}" title="Refresh">${ICON.refresh}</button>` : '<span style="width:28px"></span>'}
-    <button class="switch" type="button" role="switch" aria-checked="${!a.disabled}" data-act="toggle" data-id="${esc(a.id)}" aria-label="${esc(acctLabel(a))} in rotation" title="${a.disabled ? 'Turn on' : 'Turn off'}"></button>
+    ${a.kind === 'oauth' && !a.watch ? `<button class="icon-btn row" type="button" data-act="refresh" data-id="${esc(a.id)}" aria-label="Refresh ${esc(acctLabel(a))}" title="Refresh">${ICON.refresh}</button>` : '<span style="width:28px"></span>'}
+    ${a.watch ? '<span class="switch-gap" title="Watch only: never in rotation"></span>' : `<button class="switch" type="button" role="switch" aria-checked="${!a.disabled}" data-act="toggle" data-id="${esc(a.id)}" aria-label="${esc(acctLabel(a))} in rotation" title="${a.disabled ? 'Turn on' : 'Turn off'}"></button>`}
     <button class="icon-btn row del" type="button" data-act="confirm-delete" data-id="${esc(a.id)}" aria-label="Remove ${esc(acctLabel(a))}" title="Remove">${ICON.trash}</button></div>`;
 }
 
@@ -2441,7 +2410,7 @@ function accountListHTML() {
     ${items || `<div class="empty">${none}</div>`}</div>`;
 }
 
-const canSignIn = (a) => a.kind !== 'api-key' && (!!LOGIN[a.provider] || a.provider === 'vertex');
+const canSignIn = (a) => !a.watch && a.kind !== 'api-key' && (!!LOGIN[a.provider] || a.provider === 'vertex');
 function signInAgain(a) {
   if (a.provider === 'vertex') return openPanel('vertex');
   if (LOGIN[a.provider]) return startLogin(a.provider);
@@ -2473,7 +2442,7 @@ function detailBodyHTML() {
        ${accountErrorHTML(a)}`
     : `<nav class="crumbs" aria-label="Breadcrumb"><a href="#/accounts">Accounts</a><span aria-hidden="true">/</span><span>${esc(provName(a))}</span><span aria-hidden="true">/</span><span aria-current="page">${esc(acctLabel(a))}</span></nav>
        <div class="det-head">${acctLogo(a, 34)}<div class="cell2"><h1>${esc(acctLabel(a))}</h1><span class="sub"><span class="mono">${idx}</span><span>${esc(acctSub(a))}</span></span></div>
-         <div class="det-actions"><span class="status-pill">${statusHTML(a)}</span>${a.kind === 'oauth' ? `<button class="btn" type="button" data-act="refresh" data-id="${esc(a.id)}">Refresh</button>` : ''}${toggle}${remove}</div></div>
+         <div class="det-actions"><span class="status-pill">${statusHTML(a)}</span>${a.kind === 'oauth' && !a.watch ? `<button class="btn" type="button" data-act="refresh" data-id="${esc(a.id)}">Refresh</button>` : ''}${a.watch ? '' : toggle}${remove}</div></div>
        ${accountErrorHTML(a)}`;
   const limits = metered(a) ? `<section class="card pad block" style="gap:20px" aria-label="Limits">
       <div class="card-head"><span class="label">Limits · ${quotaWord()}</span>${quotaControlsHTML(mob(), false)}</div>
@@ -2490,11 +2459,11 @@ function detailBodyHTML() {
         : '<div class="tr" style="display:block;padding:12px 0 14px;color:var(--fg-3)">No models cooling down. A rate limit pauses only that model on this account.</div>'}</section>` : '';
   const load = `<section class="card pad load" style="flex:none" aria-label="Load in the last 60 minutes" id="det-load">${detLoadHTML()}</section>`;
   const reqs = `<div id="det-reqs" style="display:contents">${detRequestsHTML()}</div>`;
-  const signin = `${detPriorityHTML(a)}${detSigninHTML(a)}`;
+  const signin = `${detWatchHTML(a)}${a.watch ? '' : detPriorityHTML(a)}${detSigninHTML(a)}`;
   const sessions = `<section class="card" style="padding:${mob() ? '12px 14px 4px' : '18px 20px 8px'}" aria-label="Pinned sessions" id="det-sess">${detSessionsHTML()}</section>`;
   if (mob()) {
     return `${head}${limits}${cools}${load}${reqs}${sessions}${signin}
-      <div class="acct-actions">${a.kind === 'oauth' ? `<button class="btn" type="button" data-act="refresh" data-id="${esc(a.id)}">Refresh</button>` : ''}<button class="btn" type="button" data-act="toggle" data-id="${esc(a.id)}">${a.disabled ? 'Enable' : 'Disable'}</button>${S.confirm === a.id
+      <div class="acct-actions">${a.kind === 'oauth' && !a.watch ? `<button class="btn" type="button" data-act="refresh" data-id="${esc(a.id)}">Refresh</button>` : ''}${a.watch ? '' : `<button class="btn" type="button" data-act="toggle" data-id="${esc(a.id)}">${a.disabled ? 'Enable' : 'Disable'}</button>`}${S.confirm === a.id
         ? `<button class="btn danger" type="button" data-act="delete" data-id="${esc(a.id)}" style="border-color:var(--err-btn-line)">Confirm</button>`
         : `<button class="btn danger" type="button" data-act="confirm-delete" data-id="${esc(a.id)}" style="border-color:var(--err-btn-line)">Remove</button>`}</div>`;
   }
@@ -2734,9 +2703,76 @@ function renewalLineHTML(a) {
   return `<span class="subs-line" title="${esc(renewalRow(a).join(': '))}">${r.ends ? 'Ends' : 'Renews'} ${daysAway(r.at)}</span>`;
 }
 
+// The collectors an account can take its quota from, read when an Antigravity account opens.
+async function loadWatchCollectors() {
+  if (S.watchCollectorsAt && Date.now() - S.watchCollectorsAt < 60000) return;
+  S.watchCollectorsAt = Date.now();
+  try {
+    const r = await api('/usage/status');
+    S.watchCollectors = (r.collectors || []).filter((c) => !c.revoked);
+  } catch { S.watchCollectors = []; }
+  if (S.route === 'accounts' && S.sub) patch('det-root', detailBodyHTML);
+}
+
+// Where an Antigravity account's quota comes from: a collector running Google's agy, or an
+// offer to switch to that (which removes the account's Google sign-in from Fusebox).
+function detWatchHTML(a) {
+  if (a.provider !== 'antigravity' || a.kind !== 'oauth') return '';
+  const pad = mob() ? '12px 14px' : '18px 20px';
+  const w = a.watch;
+  if (w) {
+    const where = esc(watchWhere(a));
+    const read = w.read_at ? `${esc(when(w.read_at))} · ${esc(ago(w.read_at))}` : 'Not yet';
+    const old = w.numbers_read_at && w.numbers_read_at !== w.read_at ? `<div class="kv"><span>Numbers from</span><span>${esc(ago(w.numbers_read_at))}</span></div>` : '';
+    const note = w.revoked ? `<p class="errline" style="margin:8px 0 0">The collector ${where} was revoked, so its readings are no longer taken.</p>`
+      : w.state === 'signed_out' ? `<p class="errline" style="margin:8px 0 0">agy on ${where} has no Google sign-in. Run agy there once and sign in.</p>`
+      : w.state === 'unavailable' ? `<p class="meta warn" style="margin:8px 0 0">agy on ${where} gave no quota on its last try. The collector tries again every few minutes.</p>`
+      : !w.state ? `<p class="meta" style="margin:8px 0 0">Waiting for the first reading. Run the collector on ${where} with <code>--antigravity-quota</code>.</p>` : '';
+    const stop = S.watchConfirm === a.id
+      ? `<div class="u-confirm" role="alert" style="margin-top:10px"><span class="meta">Stop watching? The account stays switched off until someone signs in to it again.</span><div class="acct-actions" style="margin-top:8px"><button class="btn ghost" type="button" data-act="watch-cancel">Keep</button><button class="btn danger" type="button" data-act="watch-unlink" data-id="${esc(a.id)}">Stop watching</button></div></div>`
+      : `<button class="btn" type="button" data-act="watch-unlink-ask" data-id="${esc(a.id)}" style="margin-top:10px">Stop watching</button>`;
+    const inst = w.account_key && w.account_key !== 'antigravity' ? `<div class="kv"><span>Instance</span><span class="mono fg2">${esc(w.account_key)}</span></div>` : '';
+    return `<section class="card" style="padding:${pad}" aria-label="Quota source"><span class="label">Quota source</span>
+      <p class="meta" style="font-size:12.5px;margin:8px 0">Google's own agy CLI reads this account's quota on ${where}, and the collector sends it here. Fusebox has no sign-in for this account and never sends requests to it.</p>
+      <div class="kv"><span>Collector</span><span>${where}</span></div>${inst}<div class="kv"><span>Last read</span><span>${read}</span></div>${old}
+      ${note}${stop}</section>`;
+  }
+  if (!S.watchCollectors) { loadWatchCollectors(); return ''; }
+  if (!S.watchCollectors.length) return '';
+  const options = S.watchCollectors.flatMap((c, ci) => {
+    const cName = S.private ? `Collector ${ci + 1}` : (c.label || c.id);
+    const quotas = (c.quota || []).filter((q) => q.source === 'antigravity');
+    if (quotas.length) {
+      return quotas.map((q, qi) => {
+        const key = q.account_key || 'antigravity';
+        const val = `${c.id}|${key}`;
+        const suffix = S.private
+          ? (quotas.length > 1 ? `Account ${qi + 1}` : 'reads quota')
+          : (q.account_label || (quotas.length > 1 ? key : 'reads quota'));
+        return `<option value="${esc(val)}">${esc(cName)} · ${esc(suffix)}</option>`;
+      });
+    }
+    return [`<option value="${esc(`${c.id}|antigravity`)}">${esc(cName)}</option>`];
+  }).join('');
+  return `<section class="card" style="padding:${pad}" aria-label="Quota source"><span class="label">Quota source</span>
+    <p class="meta" style="font-size:12.5px;margin:8px 0">Google forbids using an Antigravity sign-in outside its own apps. A collector can read this account's quota with Google's agy CLI instead. Switching removes the Google sign-in from Fusebox, and the account stops serving requests.</p>
+    <div class="u-inline"><select aria-label="Collector that reads this account's quota" id="watch-collector">${options}</select><button class="btn" type="button" data-act="watch-link" data-id="${esc(a.id)}">Watch only</button></div></section>`;
+}
+
+async function watchLink(id, picked) {
+  try {
+    const [collectorId, accountKey] = picked ? picked.split('|') : [null, null];
+    const body = accountKey ? { collector_id: collectorId, account_key: accountKey } : { collector_id: collectorId };
+    await api(`/accounts/${encodeURIComponent(id)}/watch`, { method: 'POST', body: JSON.stringify(body) });
+    S.watchConfirm = null;
+    toast(collectorId ? 'Watch only: the collector reads its quota now' : 'Stopped watching. The account is off until you sign in again.');
+    refreshAccounts();
+  } catch (e) { toast(e.message); }
+}
+
 function detSigninHTML(a) {
   const pad = mob() ? '12px 14px 4px' : '18px 20px 8px';
-  const rows = [['Method', authName(a)]];
+  const rows = [['Method', a.watch ? 'Watch only (agy)' : authName(a)]];
   if (planName(a)) rows.push(['Plan', `${provName(a)} ${planName(a)}`]);
   const after = [];
   if (a.kind === 'oauth' && a.expires_at) {
@@ -3467,7 +3503,7 @@ function reqItemHTML(r) {
 function reqMobileHTML(r) {
   const open = S.openReq === r.id;
   const acct = accountOf(r);
-  const kind = { ws: 'ws', images: 'image', video: 'video' }[r.transport] || (r.attempts > 1 ? `${r.attempts} tries` : '');
+  const kind = { ws: 'ws', images: 'image', video: 'video', collector: 'live' }[r.transport] || (r.attempts > 1 ? `${r.attempts} tries` : '');
   const err = errLineText(r);
   const client = r.client_app || `${CLIENT[r.client] || r.client} format`;
   const endpoint = (r.transport === 'images' ? '/v1/images' : r.transport === 'video' ? '/v1/videos' : ENDPOINT[r.client] || '') + (r.transport === 'ws' ? ' (websocket)' : '');
@@ -3599,9 +3635,14 @@ function failuresByModel() {
 
 function routeStepText(step, a) {
   const st = acctState(a);
+  if (a.watch) return { txt: 'Watch only · skipped', short: 'Watch only', cls: 'off' };
   if (step.state === 'disabled' || a.disabled) return { txt: 'Disabled · skipped', short: 'Disabled', cls: 'off' };
   // Held out until a sign-in, even after its error was cleared or the account reset.
   if (step.state === 'signin') return { txt: 'Sign-in expired · skipped', short: 'Sign-in expired', cls: 'err' };
+  if (step.state === 'held' || st.hold) {
+    const short = st.hold?.kind === 'verify' ? 'Verify with Google' : 'Suspended by Google';
+    return { txt: `${short} · skipped`, short, cls: 'err' };
+  }
   if (step.state === 'cooling' || st.cls === 'cooling') {
     if (st.resetUnknown) return { txt: 'Quota used up · Reset time unknown', short: 'Quota used up', cls: 'warn' };
     const until = step.until || st.until;
@@ -3962,7 +4003,7 @@ function pushDeviceInner() {
   return `<div class="cfg-list-head"><div class="cell2"><h3>This device</h3><p class="cfg-description">${esc(text)}</p></div>${actions ? `<div class="push-actions">${actions}</div>` : ''}</div>
     ${p.msg ? `<p class="msg err" role="alert">${esc(p.msg)}</p>` : ''}
     ${others.length ? `<div class="push-devices"><span class="label">Other devices</span>${others.map((d) => `<div class="push-device">
-      <span class="dot s6 ok" aria-hidden="true"></span><span class="grow"><span>${esc(d.label)}</span><span class="meta">${esc(d.kind === 'apns' ? 'iPhone app' : d.origin.replace(/^https?:\/\//, ''))} \u00b7 added ${esc(day(d.created_at))}</span></span>
+      <span class="dot s6 ok" aria-hidden="true"></span><span class="grow"><span>${esc(d.label)}</span><span class="meta">${esc(d.kind === 'apns' ? 'iPhone app' : d.kind === 'fcm' ? 'Android app' : d.origin.replace(/^https?:\/\//, ''))} \u00b7 added ${esc(day(d.created_at))}</span></span>
       <button type="button" class="btn sm" data-act="push-remove" data-id="${esc(d.id)}" ${p.busy ? 'disabled' : ''} aria-label="Remove ${esc(d.label)}">Remove</button></div>`).join('')}</div>` : ''}`;
 }
 
@@ -4172,7 +4213,7 @@ async function clearAccountError(id) {
     const updated = await api(`/accounts/${encodeURIComponent(id)}/error/clear`, { method: 'POST', body: JSON.stringify({ error_id: errorId }) });
     const current = accountById(id);
     if (current?.last_error_id === errorId) {
-      for (const field of ['last_error', 'last_error_id', 'last_error_until']) current[field] = updated[field];
+      for (const field of ['last_error', 'last_error_id', 'last_error_until', 'google_hold']) current[field] = updated[field];
     }
     delete S.errorClears[id];
     toast('Error cleared');
@@ -4321,6 +4362,10 @@ document.addEventListener('click', (e) => {
       patch('acct-timeline', resetTimelineHTML);
       return patch('acct-list', accountListHTML);
     case 'priority': return setPriority(id, Number(el.dataset.value));
+    case 'watch-link': return watchLink(id, $('#watch-collector')?.value || null);
+    case 'watch-unlink-ask': S.watchConfirm = id; return patch('det-root', detailBodyHTML);
+    case 'watch-cancel': S.watchConfirm = null; return patch('det-root', detailBodyHTML);
+    case 'watch-unlink': return watchLink(id, null);
     case 'billing-edit': return editBilling(id);
     case 'billing-cancel': return closeBilling();
     case 'billing-clear': return saveBilling(id, null);
@@ -4787,7 +4832,7 @@ async function pollOverview() {
   overviewAt = Date.now();
   try {
     S.overview = await api('/overview');
-    if (S.route === 'overview') { patchFigures(); patchBars(); patchChanged('ov-pool', ovPoolHTML); }
+    if (S.route === 'overview') { patchFigures(); patchBars(); }
     if (S.route === 'accounts' && S.sub) loadActivity(S.sub, true);
   } catch {}
 }

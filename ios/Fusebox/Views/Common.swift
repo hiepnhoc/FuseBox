@@ -232,15 +232,8 @@ struct EmptyState: View {
 /// pace so far uses the window up before it resets (DESIGN.md "Pace mark").
 struct ResetCell: View {
     var window: QuotaWindow?
-    var resetsAt: Date?
-    var runsOutEarly = false
     /// A child row running low ("↳ Fable") tints its countdown with its state colour.
     var tint: Color?
-
-    init(window: QuotaWindow?, tint: Color? = nil) { self.window = window; resetsAt = window?.resetsAt; self.tint = tint }
-    init(resetsAt: Date?, runsOutEarly: Bool = false, tint: Color? = nil) {
-        window = nil; self.resetsAt = resetsAt; self.runsOutEarly = runsOutEarly; self.tint = tint
-    }
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 30)) { ctx in
@@ -248,8 +241,8 @@ struct ResetCell: View {
             Group {
                 if let out {
                     Text("out \(Fmt.compactLeft(out, now: ctx.date))").foregroundStyle(Palette.warn)
-                } else if let resetsAt, resetsAt > ctx.date {
-                    Text("↺ \(Fmt.compactLeft(resetsAt, now: ctx.date))").foregroundStyle(runsOutEarly ? Palette.warn : tint ?? Palette.fg3)
+                } else if let resetsAt = window?.resetsAt, resetsAt > ctx.date {
+                    Text("↺ \(Fmt.compactLeft(resetsAt, now: ctx.date))").foregroundStyle(tint ?? Palette.fg3)
                 } else {
                     Text(" ")
                 }
@@ -268,7 +261,7 @@ enum MeterLabel {
 }
 
 /// One list meter row: "5H [segments] 47% ↺ 2h 14m". A `child` row is a window limited to
-/// one model under its account's or pool's own (DESIGN.md "Model rows"): "↳ Fable" in
+/// one model under its account's own (DESIGN.md "Model rows"): "↳ Fable" in
 /// sentence case, and running low, its label and countdown take the state colour too.
 struct MeterRow: View {
     var label: String
@@ -276,7 +269,6 @@ struct MeterRow: View {
     var reading: QuotaReading?
     var pace: Double?
     var window: QuotaWindow?
-    var resetsAt: Date?
     var mode: QuotaDisplay
     var height: CGFloat = 9
     var knockout = Palette.surface
@@ -315,10 +307,8 @@ struct MeterRow: View {
                 .font(Typeface.data(13, relativeTo: .footnote))
                 .foregroundStyle(reading.map { $0.level == .normal ? Palette.fg : Palette.level($0.level) } ?? Palette.fg3)
                 .frame(width: 44, alignment: .trailing)
-            Group {
-                if let window { ResetCell(window: window, tint: tint) } else { ResetCell(resetsAt: resetsAt, tint: tint) }
-            }
-            .frame(width: 72, alignment: .leading)
+            ResetCell(window: window, tint: tint)
+                .frame(width: 72, alignment: .leading)
         }
         .accessibilityElement(children: .combine)
     }
@@ -339,9 +329,17 @@ struct AccountMeters: View {
             if !account.noShortLimit { row(short: true) }
             row(short: false)
             if scoped {
-                ForEach(account.scopedWindows(), id: \.self) { w in
-                    MeterRow(label: Fmt.capitalized(w.model ?? ""), title: Quotas.scopedTitle(w), reading: QuotaReading(w),
-                             pace: Quotas.elapsed(w), window: w, mode: mode, knockout: knockout, labelWidth: labelWidth, child: true)
+                let list = account.scopedWindows()
+                ForEach(Array(list.enumerated()), id: \.element) { i, w in
+                    // A model group with several windows (Antigravity's Claude & GPT: 5-hour and
+                    // weekly) gets its name on a line of its own, then a 5H and a WK row.
+                    let several = list.filter { $0.model == w.model }.count > 1
+                    if several && (i == 0 || list[i - 1].model != w.model) {
+                        ChildHeading(name: Fmt.capitalized(w.model ?? ""))
+                    }
+                    MeterRow(label: several ? Quotas.label(w, short: Quotas.isShort(w)) : Fmt.capitalized(w.model ?? ""),
+                             title: Quotas.scopedTitle(w), reading: QuotaReading(w),
+                             pace: Quotas.elapsed(w), window: w, mode: mode, knockout: knockout, labelWidth: labelWidth, child: !several)
                 }
             }
         }
@@ -356,22 +354,39 @@ struct AccountMeters: View {
     }
 }
 
+/// A model group's name above its own 5H and WK rows: "↳ Claude & GPT".
+struct ChildHeading: View {
+    var name: String
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Text("↳ ").accessibilityHidden(true)
+            Text(name)
+        }
+        .font(Typeface.small)
+        .foregroundStyle(Palette.fg3)
+        .lineLimit(1)
+        .padding(.top, 2)
+    }
+}
+
 /// An 8pt dot and a word (DESIGN.md "Status"): Ready is an `ok` dot with an `fg-2` word;
-/// Cooling, Error and Disabled take their state colour.
+/// Cooling, Error and Disabled take their state colour. A watch-only account turns "Stale"
+/// after 20 minutes without a reading, so the dot is redrawn with the word.
 struct StatusLabel: View {
     var account: Account
     var inFlight: Int
     var font = Typeface.row
 
     var body: some View {
-        let st = account.state()
-        HStack(spacing: 7) {
-            StatusDot(inFlight > 0 && st.kind == .ready ? Palette.ok : st.color)
-            TimelineView(.periodic(from: .now, by: 30)) { ctx in
+        TimelineView(.periodic(from: .now, by: 30)) { ctx in
+            let st = account.state(now: ctx.date)
+            HStack(spacing: 7) {
+                StatusDot(inFlight > 0 && (st.kind == .ready || st.kind == .watch) ? Palette.ok : st.color)
                 Text(account.statusWord(inFlight: inFlight, now: ctx.date))
                     .font(font)
                     .lineLimit(1)
-                    .foregroundStyle(st.kind == .ready ? Palette.fg2 : st.kind == .disabled ? Palette.fg3 : st.color)
+                    .foregroundStyle(st.wordColor)
             }
         }
         .accessibilityElement(children: .combine)

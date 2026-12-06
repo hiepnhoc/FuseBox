@@ -70,11 +70,10 @@ public struct Overview: Codable, Sendable, Equatable {
     public var active: Int?
     public var series: [MinuteBucket]?
     public var accounts: AccountSummary?
-    public var pools: [Pool]?
     public var models: Int?
 
     enum CodingKeys: String, CodingKey {
-        case version, routing, totals, active, series, accounts, pools, models
+        case version, routing, totals, active, series, accounts, models
         case startedAt = "started_at", bankedResets = "banked_resets", sessionAffinity = "session_affinity"
         case managementKey = "management_key"
     }
@@ -87,46 +86,6 @@ public struct Overview: Codable, Sendable, Equatable {
     }
 }
 
-/// A provider's subscriptions together, per window: the dashboard's combined limits.
-public struct Pool: Codable, Sendable, Equatable, Identifiable {
-    public var provider: String
-    public var window: String
-    public var model: String?
-    public var accounts: Int
-    public var accountIDs: [String]?
-    public var reported: Int
-    public var used: Double?
-    public var pace: Double?
-    public var priced: Bool?
-    public var runsOutEarly: Bool?
-    public var until: Date?
-    public var outlook: Outlook?
-
-    public var id: String { "\(provider):\(window):\(model ?? "")" }
-
-    enum CodingKeys: String, CodingKey {
-        case provider, window, model, accounts, reported, used, pace, priced, until, outlook
-        case accountIDs = "account_ids", runsOutEarly = "runs_out_early"
-    }
-
-    public struct Outlook: Codable, Sendable, Equatable {
-        public var state: String?
-        public var reason: String?
-        public var nextResetAt: Date?
-        public var exhaustsAt: Date?
-        public var recoversAt: Date?
-        public var learningUntil: Date?
-        public var ratePerDay: Double?
-        public var observedHours: Double?
-
-        enum CodingKeys: String, CodingKey {
-            case state, reason
-            case nextResetAt = "next_reset_at", exhaustsAt = "exhausts_at", recoversAt = "recovers_at"
-            case learningUntil = "learning_until", ratePerDay = "rate_per_day", observedHours = "observed_hours"
-        }
-    }
-}
-
 // MARK: - Accounts
 
 public struct QuotaWindow: Codable, Sendable, Equatable, Hashable {
@@ -134,11 +93,32 @@ public struct QuotaWindow: Codable, Sendable, Equatable, Hashable {
     public var used: Double?
     public var resetsAt: Date?
     public var model: String?
+    /// The model group a window came from ("Gemini", "Claude & GPT"), and which models it
+    /// limits: Antigravity's, made from its limits (see `Quota.groupWindows`).
+    public var group: String?
+    public var covers: QuotaLimit.Scope?
 
-    enum CodingKeys: String, CodingKey { case name, used, model, resetsAt = "resets_at" }
+    enum CodingKeys: String, CodingKey { case name, used, model, group, covers, resetsAt = "resets_at" }
 
-    public init(name: String, used: Double?, resetsAt: Date? = nil, model: String? = nil) {
+    public init(name: String, used: Double?, resetsAt: Date? = nil, model: String? = nil,
+                group: String? = nil, covers: QuotaLimit.Scope? = nil) {
         self.name = name; self.used = used; self.resetsAt = resetsAt; self.model = model
+        self.group = group; self.covers = covers
+    }
+
+    /// Whether this window limits `model`: every window without a model group does. Families
+    /// are name prefixes or `*` patterns, less `!` ones (as `in_families` in src/quota.rs).
+    public func covers(model: String) -> Bool {
+        guard let covers, model != "*" else { return true }
+        let id = model.lowercased()
+        let values = covers.value ?? []
+        if covers.kind == "models" { return values.contains { $0.lowercased() == id } }
+        func matches(_ p: String) -> Bool {
+            guard p.contains("*") else { return id.hasPrefix(p.lowercased()) }
+            let pattern = "^" + p.lowercased().components(separatedBy: "*").map(NSRegularExpression.escapedPattern).joined(separator: ".*") + "$"
+            return id.range(of: pattern, options: .regularExpression) != nil
+        }
+        return values.contains { !$0.hasPrefix("!") && matches($0) } && !values.contains { $0.hasPrefix("!") && matches(String($0.dropFirst())) }
     }
 }
 
@@ -160,8 +140,24 @@ public struct QuotaLimit: Codable, Sendable, Equatable, Identifiable {
         case usedPercent = "used_percent", resetsAt = "resets_at"
     }
 
-    public struct Scope: Codable, Sendable, Equatable {
+    /// `value` is a model or feature name, or a list of models or model-name prefixes.
+    public struct Scope: Codable, Sendable, Equatable, Hashable {
         public var kind: String?
+        public var value: [String]?
+
+        enum CodingKeys: String, CodingKey { case kind, value }
+
+        public init(kind: String?, value: [String]? = nil) { self.kind = kind; self.value = value }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            kind = try c.decodeIfPresent(String.self, forKey: .kind)
+            if let list = try? c.decodeIfPresent([String].self, forKey: .value) {
+                value = list
+            } else {
+                value = (try? c.decodeIfPresent(String.self, forKey: .value)).flatMap { $0.map { [$0] } }
+            }
+        }
     }
 }
 
@@ -186,6 +182,52 @@ public struct Quota: Codable, Sendable, Equatable {
                 noFiveHourLimit: Bool? = nil, subscriptionPlan: String? = nil, renewal: Renewal? = nil) {
         self.windows = windows; self.limits = limits; self.plan = plan; self.planName = planName
         self.noFiveHourLimit = noFiveHourLimit; self.subscriptionPlan = subscriptionPlan; self.renewal = renewal
+        groupWindows()
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        windows = try c.decodeIfPresent([QuotaWindow].self, forKey: .windows)
+        limits = try c.decodeIfPresent([QuotaLimit].self, forKey: .limits)
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt)
+        plan = try c.decodeIfPresent(String.self, forKey: .plan)
+        planName = try c.decodeIfPresent(String.self, forKey: .planName)
+        noFiveHourLimit = try c.decodeIfPresent(Bool.self, forKey: .noFiveHourLimit)
+        subscriptionPlan = try c.decodeIfPresent(String.self, forKey: .subscriptionPlan)
+        renewal = try c.decodeIfPresent(Renewal.self, forKey: .renewal)
+        groupWindows()
+    }
+
+    /// Antigravity reports a 5-hour and a weekly limit for each group of models ("Gemini
+    /// Models", "Claude and GPT models"), not for the account, as limits named "<group> ·
+    /// <window>". They become windows, as the dashboard draws them (ui/app.js `groupWindows`):
+    /// Gemini's are the account's own, every other group's are limited to the group, shown
+    /// as a child row ("↳ Claude & GPT"). Anything else stays a limit.
+    mutating func groupWindows() {
+        guard (windows ?? []).isEmpty, let all = limits, !all.isEmpty else { return }
+        let names = ["5h": "5h", "weekly": "week", "week": "week", "daily": "day", "day": "day"]
+        var found: [QuotaWindow] = []
+        var rest: [QuotaLimit] = []
+        for l in all {
+            let parts = l.name.components(separatedBy: " · ")
+            guard parts.count == 2, let name = names[parts[1].lowercased()], let used = l.usedPercent, l.enabled != false,
+                  ["model_families", "models"].contains(l.scope?.kind ?? "") else { rest.append(l); continue }
+            let group = parts[0].replacingOccurrences(of: #"\s+models$"#, with: "", options: [.regularExpression, .caseInsensitive])
+                .replacingOccurrences(of: #"\s+and\s+"#, with: " & ", options: [.regularExpression, .caseInsensitive])
+            found.append(QuotaWindow(name: name, used: used, resetsAt: l.resetsAt, group: group, covers: l.scope))
+        }
+        guard !found.isEmpty else { return }
+        var groups: [String] = []
+        for w in found where !groups.contains(w.group ?? "") { groups.append(w.group ?? "") }
+        let main = groups.first { $0.lowercased() == "gemini" }
+            ?? groups.first { $0.range(of: "gemini", options: .caseInsensitive) != nil } ?? groups[0]
+        let order = { (w: QuotaWindow) in (w.group == main ? 0 : 1, groups.firstIndex(of: w.group ?? "") ?? 0, Quotas.seconds(w) ?? 0) }
+        windows = found.map { w in
+            var w = w
+            if w.group != main { w.model = w.group }
+            return w
+        }.sorted { order($0) < order($1) }
+        limits = rest
     }
 }
 
@@ -291,9 +333,11 @@ public struct Account: Codable, Sendable, Equatable, Identifiable, Hashable {
     public var bankedResets: BankedResets?
     public var bankedResetPlan: BankedResetPlan?
     public var models: [String]?
+    /// Only on a watch-only Antigravity account: the collector that reads its quota.
+    public var watch: AccountWatch?
 
     enum CodingKeys: String, CodingKey {
-        case id, provider, label, email, kind, group, file, disabled, cooldowns, counters, priority, quota, models
+        case id, provider, label, email, kind, group, file, disabled, cooldowns, counters, priority, quota, models, watch
         case cooldownKinds = "cooldown_kinds", quotaResetUnknown = "quota_reset_unknown"
         case lastError = "last_error", lastErrorID = "last_error_id", lastUsed = "last_used", expiresAt = "expires_at"
         case bankedResets = "banked_resets", bankedResetPlan = "banked_reset_plan"
@@ -311,8 +355,41 @@ public struct Account: Codable, Sendable, Equatable, Identifiable, Hashable {
         a.id == b.id && a.disabled == b.disabled && a.cooldowns == b.cooldowns && a.quota == b.quota
             && a.lastError == b.lastError && a.counters == b.counters && a.priority == b.priority
             && a.bankedResets == b.bankedResets && a.lastUsed == b.lastUsed && a.label == b.label
+            && a.watch == b.watch
     }
     public func hash(into hasher: inout Hasher) { hasher.combine(id) }
+}
+
+/// A watch-only Antigravity account's quota source (src/watch.rs `snapshot`): a usage
+/// collector reads the quota automatically with Google's own agy CLI. Fusebox has no
+/// sign-in for the account and never sends requests to it.
+public struct AccountWatch: Codable, Sendable, Equatable {
+    public var collectorID: String?
+    /// Per-instance account key within a collector (default `"antigravity"`).
+    public var accountKey: String?
+    /// Nil until the collector's first reading.
+    public var collectorLabel: String?
+    public var revoked: Bool?
+    /// How the last read went: `ok`, `signed_out`, `unavailable`; nil before the first one.
+    public var state: String?
+    public var readAt: Date?
+    public var receivedAt: Date?
+    /// When the numbers shown were read: the last good reading, older than `readAt` when
+    /// agy has lost its sign-in since.
+    public var numbersReadAt: Date?
+
+    enum CodingKeys: String, CodingKey {
+        case revoked, state
+        case collectorID = "collector_id", accountKey = "account_key", collectorLabel = "collector_label"
+        case readAt = "read_at", receivedAt = "received_at", numbersReadAt = "numbers_read_at"
+    }
+
+    public init(collectorID: String? = nil, accountKey: String? = nil, collectorLabel: String? = nil, revoked: Bool? = false, state: String? = nil,
+                readAt: Date? = nil, receivedAt: Date? = nil, numbersReadAt: Date? = nil) {
+        self.collectorID = collectorID; self.accountKey = accountKey; self.collectorLabel = collectorLabel
+        self.revoked = revoked; self.state = state
+        self.readAt = readAt; self.receivedAt = receivedAt; self.numbersReadAt = numbersReadAt
+    }
 }
 
 /// One account's last hour, and the coding sessions pinned to it.

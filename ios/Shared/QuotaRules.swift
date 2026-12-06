@@ -151,8 +151,13 @@ public enum Quotas {
         return short ? "5H" : w?.name == "day" ? "DAY" : "WK"
     }
 
-    /// "5-hour", "Weekly", "Daily", "Weekly · fable".
+    /// "5-hour", "Weekly", "Daily", "Weekly · fable"; a model group's own window "Gemini weekly".
     public static func title(_ w: QuotaWindow) -> String {
+        if let group = w.group, w.model == nil {
+            var plain = w
+            plain.group = nil
+            return "\(group) \(title(plain).lowercased())"
+        }
         if isShort(w) { return "\(w.name.dropLast())-hour" }
         if w.name == "day" { return "Daily" }
         if w.name == "week" { return "Weekly" }
@@ -167,8 +172,21 @@ public enum Quotas {
     }
 }
 
+/// A line of the account page's Quota source panel, in `fg-3`, `warn` or `err`.
+public struct WatchNote: Equatable, Sendable {
+    public enum Level: Sendable { case plain, warn, err }
+    public var text: String
+    public var level: Level
+    public init(_ text: String, _ level: Level) { self.text = text; self.level = level }
+}
+
 public struct AccountState: Equatable, Sendable {
-    public enum Kind: Sendable { case ready, cooling, error, disabled }
+    /// `watch` is a watch-only account that reads fine or waits for a reading; one whose
+    /// collector was revoked or whose agy lost its sign-in is an `error`.
+    public enum Kind: Sendable { case ready, cooling, error, disabled, watch }
+    /// A watch-only account's dot (ui/app.js `watchState`): `ok` "Watching", `warn` "No
+    /// reading" and "Stale" (its word in `warn` too), `idle` "Waiting".
+    public enum Tone: Sendable { case ok, warn, idle }
     public var kind: Kind
     public var word: String
     public var model: String?
@@ -176,6 +194,7 @@ public struct AccountState: Equatable, Sendable {
     public var cooldownKind: String?
     public var resetUnknown = false
     public var signin = false
+    public var tone: Tone = .ok
 }
 
 private let signinError = try! NSRegularExpression(
@@ -201,6 +220,10 @@ extension Account {
         let claude = ["max_5x": "Max", "max_20x": "Ultra"]
         if provider == "codex", let n = quota?.subscriptionPlan.flatMap({ codex[$0] }) { return n }
         // A provider-reported display name (Claude's, Meta's tier name) wins over any tier identifier.
+        // Google names Antigravity's plans "Google AI Ultra", "Google AI Pro": the list says "Ultra".
+        if provider == "antigravity", let n = quota?.planName, !n.isEmpty {
+            return n.replacingOccurrences(of: #"^Google AI\s+"#, with: "", options: [.regularExpression, .caseInsensitive])
+        }
         if let n = quota?.planName, !n.isEmpty { return n }
         if provider == "claude", let n = quota?.plan.flatMap({ claude[$0] }) { return n }
         guard let plan = quota?.plan, !plan.isEmpty else { return nil }
@@ -256,12 +279,27 @@ extension Account {
     /// Verified Claude Ultra and ChatGPT Pro accounts have no 5-hour limit.
     public var noShortLimit: Bool { (quota?.noFiveHourLimit ?? false) && window(short: true) == nil }
 
-    /// Windows limited to one model ("week fable"), shown on the account page.
+    /// Windows limited to one model ("week fable") or model group (Antigravity's Claude & GPT:
+    /// 5-hour, then weekly), shown on the account page.
     public func scopedWindows(now: Date = .now) -> [QuotaWindow] {
-        (quota?.windows ?? []).filter { $0.model != nil && QuotaReading($0, now: now) != nil }.sorted { $0.name < $1.name }
+        (quota?.windows ?? []).filter { $0.model != nil && QuotaReading($0, now: now) != nil }
+            .sorted { ($0.model ?? "", Quotas.seconds($0) ?? 0, $0.name) < ($1.model ?? "", Quotas.seconds($1) ?? 0, $1.name) }
     }
 
     public func state(now: Date = .now) -> AccountState {
+        if let w = watch {
+            if w.revoked == true { return AccountState(kind: .error, word: "Collector revoked") }
+            switch w.state {
+            case nil: return AccountState(kind: .watch, word: "Waiting", tone: .idle)
+            case "signed_out": return AccountState(kind: .error, word: "agy signed out")
+            case "unavailable": return AccountState(kind: .watch, word: "No reading", tone: .warn)
+            default:
+                if let read = w.readAt, now.timeIntervalSince(read) > 20 * 60 {
+                    return AccountState(kind: .watch, word: "Stale", tone: .warn)
+                }
+                return AccountState(kind: .watch, word: "Ready", tone: .ok)
+            }
+        }
         if disabled { return AccountState(kind: .disabled, word: "Disabled") }
         let cds = (cooldowns ?? [:]).compactMap { k, v in FuseboxDate.parse(v).map { (k, $0) } }
             .filter { $0.1 > now }
@@ -281,11 +319,16 @@ extension Account {
         return AccountState(kind: .ready, word: "Ready")
     }
 
+    public func isHealthyReady(now: Date = .now) -> Bool {
+        let st = state(now: now)
+        return st.kind == .ready || (st.kind == .watch && st.tone == .ok)
+    }
+
     /// "Ready", "Cooling 1h 41m", "Serving 2".
     public func statusWord(inFlight: Int = 0, now: Date = .now) -> String {
         let st = state(now: now)
         if st.kind == .cooling { return st.resetUnknown ? st.word : "Cooling \(Fmt.left(st.until ?? now, now: now))" }
-        if st.kind == .ready && inFlight > 0 { return "Serving \(Fmt.count(inFlight))" }
+        if (st.kind == .ready || st.kind == .watch) && inFlight > 0 { return "Serving \(Fmt.count(inFlight))" }
         return st.word
     }
 
@@ -304,7 +347,8 @@ extension Account {
     public func windowSpent(_ w: QuotaWindow?) -> Bool {
         guard let renews = w?.resetsAt?.addingTimeInterval(-60) else { return false }
         return (cooldowns ?? [:]).contains { model, until in
-            cooldownKinds?[model] == "quota" && (FuseboxDate.parse(until).map { $0 >= renews } ?? false)
+            cooldownKinds?[model] == "quota" && w?.covers(model: model) != false
+                && (FuseboxDate.parse(until).map { $0 >= renews } ?? false)
         }
     }
 
@@ -317,6 +361,46 @@ extension Account {
             parts.append("refreshes on its own")
         }
         return parts.joined(separator: " · ")
+    }
+
+    // MARK: Watch only
+
+    /// The collector a watch-only account's quota comes from: "The Dragon", "its collector".
+    public var watchWhere: String {
+        if let l = watch?.collectorLabel, !l.isEmpty { return l }
+        return "its collector"
+    }
+
+    /// "read by The Dragon 3m ago", "waiting for The Dragon".
+    public func watchReadText(now: Date = .now) -> String {
+        guard let read = watch?.readAt else { return "waiting for \(watchWhere)" }
+        return "read by \(watchWhere) \(Fmt.ago(read, now: now))"
+    }
+
+    /// The account page's line under a watch-only account's name, as the dashboard's
+    /// ("Antigravity · OAuth · read by The Dragon 3m ago"); nil for other accounts. List
+    /// rows keep the short `subtitle` ("Antigravity · Ultra"), which fits a phone's width.
+    public func watchSubtitle(now: Date = .now) -> String? {
+        watch == nil ? nil : "\(providerName) · \(authName) · \(watchReadText(now: now))"
+    }
+
+    /// Whether the account page offers Refresh: subscriptions whose quota Fusebox reads itself.
+    public var refreshable: Bool {
+        watch == nil && kind == "oauth" && ["claude", "codex", "meta"].contains(provider)
+    }
+
+    /// What the account page's Quota source panel says under its rows (ui/app.js
+    /// `detWatchHTML`): what needs attention at the collector, if anything.
+    public func watchNotes(now: Date = .now) -> [WatchNote] {
+        guard let w = watch else { return [] }
+        let at = watchWhere
+        if w.revoked == true { return [WatchNote("The collector \(at) was revoked, so its readings are no longer taken.", .err)] }
+        return switch w.state {
+        case "signed_out": [WatchNote("agy on \(at) has no Google sign-in. Run agy there once and sign in.", .err)]
+        case "unavailable": [WatchNote("agy on \(at) gave no quota on its last try. The collector tries again every few minutes.", .warn)]
+        case nil: [WatchNote("Waiting for the first reading. Run the collector on \(at) with --antigravity-quota.", .plain)]
+        default: []
+        }
     }
 
     // MARK: Banked resets
@@ -358,107 +442,13 @@ extension Account {
     }
 }
 
-// MARK: - Combined weekly limits
-
-public struct WeeklyPool: Identifiable, Sendable, Equatable {
-    public var pool: Pool
-    public var accounts: [Account]
-    /// The provider's weeks limited to one model (Claude's Fable), drawn under its own.
-    public var scoped: [ScopedPool] = []
-    public var id: String { pool.id }
-
-    public var providerName: String { accounts.first?.providerName ?? Provider.name(pool.provider) }
-    public var logo: String { accounts.first?.logo ?? Provider.logo(provider: pool.provider) }
-
-    /// Current combined quota, once every account reports its weekly window.
-    public var reading: QuotaReading? { Self.reading(pool) }
-
-    /// A pool's combined quota, once every member reports the window.
-    public static func reading(_ p: Pool) -> QuotaReading? {
-        guard p.accounts > 0, p.reported == p.accounts, let used = p.used else { return nil }
-        return QuotaReading(used: used)
+extension Sequence where Element == Account {
+    /// The overview's "5 of 6 ready" (ui/app.js `subsMeta`): includes healthy watch-only
+    /// accounts alongside subscribed accounts.
+    public func readiness(now: Date = .now) -> (ready: [Account], total: Int) {
+        let all = Array(self)
+        return (all.filter { $0.isHealthyReady(now: now) }, all.count)
     }
-
-    public var status: (text: String, level: String) {
-        switch pool.outlook?.state {
-        case "run_out": ("Quota gap expected", "err")
-        case "tight": ("Low reserve", "warn")
-        case "on_track": ("Expected to last", "ok")
-        case "learning": ("Learning usage", "")
-        default: ("Forecast unavailable", "")
-        }
-    }
-
-    public func detail(now: Date = .now) -> String {
-        let o = pool.outlook
-        switch o?.state {
-        case "run_out":
-            if let e = o?.exhaustsAt, let r = o?.recoversAt { return "Runs out \(Fmt.when(e, now: now)) · Back \(Fmt.when(r, now: now))" }
-            return "Expected to exhaust weekly quota"
-        case "learning":
-            if let l = o?.learningUntil { return "Estimate after \(Fmt.when(l, now: now))" }
-            return "Needs 6h of recent quota readings"
-        case "on_track", "tight":
-            return "Next 7 days at recent usage"
-        default:
-            let reasons = [
-                "stale_readings": "Quota readings are stale", "missing_quota": "Waiting for every account’s weekly quota",
-                "missing_reset": "Waiting for every account’s reset time", "awaiting_reset": "Waiting for reset confirmation",
-                "unavailable_account": "An account needs to sign in again",
-            ]
-            return reasons[o?.reason ?? ""] ?? "Waiting for quota history"
-        }
-    }
-
-    /// "4 accounts · Ultra", "2 Ultra, 1 Pro", "3 of 4 accounts reporting".
-    public var countText: String {
-        let p = pool
-        let count = p.reported < p.accounts
-            ? "\(Fmt.count(p.reported)) of \(Fmt.plural(p.accounts, "account")) reporting"
-            : Fmt.plural(p.accounts, "account")
-        var counts: [String: Int] = [:]
-        for a in accounts { if let n = a.planName { counts[n, default: 0] += 1 } }
-        let plans = counts.sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }
-        let known = plans.reduce(0) { $0 + $1.value }
-        if plans.count == 1 && known == p.accounts { return "\(count) · \(plans[0].key)" }
-        let mix = plans.map { "\(Fmt.count($0.value)) \($0.key)" }.joined(separator: ", ")
-        if !mix.isEmpty && known == p.accounts && p.reported == p.accounts { return mix }
-        return [count, mix].filter { !$0.isEmpty }.joined(separator: " · ")
-    }
-
-    /// Each provider's whole-account weekly pool, matched to its accounts, with the
-    /// provider's model weeks (ui/app.js `weeklyPools`).
-    public static func weekly(overview: Overview?, accounts: [Account], now: Date = .now) -> [WeeklyPool] {
-        let all = overview?.pools ?? []
-        return all.filter { $0.window == "week" && $0.model == nil }.compactMap { p in
-            let list = (p.accountIDs ?? []).compactMap { id in accounts.first { $0.id == id } }
-            guard !list.isEmpty else { return nil }
-            let scoped = all.filter { $0.provider == p.provider && $0.model != nil && $0.window.split(separator: " ").first == "week" }
-                .sorted { ($0.model ?? "") < ($1.model ?? "") }
-                .map { ScopedPool(pool: $0, nextReset: nextReset($0, accounts: accounts, now: now)) }
-            return WeeklyPool(pool: p, accounts: list, scoped: scoped)
-        }
-    }
-
-    /// A pooled window's first renewal still to come, from its members' own readings: the
-    /// forecast that names the weekly one leaves model windows out (ui/app.js `poolNextReset`).
-    public static func nextReset(_ p: Pool, accounts: [Account], now: Date = .now) -> Date? {
-        (p.accountIDs ?? []).compactMap { id in accounts.first { $0.id == id } }
-            .compactMap { a in (a.quota?.windows ?? []).first { $0.name == p.window && $0.model == p.model }?.resetsAt }
-            .filter { $0 > now }
-            .min()
-    }
-}
-
-/// A provider's week limited to one model, all its subscriptions together: "Fable".
-public struct ScopedPool: Identifiable, Sendable, Equatable {
-    public var pool: Pool
-    public var nextReset: Date?
-    public var id: String { pool.id }
-
-    /// The meter row's label and the model's name: "Fable".
-    public var name: String { Fmt.capitalized(pool.model ?? "") }
-    public var reading: QuotaReading? { WeeklyPool.reading(pool) }
 }
 
 // MARK: - Requests
@@ -466,6 +456,7 @@ public struct ScopedPool: Identifiable, Sendable, Equatable {
 public enum Routing {
     public static let reasons: [String: String] = [
         "expiring_reset": "Expiring reset", "new_session": "New session", "session_reused": "Same session",
+        "observed_via_collector": "Direct",
         "quota_exhausted": "Moved: quota used up", "account_disabled": "Moved: account disabled",
         "account_removed": "Moved: account removed", "model_unavailable": "Moved: model not served",
         "temporary_detour": "Detour: account busy", "missing_session": "No session id", "affinity_disabled": "Affinity off",
@@ -477,8 +468,8 @@ public enum Routing {
         "round-robin": "the next account in turn",
         "fill-first": "the first available account",
     ]
-    public static let clients = ["openai": "OpenAI", "responses": "Responses", "claude": "Anthropic", "gemini": "Gemini"]
-    static let endpoints = ["openai": "/v1/chat/completions", "responses": "/v1/responses", "claude": "/v1/messages", "gemini": "/v1beta/models"]
+    public static let clients = ["openai": "OpenAI", "responses": "Responses", "claude": "Anthropic", "gemini": "Gemini", "t3_code": "T3 Code"]
+    static let endpoints = ["openai": "/v1/chat/completions", "responses": "/v1/responses", "claude": "/v1/messages", "gemini": "/v1beta/models", "t3_code": "T3 Code (collector)"]
     static let warnings: [String: (String, String)] = [
         "missing_session_id": ("No session ID", "The client supplied no stable session identifier. Later requests may use another account and lose cache reuse."),
         "connection_only": ("Connection only", "This assignment lasts for the WebSocket connection. A reconnect without a stable session identifier may use another account."),
@@ -512,7 +503,7 @@ extension RequestLog {
     public var clientName: String { Routing.clients[client ?? ""] ?? client ?? "—" }
     public var clientDescription: String { clientApp ?? "\(clientName) format" }
     public var transportTag: String? {
-        switch transport { case "ws": "ws"; case "images": "image"; case "video": "video"; default: nil }
+        switch transport { case "ws": "ws"; case "images": "image"; case "video": "video"; case "collector": "live"; default: nil }
     }
     public var endpoint: String {
         let base = transport == "images" ? "/v1/images" : transport == "video" ? "/v1/videos" : Routing.endpoints[client ?? ""] ?? ""
@@ -570,6 +561,7 @@ extension RequestLog {
             "missing_session": "The client sent no session id, so this request went to \(pick) on its own.",
             "affinity_disabled": "Session affinity is off, so each request goes to \(pick).",
             "retry_same": "Retried on the same account.",
+            "observed_via_collector": "Ran directly in T3 Code and was reported by a collector. Fusebox did not route this request.",
         ]
         let base = bases[routingReason ?? ""] ?? ((account?.isEmpty == false) ? "It went to \(pick)." : "No account could take this request.")
         let words = ["zero", "one", "two", "three", "four", "five"]

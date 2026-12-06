@@ -84,9 +84,11 @@ final class ScreenshotTests: XCTestCase {
     func testTour() throws {
         app.launch()
         waitForData()
-        // The scene restores where it was left; start the tour on the Overview.
-        if !app.descendants(matching: .any)["combined-weekly"].waitForExistence(timeout: 5) { tab("Overview") }
-        XCTAssertTrue(app.descendants(matching: .any)["combined-weekly"].waitForExistence(timeout: 20))
+        // The scene restores where it was left; start the tour on the Overview, whose
+        // subscription rows appear nowhere else.
+        let subscription = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'subscription-'")).firstMatch
+        if !subscription.waitForExistence(timeout: 5) { tab("Overview") }
+        XCTAssertTrue(subscription.waitForExistence(timeout: 20))
         sleep(1)
         shot("01-overview")
         app.swipeUp()
@@ -158,6 +160,54 @@ final class ScreenshotTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(f.minX, window.minX - 0.5, "\(id) starts left of the window: \(f) in \(window)")
             XCTAssertLessThanOrEqual(f.maxX, window.maxX + 0.5, "\(id) ends right of the window: \(f) in \(window)")
         }
+    }
+
+    /// A watch-only Antigravity account on the Overview, in Accounts and on its page. It only
+    /// looks: it never presses Refresh, flips a switch or changes anything on the server.
+    func testWatchAccount() throws {
+        app.launch()
+        waitForData()
+        let subscription = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'subscription-'")).firstMatch
+        if !subscription.waitForExistence(timeout: 5) { tab("Overview") }
+        XCTAssertTrue(subscription.waitForExistence(timeout: 20))
+        let onOverview = antigravityRow("subscription-")
+        if onOverview.exists {
+            scroll(onOverview, toTop: 260)
+            sleep(1)
+            shot("watch-01-overview")
+            app.swipeDown(); app.swipeDown(); app.swipeDown()
+            sleep(1)
+            shot("watch-02-overview-top")
+        }
+        tab("Accounts")
+        XCTAssertTrue(app.descendants(matching: .any)["accounts"].waitForExistence(timeout: 10))
+        let row = antigravityRow("account-row-")
+        XCTAssertTrue(row.waitForExistence(timeout: 10), "no Antigravity account in Accounts")
+        scroll(row, toTop: 200)
+        sleep(1)
+        shot("watch-03-accounts")
+        row.tap()
+        XCTAssertTrue(app.descendants(matching: .any)["account-detail"].waitForExistence(timeout: 10))
+        sleep(2)
+        shot("watch-04-account")
+        let source = app.descendants(matching: .any)["quota-source"].firstMatch
+        if source.exists {
+            scroll(source, toTop: 120)
+            sleep(1)
+            shot("watch-05-quota-source")
+        }
+        app.swipeUp(); app.swipeUp()
+        sleep(1)
+        shot("watch-06-account-end")
+    }
+
+    /// The watch-only account's row (`subscription-…` or `account-row-…`), else the first
+    /// Antigravity one: an app without watch support doesn't say "Watch only".
+    private func antigravityRow(_ prefix: String) -> XCUIElement {
+        let rows = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH %@", prefix))
+        let watched = rows.matching(NSPredicate(format: "label CONTAINS 'Watch only' OR label CONTAINS 'Watching' OR label CONTAINS 'Waiting' OR label CONTAINS 'Stale' OR label CONTAINS 'No reading' OR label CONTAINS 'agy signed out' OR label CONTAINS 'Collector revoked'")).firstMatch
+        if watched.waitForExistence(timeout: 5) { return watched }
+        return rows.matching(NSPredicate(format: "label CONTAINS 'Antigravity'")).firstMatch
     }
 
     private func firstElement(_ prefix: String) -> XCUIElement {
@@ -316,7 +366,7 @@ final class ScreenshotTests: XCTestCase {
         XCUIDevice.shared.press(.home)
     }
 
-    /// Adds the Combined weekly widget to the home screen through the widget gallery and
+    /// Adds the Subscription widget to the home screen through the widget gallery and
     /// photographs it. Springboard's gallery changes between iOS versions: best effort.
     func testAddWidget() throws {
         app.launch()

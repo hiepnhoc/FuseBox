@@ -161,7 +161,6 @@ pub struct AccountView {
     pub pauses: BTreeMap<String, (DateTime<Utc>, &'static str)>,
     pub last_error: Option<String>,
     pub windows: Vec<Window>,
-    pub history: Vec<crate::outlook::History>,
     /// Failed requests (not cancellations) in the last hour.
     pub failures: u64,
     /// Per current window (name, model scope): the points of it each client used, by the
@@ -171,6 +170,8 @@ pub struct AccountView {
     pub renewal: Option<crate::quota::NextRenewal>,
     /// A sustained run of refused usage reads: (HTTP status, since when).
     pub usage_refused: Option<(u16, DateTime<Utc>)>,
+    /// Google holds this Antigravity account out (suspended, or to be verified).
+    pub google_hold: Option<crate::antigravity::HoldKind>,
 }
 
 impl AccountView {
@@ -182,10 +183,10 @@ impl AccountView {
             subscription: self.subscription,
             disabled: self.disabled,
             windows: &self.windows,
-            history: &self.history,
-            forecast_available: !self.signin_error(),
+            signed_in: !self.signin_error() && self.google_hold.is_none(),
             no_five_hour: self.no_five_hour,
-            paused: matches!(self.pauses.get("*"), Some((_, "quota" | "rate_limit" | "credit"))),
+            paused: matches!(self.pauses.get("*"), Some((_, "quota" | "rate_limit" | "credit")))
+                || self.google_hold.is_some(),
         }
     }
 
@@ -198,9 +199,12 @@ impl AccountView {
         !self.api_key && self.last_error.as_deref().is_some_and(signin_error)
     }
 
-    /// Can't take any request now: paused whole for a limit, or its sign-in expired.
+    /// Can't take any request now: paused whole for a limit, its sign-in expired, or
+    /// Google holds it out.
     fn unavailable(&self) -> bool {
-        matches!(self.pauses.get("*"), Some((_, "quota" | "rate_limit" | "credit"))) || self.signin_error()
+        matches!(self.pauses.get("*"), Some((_, "quota" | "rate_limit" | "credit")))
+            || self.signin_error()
+            || self.google_hold.is_some()
     }
 
     fn path(&self) -> String {
@@ -247,7 +251,7 @@ pub fn signin_error(text: &str) -> bool {
         })
 }
 
-/// Each provider's subscriptions taken together, as the overview's combined limits draw them.
+/// Each provider's subscriptions taken together, per window.
 pub fn pools(accounts: &[AccountView], now: DateTime<Utc>) -> Vec<Pool> {
     crate::pools::pools(&accounts.iter().map(AccountView::member).collect::<Vec<_>>(), now)
 }
@@ -271,6 +275,28 @@ pub fn faults(accounts: &[AccountView], now: DateTime<Utc>) -> Vec<Fault> {
             provider_name: a.provider_name.clone(),
             ..Default::default()
         };
+        // Google's hold comes first, as in the dashboard: until its owner acts, nothing
+        // else about the account matters.
+        if let Some(kind) = a.google_hold {
+            let (summary, detail) = match kind {
+                crate::antigravity::HoldKind::Suspended => (
+                    "Suspended by Google",
+                    "Google suspended it for a terms-of-service violation. Requests skip it until you appeal and clear its error.",
+                ),
+                crate::antigravity::HoldKind::Verify => (
+                    "Google asks to verify this account",
+                    "Requests skip it until you verify it with Google. Fusebox checks every 10 minutes.",
+                ),
+            };
+            out.push(Fault {
+                kind: "hold",
+                level: "err",
+                summary: summary.into(),
+                detail: Some(detail.into()),
+                ..fault("hold", Event::AccountErrors, format!("{}: {}", a.label, summary.to_lowercase()), detail.into())
+            });
+            continue;
+        }
         // The latest pause decides the state, as in the dashboard.
         let pause = a.pauses.iter().max_by_key(|(_, (until, _))| *until);
         let error = pause.is_none() && a.last_error.is_some();
@@ -786,6 +812,38 @@ mod tests {
         assert_eq!(back.body, "b@example.com can take requests again.");
     }
 
+    #[test]
+    fn an_account_google_holds_out_is_named_so_and_counts_as_out() {
+        let now = Utc::now();
+        let google = |id: &str| AccountView {
+            provider_name: "Antigravity".into(),
+            group_name: "Antigravity".into(),
+            ..acct(id, "antigravity")
+        };
+        let mut held = google("a");
+        held.google_hold = Some(crate::antigravity::HoldKind::Suspended);
+        held.last_error = Some("Google suspended this account: This service has been disabled.".into());
+        // Even with a model cooling, the hold is what it says.
+        held.pauses.insert("gemini-3-flash".into(), (now + Duration::minutes(5), "rate_limit"));
+        let f = faults(&[held.clone()], now);
+        let hold = f.iter().find(|f| f.key == "hold:a").unwrap();
+        assert_eq!((hold.kind, hold.level, hold.summary.as_str()), ("hold", "err", "Suspended by Google"));
+        assert_eq!(hold.event, Event::AccountErrors);
+        assert!(!keys(&f).contains(&"error:a") && !keys(&f).contains(&"rate_limit:a"));
+        assert_eq!(
+            f.iter().find(|f| f.key == "provider:antigravity").unwrap().title,
+            "No Antigravity account can take requests"
+        );
+        // Its provider's pools don't count on it.
+        let m = held.member();
+        assert!(m.paused && !m.signed_in);
+        let mut verify = google("b");
+        verify.google_hold = Some(crate::antigravity::HoldKind::Verify);
+        let f = faults(&[verify, google("c")], now);
+        assert_eq!(f.iter().find(|f| f.key == "hold:b").unwrap().summary, "Google asks to verify this account");
+        assert!(!keys(&f).contains(&"provider:antigravity"), "another account still serves");
+    }
+
     /// A Claude subscription with these windows.
     fn sub(id: &str, windows: Vec<Window>) -> AccountView {
         AccountView { subscription: true, plan: Some("max_20x".into()), windows, ..acct(id, "claude") }
@@ -818,8 +876,6 @@ mod tests {
         a.clients = vec![clients("week", None, &[("The laptop", 50.0), ("CI", 40.0)])];
         let mut b = sub("b", vec![week(60.0, 4.2)]);
         b.clients = vec![clients("week", None, &[("The laptop", 20.0), ("CI", 40.0)])];
-        a.history = vec![crate::outlook::test_history(&a.windows[0], now, 20.0)];
-        b.history = vec![crate::outlook::test_history(&b.windows[0], now, 20.0)];
         let busy = [a.clone(), b];
         let f = faults(&busy, now);
         assert_eq!(keys(&f), ["pace:pool:claude:week"], "no warning for either account");
@@ -908,7 +964,7 @@ mod tests {
     }
 
     #[test]
-    fn an_incomplete_weekly_pool_does_not_predict_from_one_accounts_pace() {
+    fn a_pool_with_one_account_reporting_a_window_has_that_accounts_rule() {
         let now = Utc::now();
         for used in [15.0, 25.0, 40.0, 55.0, 70.0, 85.0, 99.0] {
             for hours in [12, 36, 60, 84, 108, 132, 156] {
@@ -916,7 +972,8 @@ mod tests {
                 let alone = faults(&[sub("a", vec![w.clone()])], now);
                 let pooled = faults(&[sub("a", vec![w.clone()]), sub("b", vec![])], now);
                 assert_eq!(early_run_out(&w, now).is_some(), !alone.is_empty(), "{used}% with {hours}h left");
-                assert!(pooled.is_empty(), "the other account has no forecast data");
+                assert_eq!(alone.len(), pooled.len(), "{used}% with {hours}h left");
+                assert_eq!(alone.first().map(|f| f.until), pooled.first().map(|f| f.until));
             }
         }
     }

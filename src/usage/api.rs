@@ -216,7 +216,14 @@ async fn revoke(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response
         Ok(s) => s,
         Err(r) => return *r,
     };
-    result(collector::revoke(&s, id).await)
+    let cleared = id.clone();
+    let res = collector::revoke(&s, id).await;
+    if res.is_ok() {
+        app.collector_live.clear_collector(&cleared);
+        crate::mgmt::broadcast_live_state(&app);
+        let _ = crate::watch::refresh(&app, Some(cleared)).await;
+    }
+    result(res)
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -263,7 +270,33 @@ pub async fn ingest(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes
         Ok(s) => s,
         Err(r) => return *r,
     };
-    collector::ingest(&s, headers, body).await
+    let auth = match collector::authenticate_batch(&s, headers, body).await {
+        Ok(auth) => auth,
+        Err(resp) => return *resp,
+    };
+    // Provision any newly ready watch accounts BEFORE resolving observation attribution so
+    // usage sent alongside the first quota report gets attributed on the very first batch.
+    if !auth.provision_candidates.is_empty() {
+        crate::watch::auto_create_from_reports(
+            &app,
+            &auth.collector_id,
+            &auth.collector_label,
+            &auth.provision_candidates,
+        )
+        .await;
+    }
+    let watch_map = crate::watch::account_map(&app.pool);
+    let (response, notice) = collector::commit_authenticated_batch(&s, auth, &watch_map).await;
+    // A stored quota reading shows on the watch-only accounts of its collector at once.
+    if let Some(id) = notice.quota_from
+        && let Err(e) = crate::watch::refresh(&app, Some(id)).await
+    {
+        tracing::warn!("showing a collector's quota failed: {e:#}");
+    }
+    if let Some(live) = notice.live {
+        crate::watch::apply_live(&app, live);
+    }
+    response
 }
 
 async fn export(
