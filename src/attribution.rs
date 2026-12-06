@@ -110,11 +110,16 @@ pub struct Share {
     pub by_tokens: f64,
     /// Attempts finished after this wait for the next rise.
     cursor: DateTime<Utc>,
+    /// The model families the window limits, when it isn't the account's or one model's
+    /// (an Antigravity group: `gemini-`, `!gemini-*carbon*`; see `quota::in_families`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub covers: Vec<String>,
 }
 
 impl Share {
-    fn start(w: &Window, now: DateTime<Utc>, before: f64) -> Self {
+    fn start(w: &Window, covers: &[String], now: DateTime<Utc>, before: f64) -> Self {
         Self {
+            covers: covers.to_vec(),
             name: w.name.clone(),
             model: w.model.clone(),
             resets_at: w.resets_at,
@@ -138,8 +143,6 @@ impl Share {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Attribution {
-    #[serde(default)]
-    pub history: Vec<crate::outlook::History>,
     #[serde(default)]
     uses: VecDeque<Use>,
     #[serde(default)]
@@ -182,11 +185,17 @@ impl Attribution {
 
     /// A quota reading. Windows the reading leaves out keep their state.
     pub fn reading(&mut self, windows: &[Window], now: DateTime<Utc>) {
-        crate::outlook::History::observe(&mut self.history, windows, now);
-        for w in windows {
+        let windows: Vec<(Window, Vec<String>)> = windows.iter().map(|w| (w.clone(), Vec::new())).collect();
+        self.reading_scoped(&windows, now);
+    }
+
+    /// A reading of windows that each limit only the model families given with them
+    /// (none: the account's, or the window's model).
+    pub fn reading_scoped(&mut self, scoped: &[(Window, Vec<String>)], now: DateTime<Utc>) {
+        for (w, covers) in scoped {
             let Some(i) = self.current.iter().position(|s| s.same_window(w)) else {
                 // First sight: what is used already happened before Fusebox looked.
-                self.current.push(Share::start(w, now, w.used));
+                self.current.push(Share::start(w, covers, now, w.used));
                 self.dirty = true;
                 continue;
             };
@@ -197,6 +206,13 @@ impl Attribution {
             };
             let dropped = w.used + NOISE_POINTS < s.used || (w.used < 0.5 && s.used >= 2.0);
             if same && !dropped {
+                // The models a window counts can change mid-window (a family gets a
+                // limit of its own): this reading's list counts from now on.
+                if !covers.is_empty() && self.current[i].covers != *covers {
+                    self.current[i].covers = covers.clone();
+                    self.dirty = true;
+                }
+                let s = &self.current[i];
                 let rise = w.used - s.used;
                 if rise > 1e-9 {
                     self.attribute(i, rise, now);
@@ -214,7 +230,7 @@ impl Attribution {
             // A new window: it renewed, or a banked reset cleared it. What it shows
             // already was used since it opened.
             let opened = w.resets_at.zip(length(&w.name)).map(|(r, d)| r - d).filter(|o| *o <= now);
-            let mut next = Share::start(w, now, 0.0);
+            let mut next = Share::start(w, covers, now, 0.0);
             match opened {
                 Some(opened) => next.cursor = opened.max(self.current[i].cursor),
                 None => next.before = w.used,
@@ -242,11 +258,13 @@ impl Attribution {
     /// Splits a rise over the attempts that finished since the window's last rise.
     fn attribute(&mut self, i: usize, rise: f64, now: DateTime<Utc>) {
         let (cursor, scope) = (self.current[i].cursor, self.current[i].model.clone());
-        let pending: Vec<&Use> = self
-            .uses
-            .iter()
-            .filter(|u| u.at > cursor && u.at <= now && in_scope(scope.as_deref(), u.model.as_deref()))
-            .collect();
+        let covers = self.current[i].covers.clone();
+        let counts = |model: Option<&str>| match covers.is_empty() {
+            true => in_scope(scope.as_deref(), model),
+            false => model.is_some_and(|m| crate::quota::in_families(&covers, m)),
+        };
+        let pending: Vec<&Use> =
+            self.uses.iter().filter(|u| u.at > cursor && u.at <= now && counts(u.model.as_deref())).collect();
         let share = &mut self.current[i];
         share.cursor = now;
         if pending.is_empty() {
@@ -292,7 +310,6 @@ impl Attribution {
         let skip = pending.clone().count().saturating_sub(SAVE_USES);
         Self {
             uses: pending.skip(skip).cloned().collect(),
-            history: self.history.clone(),
             current: self.current.clone(),
             previous: self.previous.clone(),
             dirty: false,
@@ -356,6 +373,25 @@ mod tests {
             session: Some(format!("{client}-session")),
             model: Some(model.into()),
         }
+    }
+
+    #[test]
+    fn a_window_counts_the_models_its_latest_reading_names() {
+        let mut a = Attribution::default();
+        let gemini = |covers: &[&str]| covers.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+        a.reading_scoped(&[(window("week", 10.0, 5000), gemini(&["gemini-"]))], at(0));
+        a.record(used("neon", 1, Some(1.0), 1.0, "gemini-4-neon-high"));
+        a.record(used("carbon", 2, Some(1.0), 1.0, "gemini-4-carbon-high"));
+        // Carbon got a limit of its own mid-week: the Gemini window no longer counts it.
+        a.reading_scoped(&[(window("week", 12.0, 5000), gemini(&["gemini-", "!gemini-*carbon*"]))], at(3));
+        let s = &a.current[0];
+        assert_eq!(s.covers, gemini(&["gemini-", "!gemini-*carbon*"]));
+        assert_eq!(s.clients.keys().collect::<Vec<_>>(), ["neon"]);
+        // One model exactly, not every name it starts.
+        a.reading_scoped(&[(window("week", 12.0, 5000), gemini(&["=gemini-3-flash"]))], at(4));
+        a.record(used("lite", 5, Some(1.0), 1.0, "gemini-3-flash-lite"));
+        a.reading_scoped(&[(window("week", 13.0, 5000), gemini(&["=gemini-3-flash"]))], at(6));
+        assert!(!a.current[0].clients.contains_key("lite"));
     }
 
     #[test]
@@ -469,18 +505,18 @@ mod tests {
         let saved = a.for_disk();
         assert_eq!(saved.uses.len(), 1, "only the attempt after the last rise");
         assert_eq!(saved.current, a.current);
-        assert_eq!(saved.history, a.history);
         let saved = SavedAccount { identity: Some("identity".into()), attribution: saved };
         let text = serde_json::to_string(&Saved(BTreeMap::from([("acct".to_string(), saved)]))).unwrap();
         let back: Saved = serde_json::from_str(&text).unwrap();
         assert_eq!(back.0["acct"].identity.as_deref(), Some("identity"));
         let mut restored = back.0["acct"].attribution.clone();
-        assert_eq!(restored.history, a.history);
         restored.reading(&[window("week", 7.0, 5000)], at(4));
         assert_eq!(restored.current[0].clients.get("agent"), Some(&1.0));
-        let mut legacy: serde_json::Value = serde_json::from_str(&text).unwrap();
-        legacy["acct"].as_object_mut().unwrap().remove("history");
-        let legacy: Saved = serde_json::from_value(legacy).unwrap();
-        assert!(legacy.0["acct"].attribution.history.is_empty());
+        // A journal from a release that kept a week of quota history for the forecast
+        // still loads; the history is dropped.
+        let mut older: serde_json::Value = serde_json::from_str(&text).unwrap();
+        older["acct"]["history"] = serde_json::json!([{ "name": "week", "model": null, "samples": [] }]);
+        let older: Saved = serde_json::from_value(older).unwrap();
+        assert_eq!(older.0["acct"].attribution.current, a.current);
     }
 }

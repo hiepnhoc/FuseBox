@@ -190,41 +190,78 @@ struct RulesTests {
         #expect(account(morning(-1)).renewalRow(now: noon) == nil, "a day that is over")
     }
 
-    /// The overview's Fable rows: Claude's model weeks ride under its combined week, each
-    /// with the first member renewal still to come (ui/app.js `weeklyPools`, `poolNextReset`).
-    @Test func modelWeeksRideUnderTheProvidersCombinedWeek() throws {
+    /// The overview's Fable rows: each subscription draws its live model weeks under its own WK.
+    @Test func accountRowsDrawLiveModelWeeks() throws {
         let hour: TimeInterval = 3600
         func member(_ id: String, fable: TimeInterval?) -> Account {
             var windows = [QuotaWindow(name: "week", used: 20, resetsAt: now.addingTimeInterval(60 * hour))]
             if let fable { windows.append(QuotaWindow(name: "week fable", used: 30, resetsAt: now.addingTimeInterval(fable * hour), model: "fable")) }
             return Account(id: id, provider: "claude", label: id, quota: Quota(windows: windows, plan: "max_20x", noFiveHourLimit: true))
         }
-        let accounts = [member("a", fable: -1), member("b", fable: 30), member("c", fable: 42),
-                        Account(id: "x", provider: "codex", label: "x"), Account(id: "y", provider: "codex", label: "y")]
-        let ids = ["a", "b", "c"]
-        let overview = Overview(pools: [
-            Pool(provider: "claude", window: "week", accounts: 3, accountIDs: ids, reported: 3, used: 22, pace: 0.5, priced: true),
-            Pool(provider: "claude", window: "week fable", model: "fable", accounts: 3, accountIDs: ids, reported: 3, used: 61.25, pace: 0.25, priced: true),
-            Pool(provider: "codex", window: "week", accounts: 2, accountIDs: ["x", "y"], reported: 2, used: 10),
-        ])
-        let pools = WeeklyPool.weekly(overview: overview, accounts: accounts, now: now)
-        #expect(pools.map(\.pool.provider) == ["claude", "codex"], "model weeks get no row of their own")
-        let fable = try #require(pools[0].scoped.first)
-        #expect(pools[0].scoped.count == 1)
-        #expect(pools[1].scoped.isEmpty, "only the provider's own model weeks")
-        #expect(fable.name == "Fable")
-        #expect(fable.reading?.used == 61.25)
-        #expect(fable.nextReset == now.addingTimeInterval(30 * hour), "a's Fable week has renewed; b's comes first")
-        // Not every member reporting it: no combined figure rather than a partial one.
-        var partial = overview
-        partial.pools?[1].reported = 2
-        #expect(WeeklyPool.weekly(overview: partial, accounts: accounts, now: now)[0].scoped.first?.reading == nil)
-        // The account rows draw the same windows: only live ones, in name order.
+        let accounts = [member("a", fable: -1), member("b", fable: 30), member("c", fable: 42)]
+        // Only live windows, in name order.
         #expect(accounts[1].scopedWindows(now: now).map(\.name) == ["week fable"])
         #expect(accounts[0].scopedWindows(now: now).isEmpty, "a renewed window waits for the next reading")
         #expect(Quotas.scopedTitle(accounts[1].scopedWindows(now: now)[0]) == "Fable weekly")
         let pace = try #require(Quotas.elapsed(accounts[2].scopedWindows(now: now)[0], now: now))
         #expect(abs(pace - (1 - 42.0 / 168)) < 1e-9, "a model's week is a week long, so it has an even-pace mark")
+    }
+
+    /// Antigravity's per-group limits, as production stored them on 2026-11-21 (usage invented),
+    /// become windows as on the dashboard (ui/app.js `groupWindows`): Gemini's are the account's
+    /// own 5H and WK, Claude & GPT's a child group, and other limits stay limits.
+    @Test func antigravityModelGroupsBecomeWindows() throws {
+        let json = """
+        {"id":"g","provider":"antigravity","label":"g","kind":"oauth","disabled":false,
+         "cooldowns":{"claude-opus-5-5-high":"2026-11-08T12:00:00Z"},"cooldown_kinds":{"claude-opus-5-5-high":"quota"},
+         "quota":{"windows":[],"plan":"g1-ultra-tier","plan_name":"Google AI Ultra","limits":[
+          {"id":"antigravity:Gemini Models:weekly","name":"Gemini Models · weekly","scope":{"kind":"model_families","value":["gemini-"]},"used_percent":21,"resets_at":"2026-11-08T12:00:00Z"},
+          {"id":"antigravity:Gemini Models:5h","name":"Gemini Models · 5h","scope":{"kind":"model_families","value":["gemini-"]},"used_percent":38,"resets_at":"2026-11-01T15:00:00Z"},
+          {"id":"antigravity:Claude and GPT models:weekly","name":"Claude and GPT models · weekly","scope":{"kind":"model_families","value":["claude-","gpt-"]},"used_percent":81,"resets_at":"2026-11-08T12:00:00Z"},
+          {"id":"antigravity:Claude and GPT models:5h","name":"Claude and GPT models · 5h","scope":{"kind":"model_families","value":["claude-","gpt-"]},"used_percent":64,"resets_at":"2026-11-01T16:00:00Z"},
+          {"id":"x","name":"Agent credits","scope":{"kind":"feature","value":"x"},"used_percent":5}
+         ]}}
+        """
+        let a = try JSONDecoder.fusebox.decode(Account.self, from: Data(json.utf8))
+        let windows = try #require(a.quota?.windows)
+        #expect(windows.map(\.name) == ["5h", "week", "5h", "week"])
+        #expect(windows.map(\.model) == [nil, nil, "Claude & GPT", "Claude & GPT"])
+        #expect(windows.map(\.used) == [38, 21, 64, 81])
+        #expect(a.quota?.limits?.map(\.id) == ["x"], "anything else stays a limit")
+        #expect(a.planName == "Ultra")
+        #expect(a.subtitle == "Antigravity · Ultra")
+        #expect(a.window(short: true, now: now)?.used == 38)
+        #expect(a.window(short: false, now: now)?.used == 21)
+        #expect(Quotas.title(try #require(a.window(short: false, now: now))) == "Gemini weekly")
+        let scoped = a.scopedWindows(now: now)
+        #expect(scoped.map(\.name) == ["5h", "week"])
+        #expect(scoped.map(Quotas.scopedTitle) == ["Claude & GPT 5-hour", "Claude & GPT weekly"])
+        // A Claude cooldown until the group's renewal spends only that group's week.
+        #expect(a.windowSpent(scoped[1]))
+        #expect(!a.windowSpent(a.window(short: false, now: now)))
+        // Saved and read again (the widgets' snapshot), it stays the same.
+        let again = try JSONDecoder.fusebox.decode(Account.self, from: JSONEncoder.fusebox.encode(a))
+        #expect(again.quota?.windows == windows)
+        #expect(again.quota?.limits?.map(\.id) == ["x"])
+    }
+
+    @Test func antigravityFamiliesWithTheirOwnQuotaKeepTheirModels() throws {
+        let json = """
+        {"id":"g","provider":"antigravity","label":"g","kind":"oauth","disabled":false,"quota":{"windows":[],"limits":[
+          {"id":"antigravity:g:c","name":"Gemini Carbon · weekly","scope":{"kind":"model_families","value":["gemini-*carbon*"]},"used_percent":100},
+          {"id":"antigravity:g:w","name":"Gemini Models · weekly","scope":{"kind":"model_families","value":["gemini-","!gemini-*carbon*"]},"used_percent":40},
+          {"id":"antigravity:g:5","name":"Claude and GPT models · 5h","scope":{"kind":"model_families","value":["claude-","gpt-"]},"used_percent":0,"enabled":false},
+          {"id":"antigravity:credits","name":"Google AI credits","scope":{"kind":"credits"},"remaining":0}
+         ]}}
+        """
+        let a = try JSONDecoder.fusebox.decode(Account.self, from: Data(json.utf8))
+        let windows = try #require(a.quota?.windows)
+        #expect(windows.map(\.model) == [nil, "Gemini Carbon"])
+        #expect(windows[0].covers(model: "gemini-4-neon-high"))
+        #expect(!windows[0].covers(model: "gemini-4-carbon-high"))
+        #expect(windows[1].covers(model: "gemini-4-carbon-high"))
+        #expect(!windows[1].covers(model: "gemini-4-neon-high"))
+        #expect(a.quota?.limits?.map(\.id) == ["antigravity:g:5", "antigravity:credits"], "disabled buckets and credits stay limits")
     }
 
     @Test func routingSentence() throws {

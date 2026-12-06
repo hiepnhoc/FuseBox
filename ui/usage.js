@@ -159,7 +159,7 @@ const Usage = {
 const ux = UsageTools.escape;
 const usageCount = UsageTools.count;
 const usageSensitive = (value) => ux(UsageTools.privateLabel(value, S.private));
-const usageSource = (source) => ({ proxy: 'Proxy', claude_code: 'Claude Code history', codex: 'Codex history' }[source] || source || 'Unknown source');
+const usageSource = (source) => ({ proxy: 'Proxy', claude_code: 'Claude Code history', codex: 'Codex history', antigravity: 'Antigravity history', t3_code: 'T3 Code' }[source] || source || 'Unknown source');
 const usageTime = (value) => value == null || value === 0 ? 'Not reported' : UsageTools.timeText(value, Usage.timezone, 'timestamp', 'Not reported');
 const usageClock = (value) => value == null || value === 0 ? 'Not reported' : UsageTools.timeText(value, Usage.timezone, 'clock');
 const usageButton = (act, label, extra = '', disabled = false, cls = 'btn') => `<button class="${cls}" type="button" data-usage-act="${act}" ${extra}${disabled || Usage.busy ? ' disabled' : ''}>${label}</button>`;
@@ -266,7 +266,7 @@ function usageHeadHTML() {
     return `<div class="u-head">${presets}${custom}<div class="u-headline">${usageBoundary()}${collection}</div>${pills ? `<div class="u-pills">${pills}</div>` : ''}</div>`;
   }
   return `<div class="u-head">
-    <div class="u-titlerow"><div class="u-title"><h1 class="h-page">Usage</h1><p class="meta">What your traffic would cost at published API prices, in USD. Proxy traffic and imported Claude Code and Codex history are combined, with each call counted once. An estimate, not a subscription bill.</p></div>${presets}${collection}</div>
+    <div class="u-titlerow"><div class="u-title"><h1 class="h-page">Usage</h1><p class="meta">What your traffic would cost at published API prices, in USD. Proxy traffic and imported Claude Code, Codex and Antigravity history are combined, with each call counted once. An estimate, not a subscription bill.</p></div>${presets}${collection}</div>
     ${custom}
     <div class="u-filterrow">${pills ? `${pills}<button class="u-clear" type="button" data-usage-act="clear-filters">Clear filters</button>` : '<span class="meta">All models, accounts, providers and clients. Click a row in the breakdown to narrow it down.</span>'}<span class="grow"></span>${usageBoundary()}${refresh}</div>
   </div>`;
@@ -802,7 +802,7 @@ function usageDrawerHTML() {
         ${gaps || health.recovery_warning ? `<div class="notice warn"><span class="dot s7 warn"></span><span class="grow">${ux(gapText)}${health.recovery_warning ? `${gaps ? ' ' : ''}An earlier or concurrent writer may have left usage uncommitted.` : ''}</span></div>` : ''}
         <span class="meta">Proxy records count once they are committed to disk. Gaps and writer errors can make totals incomplete.</span></div>
       ${usagePricesHTML(status)}
-      <div class="block"><span class="label">LOCAL HISTORY IMPORTS</span><span class="meta">Reads usage metadata from Claude Code or Codex history on this server and rescans about every 30 seconds. Each record keeps the time it happened, not the time it was imported. No transcript content is stored.</span>${['claude_code', 'codex'].map(usageImportHTML).join('')}</div>
+      <div class="block"><span class="label">LOCAL HISTORY IMPORTS</span><span class="meta">Reads usage metadata from Claude Code, Codex or Antigravity history on this server and rescans about every 30 seconds. Each record keeps the time it happened, not the time it was imported. No transcript content is stored.</span>${['claude_code', 'codex', 'antigravity'].map(usageImportHTML).join('')}</div>
       <div class="block"><span class="label">COLLECTORS</span><span class="meta">Send usage metadata from another machine. Each credential is shown once. Last contact is a health signal; last sync reports durable ingestion.</span>
         <form id="usage-enroll" class="u-inline"><input name="label" type="${S.private ? 'password' : 'text'}" value="${S.private ? '' : ux(Usage.collectorDraft)}" placeholder="${S.private ? 'Label hidden' : 'Label, e.g. Work laptop'}" aria-label="Collector label" maxlength="120" required autocomplete="off"${Usage.busy ? ' disabled' : ''}><button class="btn" type="submit"${Usage.busy ? ' disabled' : ''}>Enroll collector</button></form>
         ${usageCredentialHTML()}
@@ -857,9 +857,33 @@ function usageImportHTML(source) {
     <span class="meta">${item.imported ? `${usageCount(item.imported)} imported · ${usageCount(item.duplicate)} duplicates · ${usageCount(item.skipped)} skipped · ${usageCount(item.unsupported)} unsupported · ${usageCount(item.failed)} failed` : 'Nothing imported yet'} · last scan ${ux(usageTime(item.last_scan_at_ms))}</span>
     ${item.last_error ? `<span class="err meta">${S.private ? 'Import error; details hidden' : ux(item.last_error)}</span>` : ''}
     <div class="u-actions">${usageButton('scan', 'Scan now', `data-source="${source}"`, !item.enabled, 'btn sm')}${usageButton('toggle-import', item.enabled ? 'Disable' : 'Enable', `data-index="${index}"`, false, 'btn sm')}</div></div>`).join('');
-  const form = `<form data-usage-import="${source}" class="u-inline"><input name="root" type="${S.private ? 'password' : 'text'}" autocomplete="off" spellcheck="false" aria-label="${ux(usageSource(source))} root on the server" placeholder="${S.private ? 'Path hidden · enter a root' : source === 'claude_code' ? '/path/to/.claude/projects' : '/path/to/.codex/sessions'}" value="${S.private ? '' : ux(Usage.roots[source] || '')}"${Usage.busy ? ' disabled' : ''}><button class="btn" type="submit"${Usage.busy ? ' disabled' : ''}>Enable import</button></form>`;
+  const rootPlaceholder = { claude_code: '/path/to/.claude/projects', codex: '/path/to/.codex/sessions', antigravity: '/path/to/antigravity/brain' }[source] || '/path/to/history';
+  const form = `<form data-usage-import="${source}" class="u-inline"><input name="root" type="${S.private ? 'password' : 'text'}" autocomplete="off" spellcheck="false" aria-label="${ux(usageSource(source))} root on the server" placeholder="${S.private ? 'Path hidden · enter a root' : rootPlaceholder}" value="${S.private ? '' : ux(Usage.roots[source] || '')}"${Usage.busy ? ' disabled' : ''}><button class="btn" type="submit"${Usage.busy ? ' disabled' : ''}>Enable import</button></form>`;
   if (!roots.length) return `<div class="u-import"><div class="statline"><span class="dot s7 idle"></span><span class="u-strong">${ux(usageSource(source))}</span><span class="grow"></span><span class="fg2">Not set up</span></div>${form}</div>`;
   return `<div class="u-import">${list}${enabled ? '' : form}</div>`;
+}
+// How a collector's last Antigravity quota reads went (`fusebox collector run --antigravity-quota`).
+const USAGE_QUOTA_STATE = { ok: 'read', signed_out: 'agy needs a sign-in', unavailable: 'no answer from agy' };
+const usageWatchKey = (k) => (k && String(k).trim()) || 'antigravity';
+function usageQuotaHTML(c, i) {
+  const quotas = (c.quota || []).filter((q) => q.source === 'antigravity');
+  if (!quotas.length) return '';
+  return quotas.map((quota) => {
+    const key = usageWatchKey(quota.account_key);
+    const watcher = (S.accounts || []).find((a) => a.watch && a.watch.collector_id === c.id && usageWatchKey(a.watch.account_key) === key);
+    const shown = watcher ? `shown on ${usageSensitive(acctLabel(watcher))}` : 'not shown on any account';
+    const who = quota.account_label && (!watcher || acctLabel(watcher) !== quota.account_label) ? ` · ${usageSensitive(quota.account_label)}` : '';
+    const line = `<span class="meta${quota.state === 'ok' ? '' : ' warn'}">Antigravity quota${who} · ${ux(USAGE_QUOTA_STATE[quota.state] || quota.state)} · ${ux(usageTime(quota.read_at_ms))} · ${shown}</span>`;
+    if (watcher || c.revoked) return line;
+    const keyAttr = quota.account_key ? ` data-account-key="${ux(quota.account_key)}"` : '';
+    return `${line}<div class="u-actions">${usageButton('watch-account', 'Show as a new account', `data-index="${i}"${keyAttr}`, false, 'btn sm')}<span class="meta">Or open an Antigravity account and pick this collector under Quota source.</span></div>`;
+  }).join('');
+}
+function usageLiveHTML(c) {
+  const live = (c.live || []).find((l) => l.source === 't3_code');
+  if (!live) return '';
+  const state = live.active > 0 ? `${usageCount(live.active)} active` : 'idle';
+  return `<span class="meta">T3 Code live · ${state} · ${usageCount(live.turns)} turns · ${ux(usageTime(live.reported_at_ms))}</span>`;
 }
 function usageCollectorHTML(c, i) {
   const confirming = Usage.confirm && Usage.confirm.id === c.id ? Usage.confirm : null;
@@ -870,6 +894,8 @@ function usageCollectorHTML(c, i) {
     <span class="meta">Last contact ${ux(usageTime(c.last_contact_at_ms))} · last sync ${ux(usageTime(c.last_sync_at_ms))} · ${usageCount(c.pending)} pending</span>
     <span class="meta">${(c.covered_sources || []).map(usageSource).map(ux).join(', ') || 'No sources reported yet'}${range}</span>
     ${(c.progress || []).map((p) => `<span class="meta">${ux(usageSource(p.source))} · ${ux(p.state)} · imported ${usageCount(p.imported)} · duplicates ${usageCount(p.duplicate)} · skipped ${usageCount(p.skipped)} · unsupported ${usageCount(p.unsupported)} · failed ${usageCount(p.failed)} · last scan ${ux(usageTime(p.last_scan_at_ms))} · total historical coverage unknown</span>`).join('')}
+    ${usageQuotaHTML(c, i)}
+    ${usageLiveHTML(c)}
     ${!c.revoked && !confirming ? `<div class="u-actions">${usageButton('rotate', 'Rotate credential', `data-index="${i}"`, false, 'btn sm')}${usageButton('revoke', 'Revoke', `data-index="${i}"`, false, 'btn sm danger')}</div>` : ''}
     ${confirming ? `<div class="u-confirm" role="alert"><span>${confirming.action === 'revoke' ? `Revoke ${name}? New uploads will be rejected. Stored records stay.` : `Rotate the credential for ${name}? The old one stops working right away. Update the collector with the replacement.`}</span><div class="u-actions">${usageButton('confirm', confirming.action === 'revoke' ? 'Confirm revoke' : 'Confirm rotation', '', false, `btn sm${confirming.action === 'revoke' ? ' u-danger' : ''}`)}${usageButton('cancel', 'Cancel', '', false, 'btn sm ghost')}</div></div>` : ''}
   </article>`;
@@ -1184,6 +1210,12 @@ if (typeof document !== 'undefined') {
       const collector = Usage.status?.collectors?.[index];
       if (collector) Usage.confirm = { action: act, id: collector.id, label: collector.label || collector.id };
       return usageRender('[data-usage-act="confirm"]');
+    }
+    if (act === 'watch-account') {
+      const collector = Usage.status?.collectors?.[index];
+      const accountKey = el.dataset.accountKey || null;
+      const body = accountKey ? { account_key: accountKey } : {};
+      if (collector) return usageMutate(`/usage/collectors/${encodeURIComponent(collector.id)}/watch-account`, body, () => { toast('Added an Antigravity account'); if (typeof refreshAccounts === 'function') refreshAccounts(); });
     }
     if (act === 'cancel') { Usage.confirm = null; return usageRender('#usage-enroll input'); }
     if (act === 'confirm' && Usage.confirm) {
