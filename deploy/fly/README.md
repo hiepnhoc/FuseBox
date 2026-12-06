@@ -15,7 +15,7 @@ database usage nằm trên một volume nên redeploy không mất.
 ## Chi phí
 
 Fly.io Free plan cho 5 USD usage mỗi tháng khi account có thẻ. Cấu hình này
-dùng khoảng 3 đến 3,5 USD (máy 256MB ở Singapore, volume 1GB, băng thông), nên
+dùng khoảng 3 đến 3,5 USD (máy 256MB ở Singapore, volume 2GB, băng thông), nên
 hóa đơn là 0. Nếu một tháng vượt 5 USD thì Fly tính cả tháng đó từ đồng đầu.
 Xem mức dùng ở Fly dashboard, mục Billing.
 
