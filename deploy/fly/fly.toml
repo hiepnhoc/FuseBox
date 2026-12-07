@@ -1,7 +1,7 @@
 # Fusebox (HiBox) on Fly.io. Deploy with deploy.sh in this folder, which passes
 # the app name; see README.md.
 #
-# One always-on 256MB machine with a 1GB volume fits inside the Free plan's $5
+# One always-on 256MB machine with a 2GB volume fits inside the Free plan's $5
 # of monthly usage. Keep it to one machine: the volume, and so the sign-ins,
 # belong to that machine.
 

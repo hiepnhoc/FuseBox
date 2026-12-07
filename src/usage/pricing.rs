@@ -194,7 +194,7 @@ impl Catalogue {
     pub fn basis(&self) -> &'static str {
         match self.calculation {
             Calculation::T3 => {
-                "T3 Code category-rate equivalent using requested Codex speed and reported Claude speed; no context, region or cache-lifetime premiums; never subscription bill"
+                "T3 Code category-rate equivalent using requested Codex speed and reported Claude speed, long-prompt rates and one-hour Claude cache writes; no region or other cache-lifetime premiums; never subscription bill"
             }
             Calculation::Provider => {
                 "API list-price equivalent estimate using the configured tier, context, region and cache-lifetime rules; never subscription bill"
@@ -370,11 +370,13 @@ impl Catalogue {
         let Some(actual_model) = o.actual_model.as_ref() else {
             return snapshot;
         };
+        let (provider, actual_model, assumption) = rate_key(&o.provider, actual_model);
+        let actual_model = &actual_model;
         let model = normalize_model(actual_model);
         // Custom identifiers retain their exact match before display-only aliases are normalized.
-        let exact = self.rates.iter().any(|r| r.provider == o.provider && r.models.contains(actual_model));
+        let exact = self.rates.iter().any(|r| r.provider == provider && r.models.contains(actual_model));
         let matches = |r: &Rate| {
-            r.provider == o.provider
+            r.provider == provider
                 && r.models.iter().any(|m| if exact { m == actual_model } else { normalize_model(m) == model })
         };
         let mut rates = self.rates.iter().filter(|r| matches(r));
@@ -391,6 +393,10 @@ impl Catalogue {
             return snapshot;
         };
         snapshot.rate = Some(rate.clone());
+        if let Some(assumption) = assumption {
+            snapshot.assumptions.push(assumption.into());
+            snapshot.partial = true;
+        }
         if o.provider == "meta" && model.starts_with("muse-wonder-full") {
             // Subscription-only, so Meta publishes no price; the catalogue uses Wonder's.
             snapshot.assumptions.push("wonder_full_priced_at_wonder_rate".into());
@@ -585,14 +591,11 @@ impl Catalogue {
             }
             .into(),
         );
-        let multiplier = if speed == Speed::Standard {
-            [1, 1]
-        } else if let Some(multiplier) = rate.tier_multipliers.get(speed.as_str()) {
-            *multiplier
-        } else {
+        let speed_multiplier = (speed != Speed::Standard).then(|| rate.tier_multipliers.get(speed.as_str())).flatten();
+        if speed != Speed::Standard && speed_multiplier.is_none() {
             snapshot.assumptions.push("speed_rate_unavailable_standard_rate_used".into());
-            [1, 1]
-        };
+        }
+        let multiplier = speed_multiplier.copied().unwrap_or([1, 1]);
         snapshot.tier_multiplier = multiplier;
         if o.tokens.validate().is_err() {
             snapshot.basis = "invalid_tokens".into();
@@ -611,15 +614,28 @@ impl Catalogue {
             snapshot.basis = "missing_tokens".into();
             return snapshot;
         };
+        // A prompt above the threshold prices every category at the long-prompt
+        // rates. A speed listed in `long_context_excluded_tiers` has no long-prompt
+        // speed rate, so T3 uses the base speed rate for it.
+        let prompt = u128::from(input) + u128::from(read) + u128::from(write);
+        let above = rate.threshold_input_tokens.is_some_and(|n| prompt > u128::from(n))
+            && !(speed_multiplier.is_some() && rate.long_context_excluded_tiers.iter().any(|t| t == speed.as_str()));
+        if above {
+            snapshot.assumptions.push("t3_long_prompt_rates".into());
+        }
+        let rates = T3Rates::of(rate, above);
+        // Claude reports one-hour cache writes; T3 prices them at their own rate.
+        let one_hour = o.tokens.write_1h.unwrap_or(0).min(write);
         let costs = [
-            (input, rate.input_nanos_per_token),
-            (read, rate.cache_read_nanos_per_token.unwrap_or(rate.input_nanos_per_token)),
-            (write, rate.cache_write_nanos_per_token.unwrap_or(rate.input_nanos_per_token)),
-            (output, rate.output_nanos_per_token),
+            (input, rates.input),
+            (read, rates.read),
+            (write - one_hour, rates.write),
+            (one_hour, rates.write_1h),
+            (output, rates.output),
         ];
-        let sum = costs.into_iter().try_fold(0_i128, |total, (tokens, price)| {
-            total.checked_add(i128::from(tokens).checked_mul(i128::from(price))?)
-        });
+        let sum = costs
+            .into_iter()
+            .try_fold(0_i128, |total, (tokens, price)| total.checked_add(i128::from(tokens).checked_mul(price)?));
         let [n, d] = multiplier.map(i128::from);
         snapshot.cost_nanos = sum
             .and_then(|sum| sum.checked_mul(n)?.checked_add(d / 2)?.checked_div(d))
@@ -645,6 +661,78 @@ impl Catalogue {
     #[cfg(test)]
     pub(crate) fn provider_fixture() -> Self {
         serde_json::from_str(include_str!("rates.json")).unwrap()
+    }
+}
+
+/// Per-token rates for one T3 estimate, with T3 Code 0.1.11's fallbacks: a missing
+/// cache rate is the input rate, a missing one-hour write rate is the write rate,
+/// and a missing long-prompt cache rate keeps the base rate's ratio to input.
+struct T3Rates {
+    input: i128,
+    read: i128,
+    write: i128,
+    write_1h: i128,
+    output: i128,
+}
+impl T3Rates {
+    fn of(rate: &Rate, above: bool) -> Self {
+        let input = i128::from(rate.input_nanos_per_token);
+        let read = rate.cache_read_nanos_per_token.map_or(input, i128::from);
+        let write = rate.cache_write_nanos_per_token.map_or(input, i128::from);
+        let base = Self {
+            input,
+            read,
+            write,
+            write_1h: rate.cache_write_1h_nanos_per_token.map_or(write, i128::from),
+            output: i128::from(rate.output_nanos_per_token),
+        };
+        let (Some(above_input), Some(above_output), true) =
+            (rate.above_threshold_input_nanos_per_token, rate.above_threshold_output_nanos_per_token, above)
+        else {
+            return base;
+        };
+        let above_input = i128::from(above_input);
+        let scaled = |n: i128, fallback: i128| {
+            if base.input > 0 { (n * above_input + base.input / 2) / base.input } else { fallback }
+        };
+        let write =
+            rate.above_threshold_write_nanos_per_token.map_or_else(|| scaled(base.write, above_input), i128::from);
+        Self {
+            input: above_input,
+            read: rate.above_threshold_read_nanos_per_token.map_or_else(|| scaled(base.read, above_input), i128::from),
+            write,
+            write_1h: rate
+                .above_threshold_write_1h_nanos_per_token
+                .map_or_else(|| scaled(base.write_1h, write), i128::from),
+            output: i128::from(above_output),
+        }
+    }
+}
+
+/// The rate card that prices a record: the model's maker and the name it sells it under.
+/// Google's models cost Google's list price whichever Google service ran them (AI Studio,
+/// Vertex or Antigravity). Antigravity also serves Anthropic's models, and names each
+/// variant by its effort (`gemini-4-neon-xhigh`, `claude-opus-5-5-max`,
+/// `claude-opus-4-6-thinking`), which the price does not depend on. Claude there reports
+/// its usage the Gemini way, without cache writes, so it is an estimate at Anthropic's rate.
+fn rate_key<'a>(provider: &'a str, model: &str) -> (&'a str, String, Option<&'static str>) {
+    match provider {
+        "gemini" | "vertex" => ("google", model.to_owned(), None),
+        "antigravity" => {
+            let name = normalize_model(model);
+            let base = ["-thinking", "-xhigh", "-high", "-medium", "-low", "-max"]
+                .iter()
+                .find_map(|effort| name.strip_suffix(effort))
+                .unwrap_or(&name);
+            if base.starts_with("gemini-") {
+                ("google", base.to_owned(), None)
+            } else if base.starts_with("claude-") {
+                ("anthropic", base.to_owned(), Some("antigravity_claude_priced_at_anthropic_rate"))
+            } else {
+                (provider, model.to_owned(), None)
+            }
+        }
+        _ => (provider, model.to_owned(), None),
     }
 }
 
@@ -702,7 +790,9 @@ mod t3_tests {
                 cache_read: case["tokens"][1].as_u64(),
                 cache_write: case["tokens"][2].as_u64(),
                 output: case["tokens"][3].as_u64(),
-                write_1h: if provider == "anthropic" { case["tokens"][2].as_u64() } else { None },
+                // Claude splits its writes by lifetime; T3 prices the one-hour part on its own.
+                write_5m: case["write_1h"].as_u64().map(|h| case["tokens"][2].as_u64().unwrap() - h),
+                write_1h: case["write_1h"].as_u64(),
                 write_12h: if provider == "openai" { case["tokens"][2].as_u64() } else { None },
                 reasoning: case["tokens"][3].as_u64(),
                 ..Default::default()
@@ -786,16 +876,19 @@ mod meta_t3_tests {
     }
 
     /// Muse Ember at Meta's published rates: $0.10 input, $0.004 cached input and $0.50
-    /// output per million tokens. The default calculation is flat, as T3 Code's is: it
-    /// leaves out Meta's higher rates for requests of more than 200,000 input tokens.
+    /// output per million tokens, three times that once a request's input, cached input
+    /// included, is above 200,000 tokens, as T3 Code 0.1.11 prices it.
     #[test]
     fn muse_ember_prices_at_metas_rates() {
         let ember = muse("muse-ember-1.0", [Some(3048), Some(15_217), Some(0), Some(431)]);
         assert_eq!(ember.cost_nanos, Some(3048 * 100 + 15_217 * 4 + 431 * 500));
         assert!(!ember.partial, "{:?}", ember.assumptions);
-        assert!(ember.assumptions.contains(&"published_provider_rate_fallback".into()));
+        assert!(!ember.assumptions.contains(&"t3_long_prompt_rates".into()));
+        let edge = muse("muse-ember-1.0", [Some(50_000), Some(150_000), Some(0), Some(431)]);
+        assert_eq!(edge.cost_nanos, Some(50_000 * 100 + 150_000 * 4 + 431 * 500));
         let long = muse("muse-ember-1.0", [Some(50_000), Some(150_001), Some(0), Some(431)]);
-        assert_eq!(long.cost_nanos, Some(50_000 * 100 + 150_001 * 4 + 431 * 500));
+        assert_eq!(long.cost_nanos, Some(50_000 * 300 + 150_001 * 12 + 431 * 1500));
+        assert!(long.assumptions.contains(&"t3_long_prompt_rates".into()));
     }
 }
 
@@ -1004,8 +1097,8 @@ mod tier_tests {
         let provider = Catalogue::provider_fixture();
         let t3 = Catalogue::load(None).unwrap();
         let standard = 1000 * 8000 + 200 * 200 + 50 * 10_000 + 50 * 16_000 + 100 * 40_000;
-        // T3's flat calculation prices every cache write at the five-minute rate.
-        let t3_standard = 1000 * 8000 + 200 * 200 + 100 * 10_000 + 100 * 40_000;
+        // T3 prices one-hour writes at their own rate too, but has no Batch discount.
+        let t3_standard = standard;
         for model in ["claude-fable-5-2", "claude-mythos-5-2"] {
             let mut o = event("anthropic", model);
             for (tier, cost, t3_cost) in [
@@ -1017,7 +1110,6 @@ mod tier_tests {
                 assert_eq!(provider.price(&o).cost_nanos, Some(cost), "{model} {tier}");
                 let snapshot = t3.price(&o);
                 assert_eq!(snapshot.cost_nanos, Some(t3_cost), "{model} {tier}");
-                assert!(snapshot.assumptions.contains(&"published_provider_rate_fallback".into()), "{model}");
                 assert!(!snapshot.assumptions.contains(&"speed_rate_unavailable_standard_rate_used".into()));
             }
             o.inference_geo = Some("us".into());
@@ -1030,6 +1122,101 @@ mod tier_tests {
             provider.price(&o).cost_nanos,
             Some(1000 * 10_000 + 200 * 250 + 50 * 12_500 + 50 * 20_000 + 100 * 50_000)
         );
+    }
+    /// Google's list price applies whichever Google service ran the model. Antigravity's
+    /// effort-named variants cost what the model costs, and its Claude models are
+    /// estimates at Anthropic's rates.
+    #[test]
+    fn google_models_cost_googles_price_on_ai_studio_vertex_and_antigravity() {
+        let provider = Catalogue::provider_fixture();
+        let t3 = Catalogue::load(None).unwrap();
+        let google = |service: &str, model: &str, day: &str| {
+            let mut o = event(service, model);
+            o.event_at_ms = date_ms(day).unwrap();
+            o.service_tier = Some("standard".into());
+            // Gemini reports no cache writes; its thinking is part of the output.
+            o.tokens = Tokens {
+                input: Some(10_000),
+                cache_read: Some(40_000),
+                cache_write: Some(0),
+                output: Some(2_000),
+                reasoning: Some(500),
+                ..Default::default()
+            };
+            o
+        };
+        let cost = |input: i64, read: i64, output: i64| 10_000 * input + 40_000 * read + 2_000 * output;
+        for (model, antigravity, day, (input, read, output)) in [
+            ("gemini-4-neon", "gemini-4-neon-xhigh", "2026-11-20", (3000, 150, 15_000)),
+            ("gemini-4-hydrogen", "gemini-4-hydrogen-low", "2026-11-20", (1500, 75, 7500)),
+            // Carbon and Argon double on 1 December 2026, the Flash models on 1 January 2027.
+            ("gemini-4-carbon", "gemini-4-carbon-medium", "2026-11-30", (2000, 100, 10_000)),
+            ("gemini-4-carbon", "gemini-4-carbon-high", "2026-12-01", (4000, 200, 20_000)),
+            ("gemini-4-argon", "gemini-4-argon-high", "2026-11-30", (2000, 100, 10_000)),
+            ("gemini-4-argon", "gemini-4-argon-low", "2026-12-01", (4000, 200, 20_000)),
+            ("gemini-3.8-flash", "gemini-3.8-flash-high", "2026-12-31", (750, 75, 3750)),
+            ("gemini-3.8-flash", "gemini-3.8-flash-high", "2027-01-01", (1500, 150, 7500)),
+            ("gemini-3.7-flash", "gemini-3.7-flash-high", "2026-12-31", (750, 75, 3750)),
+            ("gemini-3.7-flash", "gemini-3.7-flash-high", "2027-01-01", (1500, 150, 7500)),
+            ("gemini-3.5-flash-lite", "gemini-3.5-flash-lite", "2026-11-20", (300, 30, 2500)),
+        ] {
+            for (service, name) in [("gemini", model), ("vertex", model), ("antigravity", antigravity)] {
+                let o = google(service, name, day);
+                for catalogue in [&provider, &t3] {
+                    let price = catalogue.price(&o);
+                    assert_eq!(price.cost_nanos, Some(cost(input, read, output)), "{service} {name} {day}");
+                    assert_eq!(price.rate.unwrap().provider, "google");
+                }
+            }
+        }
+        // Batch and Flex halve every category and Priority is 1.8 times, on the rate card.
+        let mut o = google("gemini", "gemini-4-neon", "2026-11-20");
+        for (tier, times) in [("batch", [1, 2]), ("flex", [1, 2]), ("priority", [9, 5])] {
+            o.service_tier = Some(tier.into());
+            assert_eq!(provider.price(&o).cost_nanos, Some(cost(3000, 150, 15_000) * times[0] / times[1]), "{tier}");
+        }
+        // Flash-Lite's Flex and Priority cache reads break the ratio, so only Batch is priced.
+        let mut o = google("gemini", "gemini-3.5-flash-lite", "2026-11-20");
+        o.service_tier = Some("flex".into());
+        assert_eq!(provider.price(&o).basis, "unsupported_service_tier");
+        // 3.1 Pro costs more for a prompt of more than 200,000 tokens, cached ones included.
+        for (service, name) in [("gemini", "gemini-3.1-pro-preview"), ("antigravity", "gemini-3.1-pro-low")] {
+            let mut o = google(service, name, "2026-11-20");
+            o.tokens.input = Some(160_000);
+            assert_eq!(provider.price(&o).cost_nanos, Some(cost(2000, 200, 12_000) + 150_000 * 2000), "{name}");
+            assert_eq!(t3.price(&o).cost_nanos, Some(cost(2000, 200, 12_000) + 150_000 * 2000), "{name}");
+            o.tokens.input = Some(160_001);
+            let above = 160_001 * 4000 + 40_000 * 400 + 2_000 * 18_000;
+            assert_eq!(provider.price(&o).cost_nanos, Some(above), "{name}");
+            assert_eq!(t3.price(&o).cost_nanos, Some(above), "{name}");
+        }
+        // Claude on Antigravity is an estimate at Anthropic's price for the same model.
+        for (antigravity, anthropic) in
+            [("claude-opus-5-5-max", "claude-opus-5-5"), ("claude-opus-4-6-thinking", "claude-opus-4-6")]
+        {
+            let resold = google("antigravity", antigravity, "2026-11-20");
+            let direct = google("anthropic", anthropic, "2026-11-20");
+            for catalogue in [&provider, &t3] {
+                let price = catalogue.price(&resold);
+                assert!(price.cost_nanos.is_some(), "{antigravity}");
+                assert_eq!(price.cost_nanos, catalogue.price(&direct).cost_nanos, "{antigravity}");
+                assert!(price.partial);
+                assert!(price.assumptions.contains(&"antigravity_claude_priced_at_anthropic_rate".into()));
+            }
+        }
+        // No guessed prices: models without a published rate, and other makers' names on Google.
+        for (service, name) in [
+            ("antigravity", "gpt-oss-120b-medium"),
+            ("antigravity", "gemini-pro-agent"),
+            ("antigravity", "gemini-3-flash"),
+            ("gemini", "claude-opus-5-5"),
+            ("vertex", "gemini-2.5-pro"),
+        ] {
+            let o = google(service, name, "2026-11-20");
+            for catalogue in [&provider, &t3] {
+                assert_eq!(catalogue.price(&o).basis, "unknown_model", "{service} {name}");
+            }
+        }
     }
     #[test]
     fn gpt_6_2_prices_and_ultrafast_triples_until_march_2027_then_goes_to_six_times() {
@@ -1054,19 +1241,20 @@ mod tier_tests {
                 assert_eq!(provider.price(&o).cost_nanos, Some(standard * times), "{model} {day}");
                 let snapshot = t3.price(&o);
                 assert_eq!(snapshot.cost_nanos, Some(standard * times), "{model} {day}");
-                assert!(snapshot.assumptions.contains(&"published_provider_rate_fallback".into()), "{model}");
             }
             // Past 272K input tokens, cached and written ones included, input and
             // cache double and output is one and a half times.
             o.service_tier = Some("standard".into());
             o.tokens.input = Some(271_700);
             assert_eq!(provider.price(&o).cost_nanos, Some(standard + 270_700 * input), "{model}");
+            assert_eq!(t3.price(&o).cost_nanos, Some(standard + 270_700 * input), "{model}");
             o.tokens.input = Some(271_701);
-            assert_eq!(
-                provider.price(&o).cost_nanos,
-                Some(271_701 * input * 2 + 200 * read * 2 + 100 * write * 2 + 100 * output * 3 / 2),
-                "{model}"
-            );
+            let long = 271_701 * input * 2 + 200 * read * 2 + 100 * write * 2 + 100 * output * 3 / 2;
+            assert_eq!(provider.price(&o).cost_nanos, Some(long), "{model}");
+            // T3 too, and its long-prompt rates have their own Ultrafast price.
+            assert_eq!(t3.price(&o).cost_nanos, Some(long), "{model}");
+            o.service_tier = Some("ultrafast".into());
+            assert_eq!(t3.price(&o).cost_nanos, Some(long * 6), "{model}");
         }
     }
     #[test]

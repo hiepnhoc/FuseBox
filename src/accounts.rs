@@ -49,30 +49,51 @@ pub const PROVIDERS: [Provider; 12] = [
     Provider::Compat,
 ];
 
+/// What Antigravity offered on 21 November 2026, used until an account reports its own
+/// list (`fetchAvailableModels`); from then on only the account's list counts.
 const ANTIGRAVITY_MODELS: &[&str] = &[
-    "claude-opus-5-5-max",
     "claude-opus-5-5-high",
     "claude-opus-5-5-medium",
     "claude-opus-5-5-low",
-    "claude-sonnet-5-5-max",
     "claude-sonnet-5-5-high",
     "claude-sonnet-5-5-medium",
     "claude-sonnet-5-5-low",
-    "claude-opus-4-6-thinking",
-    "claude-sonnet-4-6",
+    "gemini-4-neon-xhigh",
+    "gemini-4-neon-high",
+    "gemini-4-neon-medium",
+    "gemini-4-neon-low",
+    "gemini-4-carbon-high",
+    "gemini-4-carbon-medium",
+    "gemini-4-carbon-low",
+    "gemini-4-hydrogen-xhigh",
+    "gemini-4-hydrogen-high",
+    "gemini-4-hydrogen-medium",
+    "gemini-4-hydrogen-low",
     "gemini-4-argon-high",
     "gemini-4-argon-medium",
     "gemini-4-argon-low",
     "gemini-3.8-flash-high",
-    "gemini-3.7-flash-high",
-    "gemini-3.6-flash-high",
-    "gemini-pro-agent",
-    "gemini-3.1-pro-low",
+    "gemini-3.8-flash-medium",
+    "gemini-3.8-flash-low",
     "gemini-3-flash",
     "gemini-3.1-flash-lite",
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-image",
+];
+
+/// Antigravity names Google retired (on 30 November 2026, or before 21 November). Fusebox
+/// no longer offers them, but they were never the vendor's own models: a Claude, Codex,
+/// Gemini or Vertex account must not claim them by their prefix while an Antigravity
+/// account still reports them.
+const ANTIGRAVITY_RETIRED: &[&str] = &[
+    "claude-opus-4-6-thinking",
     "gpt-oss-120b-medium",
+    "claude-opus-5-5-max",
+    "claude-sonnet-5-5-max",
+    "gemini-3.7-flash-high",
+    "gemini-3.6-flash-high",
+    "gemini-pro-agent",
+    "gemini-3.1-pro-low",
 ];
 
 const DEVIN_MODELS: &[&str] = &[
@@ -181,7 +202,8 @@ impl Provider {
     pub fn serves(self, model: &str) -> bool {
         let aggregator_only = || {
             let known = |list: &[&str]| list.iter().any(|m| m.eq_ignore_ascii_case(model));
-            (known(ANTIGRAVITY_MODELS) || known(DEVIN_MODELS) || known(KIRO_MODELS)) && !known(self.builtin_models())
+            (known(ANTIGRAVITY_MODELS) || known(ANTIGRAVITY_RETIRED) || known(DEVIN_MODELS) || known(KIRO_MODELS))
+                && !known(self.builtin_models())
         };
         self.family(model) && (self.is_aggregator() || !aggregator_only())
     }
@@ -254,6 +276,9 @@ impl Provider {
                 "gpt-image-2.5-sunburst",
             ],
             Provider::Gemini => &[
+                "gemini-4-neon",
+                "gemini-4-carbon",
+                "gemini-4-hydrogen",
                 "gemini-4-argon",
                 "gemini-3.8-flash",
                 "gemini-3.7-flash",
@@ -268,6 +293,9 @@ impl Provider {
                 "gemini-2.5-flash",
             ],
             Provider::Vertex => &[
+                "gemini-4-neon",
+                "gemini-4-carbon",
+                "gemini-4-hydrogen",
                 "gemini-4-argon",
                 "gemini-3.8-flash",
                 "gemini-3.7-flash",
@@ -337,7 +365,15 @@ impl Credential {
     pub(crate) fn identity(&self, provider: Provider) -> String {
         use sha2::{Digest, Sha256};
         let (kind, owner, base_url) = match self {
-            Self::OAuth(o) => ("oauth", o.account_id.as_deref().or(o.email.as_deref()), o.base_url.as_deref()),
+            Self::OAuth(o) => {
+                if let Some(collector) = o.field(WATCH_FIELD) {
+                    let key = crate::usage::t3::canonical_watch_key(o.field(WATCH_ACCOUNT_FIELD));
+                    let watch_owner = format!("{collector}:{key}");
+                    let bytes = serde_json::to_vec(&(provider, "watch", watch_owner, o.base_url.as_deref())).unwrap();
+                    return hex::encode(Sha256::digest(bytes));
+                }
+                ("oauth", o.account_id.as_deref().or(o.email.as_deref()), o.base_url.as_deref())
+            }
             Self::ApiKey { key, base_url } => ("api-key", Some(key.as_str()), base_url.as_deref()),
         };
         let bytes = serde_json::to_vec(&(provider, kind, owner, base_url)).unwrap();
@@ -570,6 +606,10 @@ pub struct AccountState {
     pub strikes: u32,
     /// A refresh token the token endpoint refused for good.
     pub refresh_hold: Option<RefreshHold>,
+    /// Google holds this Antigravity account out (suspended, or to be verified).
+    pub google_hold: Option<crate::antigravity::Hold>,
+    /// A watch-only account's latest reading from its collector (see [`crate::watch`]).
+    pub watch: Option<crate::watch::View>,
     /// After `invalid_client`, no refresh before this time; and how many came in a row.
     pub refresh_backoff: Option<(DateTime<Utc>, u32)>,
     /// The access token (SHA-256) whose missing refresh token was already reported.
@@ -609,6 +649,8 @@ impl AccountState {
         self.attribution.dirty = true;
         self.strikes = 0;
         self.refresh_hold = None;
+        self.google_hold = None;
+        self.watch = None;
         self.refresh_backoff = None;
         self.no_refresh_reported = None;
         self.clear_error();
@@ -617,10 +659,6 @@ impl AccountState {
 
     /// A quota reading: the windows, and the attribution of whatever rose since the last one.
     pub fn set_quota(&mut self, windows: Vec<crate::quota::Window>, plan: Option<String>) {
-        if plan.as_ref().zip(self.quota.plan.as_ref()).is_some_and(|(new, old)| !crate::quota::same_plan(new, old)) {
-            self.attribution.history.clear();
-            self.attribution.dirty = true;
-        }
         self.attribution.reading(&windows, Utc::now());
         self.quota.set(windows, plan);
     }
@@ -637,7 +675,12 @@ impl AccountState {
     }
 
     /// Records a problem that stays until a request succeeds or the account is reset.
+    /// While Google holds the account out, its hold is the error shown: what to do
+    /// matters more than a passing failure, and dismissing it must stay possible.
     pub fn set_error(&mut self, message: impl Into<String>) {
+        if self.google_hold.is_some() {
+            return;
+        }
         self.last_error = Some(AccountError {
             id: uuid::Uuid::new_v4().to_string(),
             message: message.into(),
@@ -648,6 +691,9 @@ impl AccountState {
 
     /// A recent upstream failure, without requiring another inference to clear it.
     pub fn set_temporary_error(&mut self, message: impl Into<String>, until: DateTime<Utc>) {
+        if self.google_hold.is_some() {
+            return;
+        }
         self.last_error = Some(AccountError {
             id: uuid::Uuid::new_v4().to_string(),
             message: message.into(),
@@ -656,8 +702,30 @@ impl AccountState {
         });
     }
 
+    /// Clears the error shown. Google's hold, if any, shows again: only dismissing
+    /// that one ([`Self::clear_error_if`]) or another way out ends it.
     pub fn clear_error(&mut self) {
         self.last_error = None;
+        self.show_google_hold();
+    }
+
+    /// Shows Google's hold as the account's error, with the ID that dismisses it.
+    fn show_google_hold(&mut self) {
+        let Some(text) = self.google_hold.as_ref().map(|h| h.error_text()) else { return };
+        let id = uuid::Uuid::new_v4().to_string();
+        self.last_error = Some(AccountError { id: id.clone(), message: text, until: None, pause: None });
+        if let Some(hold) = self.google_hold.as_mut() {
+            hold.error_id = Some(id);
+        }
+    }
+
+    /// Google's hold is over (a new sign-in, verified, or its owner said so): it and the
+    /// error telling of it go.
+    pub fn end_google_hold(&mut self) {
+        let Some(hold) = self.google_hold.take() else { return };
+        if hold.error_id.is_some() && self.last_error.as_ref().map(|e| &e.id) == hold.error_id.as_ref() {
+            self.last_error = None;
+        }
     }
 
     /// A held account just went out of rotation: show its sign-in error again, once, in
@@ -682,6 +750,11 @@ impl AccountState {
     /// Dismiss the displayed occurrence without losing a newer failure, including
     /// a repeated failure with the same message. An already-cleared error is OK.
     pub fn clear_error_if(&mut self, id: &str) -> bool {
+        // Dismissing Google's hold is the owner saying the account may serve again.
+        if self.google_hold.as_ref().is_some_and(|h| h.error_id.as_deref() == Some(id)) {
+            self.end_google_hold();
+            return true;
+        }
         if self.last_error.as_ref().is_some_and(|error| error.id != id) {
             return false;
         }
@@ -795,6 +868,9 @@ pub struct Account {
     pub session_id: String,
     /// Models the upstream lists for this account (Antigravity, Claude and Codex sign-ins).
     pub discovered: RwLock<Vec<String>>,
+    /// Models the provider answered 404 for on this account (Antigravity), until when:
+    /// they don't route here until its model list is read again or the time passes.
+    pub unoffered: RwLock<HashMap<String, DateTime<Utc>>>,
     /// Models added from the dashboard (`extra-models`) until Fusebox knows them.
     pub extra: Vec<String>,
     /// Clients reach this account as `prefix/model`.
@@ -808,6 +884,13 @@ pub struct Account {
     /// The billing day set by hand (the file's `billing`), for subscriptions whose
     /// provider gives no date.
     pub billing: Option<crate::quota::Billing>,
+    /// The usage collector whose reading of this account's quota it shows (the file's
+    /// `quota_collector`): a watch-only account, which never routes and has no sign-in
+    /// here. See [`crate::watch`].
+    pub watch: Option<String>,
+    /// Optional per-instance account key within the watch collector (`quota_account`, e.g.
+    /// `"antigravity_<uuid>"` from T3 Code). `None` and `"antigravity"` denote the default instance.
+    pub watch_account: Option<String>,
 }
 
 /// `gemini-3-8-flash` -> `gemini-3.8-flash`, `gpt-6-1-sol` -> `gpt-6.1-sol`
@@ -888,7 +971,13 @@ impl Account {
 
     /// `forced`: the client named this provider explicitly, so any model of its family goes.
     pub fn resolve_with(&self, model: &str, forced: bool) -> Option<String> {
-        self.resolve_inner(model, forced).filter(|m| !self.excludes(m))
+        self.resolve_inner(model, forced).filter(|m| !self.excludes(m) && !self.is_unoffered(m))
+    }
+
+    fn is_unoffered(&self, upstream: &str) -> bool {
+        let unoffered = self.unoffered.read();
+        !unoffered.is_empty()
+            && unoffered.iter().any(|(m, until)| m.eq_ignore_ascii_case(upstream) && *until > Utc::now())
     }
 
     fn resolve_inner(&self, model: &str, forced: bool) -> Option<String> {
@@ -908,11 +997,24 @@ impl Account {
         let aggregator = self.provider.is_aggregator();
         // A Kiro account that has read its profile's list serves nothing outside it.
         let listed = self.provider == Provider::Kiro && !self.discovered.read().is_empty();
-        let known = (!listed
-            && if forced { aggregator || self.provider.family(model) } else { self.provider.serves(model) })
+        let builtin = if listed {
+            false
+        } else if forced {
+            aggregator || self.provider.family(model)
+        } else {
+            !self.lists_own_models() && self.provider.serves(model)
+        };
+        let known = builtin
             || self.discovered.read().iter().any(|m| m.eq_ignore_ascii_case(model))
             || self.extra.iter().any(|m| m.eq_ignore_ascii_case(model));
         known.then(|| self.upstream_name(model))
+    }
+
+    /// An Antigravity account that reported its models serves only those (and `extra-models`):
+    /// Google offers each account its own list and refuses the rest with a 404. Until it
+    /// reports, the built-in list stands in.
+    pub fn lists_own_models(&self) -> bool {
+        self.provider == Provider::Antigravity && !self.discovered.read().is_empty()
     }
 
     /// Kimi Code exposes `k3`, `kimi-for-coding`, ... while clients use `kimi-*` names.
@@ -934,11 +1036,11 @@ impl Account {
 
     /// The provider's built-in names, unless the account's own list has replaced them.
     fn builtin(&self) -> &'static [&'static str] {
-        if self.provider == Provider::Kiro && !self.discovered.read().is_empty() {
-            &[]
-        } else {
-            self.provider.builtin_models()
+        let kiro_listed = self.provider == Provider::Kiro && !self.discovered.read().is_empty();
+        if kiro_listed || self.lists_own_models() {
+            return &[];
         }
+        self.provider.builtin_models()
     }
 
     /// True when an API key points at a non-default endpoint.
@@ -1093,6 +1195,24 @@ impl Account {
         st.set_error(reason);
     }
 
+    /// Keeps `upstream` off an account its provider says doesn't offer it, until its
+    /// model list is read again ([`Self::offers_again`]) or `until`, even when a client
+    /// names the provider. Not a pause and not a fault of the account: it routes as before
+    /// for every other model, and the error clears itself.
+    pub fn not_offered(&self, upstream: &str, until: DateTime<Utc>, reason: &str) {
+        let mut unoffered = self.unoffered.write();
+        let now = Utc::now();
+        unoffered.retain(|_, t| *t > now);
+        unoffered.insert(upstream.to_string(), until);
+        drop(unoffered);
+        self.state.lock().set_temporary_error(reason, now + chrono::Duration::minutes(10));
+    }
+
+    /// A fresh model list says what the account offers now; earlier 404s are answered.
+    pub fn offers_again(&self) {
+        self.unoffered.write().clear();
+    }
+
     /// Pauses a model whose upstream sent nothing before the first-token deadline, so its
     /// next requests go to another account. The error stays until a request succeeds.
     pub fn stall(&self, model: &str, until: DateTime<Utc>, reason: &str) {
@@ -1184,10 +1304,33 @@ impl Account {
         }
     }
 
-    /// Out of rotation until a sign-in: its refresh token was refused for good and its
-    /// access token can't serve any more (see [`RefreshHold`]).
+    /// Google holds this account out, and why (see [`crate::antigravity::Hold`]).
+    pub fn google_hold(&self) -> Option<crate::antigravity::Hold> {
+        self.state.lock().google_hold.clone()
+    }
+
+    /// Takes the account out of rotation for Google's reason, with an error that says
+    /// what to do. A new sign-in, dismissing the error or (for a verification) Google's
+    /// own `loadCodeAssist` ends it; a request that was already running when it came
+    /// doesn't. The first verification check waits its full interval from now.
+    pub fn hold_for_google(&self, hold: crate::antigravity::Hold) {
+        let mut st = self.state.lock();
+        st.google_hold = Some(hold);
+        st.show_google_hold();
+        st.quota.plan_checked_at = Some(Utc::now());
+    }
+
+    pub fn release_google_hold(&self) {
+        self.state.lock().end_google_hold();
+    }
+
+    /// Out of rotation until its owner acts: its refresh token was refused for good and its
+    /// access token can't serve any more (see [`RefreshHold`]), or Google holds it out.
     pub fn held_out(&self) -> bool {
         let st = self.state.lock();
+        if st.google_hold.is_some() {
+            return true;
+        }
         let Some(hold) = &st.refresh_hold else { return false };
         match &*self.cred.read() {
             Credential::OAuth(o) => hold.applies(o) && hold.out(o, Utc::now()),
@@ -1231,7 +1374,10 @@ impl Account {
             "kind": kind,
             "group": self.group,
             "file": self.path.as_ref().and_then(|p| p.file_name()).map(|f| f.to_string_lossy().to_string()),
-            "disabled": st.disabled,
+            // A watch-only account is out of rotation by design, not switched off: it
+            // shows like any other, with what its collector read.
+            "disabled": st.disabled && self.watch.is_none(),
+            "watch": self.watch.as_ref().map(|collector| crate::watch::snapshot(collector, self.watch_account.as_deref(), st.watch.as_ref())),
             "cooldowns": cooldowns,
             "cooldown_kinds": kinds,
             "quota_reset_unknown": st.quota.reset_unknown(""),
@@ -1244,6 +1390,7 @@ impl Account {
             "priority": self.priority,
             "quota": st.quota,
             "banked_resets": st.banked_resets,
+            "google_hold": st.google_hold,
             "window_starter": st.window_starter,
             "models": self.public_models(),
             // The configured upstream-name/alias pairs, for editing an API key's model list.
@@ -1340,7 +1487,7 @@ pub fn read_oauth_file(path: &Path) -> Option<(Provider, OAuth, bool, Map<String
     if provider == Provider::Devin {
         access = s("session_token").or_else(|| s("api_key")).or(access);
     }
-    let oauth = OAuth {
+    let mut oauth = OAuth {
         access_token: access.unwrap_or_default(),
         refresh_token: s("refresh_token").unwrap_or_default(),
         expires_at: map.get("expired").or_else(|| map.get("expires_at")).and_then(parse_time),
@@ -1351,8 +1498,146 @@ pub fn read_oauth_file(path: &Path) -> Option<(Provider, OAuth, bool, Map<String
             .or_else(|| map.get("service_account").and_then(|v| v["project_id"].as_str()).map(String::from)),
         raw: map.clone(),
     };
+    // A watch-only account has no sign-in here: whatever tokens its file still holds are
+    // never loaded, so nothing can send them.
+    if map.contains_key(WATCH_FIELD) {
+        oauth.access_token.clear();
+        oauth.refresh_token.clear();
+        oauth.expires_at = None;
+        for key in TOKEN_FIELDS {
+            oauth.raw.remove(*key);
+        }
+    }
     let disabled = map.get("disabled").and_then(Value::as_bool).unwrap_or(false);
     Some((provider, oauth, disabled, map))
+}
+
+/// The credential-file field that makes an account watch-only: the ID of the usage
+/// collector whose reading of the account's quota it shows (see [`crate::watch`]).
+pub const WATCH_FIELD: &str = "quota_collector";
+/// Optional per-instance account key within a collector (e.g. a T3 Code `providerInstanceId`).
+pub const WATCH_ACCOUNT_FIELD: &str = "quota_account";
+/// Reported identity (e.g. Google email from `agy`'s log or T3 Code `displayName`), stored
+/// separately so explicit operator display names are preserved and identity stays stable.
+pub const WATCH_LABEL_FIELD: &str = "quota_label";
+
+/// Credential-file fields that carry a sign-in. A watch-only file keeps none.
+pub const TOKEN_FIELDS: &[&str] =
+    &["access_token", "refresh_token", "expired", "expires_at", "api_key", "session_token", "id_token"];
+
+/// A credential file's watch-only collector (and optional account key), or why the field
+/// can't be used (a problem that keeps the account off). Only Antigravity accounts can be watch-only.
+fn file_watch(
+    provider: Provider,
+    map: &Map<String, Value>,
+    name: &str,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let Some(value) = map.get(WATCH_FIELD) else { return (None, None, None) };
+    if provider != Provider::Antigravity {
+        return (None, None, Some(format!("{WATCH_FIELD} in {name} works only for Antigravity accounts")));
+    }
+    let Some(id) = value.as_str().and_then(|s| uuid::Uuid::parse_str(s.trim()).ok()) else {
+        return (None, None, Some(format!("{WATCH_FIELD} in {name} is not a collector ID")));
+    };
+    let account_key = match map.get(WATCH_ACCOUNT_FIELD) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if crate::usage::t3::valid_account_key(s.trim()) => {
+            let trimmed = s.trim();
+            (trimmed != "antigravity").then(|| trimmed.to_string())
+        }
+        Some(_) => {
+            return (None, None, Some(format!("{WATCH_ACCOUNT_FIELD} in {name} is not a valid account key")));
+        }
+    };
+    (Some(id.to_string()), account_key, None)
+}
+
+/// Makes a credential file watch-only for a collector (and optional account key), removing its
+/// sign-in and its off switch in the same write; or (`None`) ends that, leaving the account
+/// switched off until someone signs in to it again.
+pub fn set_file_watch(path: &Path, collector: Option<&str>, account_key: Option<&str>) -> std::io::Result<()> {
+    let text = std::fs::read_to_string(path)?;
+    let mut map: Map<String, Value> = serde_json::from_str(&text).map_err(std::io::Error::other)?;
+    match collector {
+        Some(id) => {
+            for key in TOKEN_FIELDS {
+                map.remove(*key);
+            }
+            map.remove("disabled");
+            map.remove(WATCH_LABEL_FIELD);
+            map.insert(WATCH_FIELD.into(), id.into());
+            match account_key.map(str::trim).filter(|k| !k.is_empty() && *k != "antigravity") {
+                Some(key) => {
+                    map.insert(WATCH_ACCOUNT_FIELD.into(), key.into());
+                }
+                None => {
+                    map.remove(WATCH_ACCOUNT_FIELD);
+                }
+            }
+        }
+        None => {
+            map.remove(WATCH_FIELD);
+            map.remove(WATCH_ACCOUNT_FIELD);
+            map.remove(WATCH_LABEL_FIELD);
+            map.insert("disabled".into(), Value::Bool(true));
+        }
+    }
+    write_credential(path, &map)
+}
+
+/// Writes a new watch-only Antigravity credential file atomically without replacing an existing target.
+pub fn create_watch_file(
+    path: &Path,
+    collector: &str,
+    account_key: Option<&str>,
+    default_name: &str,
+    reported_label: Option<&str>,
+) -> std::io::Result<()> {
+    let mut map = Map::new();
+    map.insert("type".into(), Provider::Antigravity.as_str().into());
+    if let Some(label) = reported_label.map(str::trim).filter(|s| !s.is_empty()) {
+        map.insert(WATCH_LABEL_FIELD.into(), label.into());
+    } else {
+        map.insert("user_name".into(), default_name.into());
+    }
+    map.insert(WATCH_FIELD.into(), collector.into());
+    if let Some(key) = account_key.map(str::trim).filter(|k| !k.is_empty() && *k != "antigravity") {
+        map.insert(WATCH_ACCOUNT_FIELD.into(), key.into());
+    }
+    let bytes = serde_json::to_vec_pretty(&map)?;
+    crate::files::write_private_new(path, &bytes)
+}
+
+/// Syncs a watch-only credential file's reported identity (`quota_label`) only if the file
+/// still exists and still watches `(expected_collector, expected_key)`. Never overwrites
+/// explicit operator display names (`user_name`) or `email`. Returns `true` when changed.
+pub fn update_watch_identity(
+    path: &Path,
+    expected_collector: &str,
+    expected_key: &str,
+    reported_label: &str,
+) -> std::io::Result<bool> {
+    let reported = reported_label.trim();
+    if reported.is_empty() {
+        return Ok(false);
+    }
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let mut map: Map<String, Value> = serde_json::from_str(&text).map_err(std::io::Error::other)?;
+    let actual_collector = map.get(WATCH_FIELD).and_then(Value::as_str).map(str::trim);
+    let actual_key = crate::usage::t3::canonical_watch_key(map.get(WATCH_ACCOUNT_FIELD).and_then(Value::as_str));
+    if actual_collector != Some(expected_collector) || actual_key != expected_key {
+        return Ok(false);
+    }
+    if map.get(WATCH_LABEL_FIELD).and_then(Value::as_str) == Some(reported) {
+        return Ok(false);
+    }
+    map.insert(WATCH_LABEL_FIELD.into(), reported.into());
+    write_credential(path, &map)?;
+    Ok(true)
 }
 
 /// Writes refreshed tokens back into the credential file, keeping unknown fields.
@@ -1468,6 +1753,9 @@ struct Spec {
     billing: Option<crate::quota::Billing>,
     /// Why this account can't be used as it is (a credential file's invalid proxy).
     problem: Option<String>,
+    /// The collector a watch-only account takes its quota from.
+    watch: Option<String>,
+    watch_account: Option<String>,
 }
 
 /// Config sections keyed by provider name (`claude`, `codex`, `aistudio`, ...).
@@ -1531,8 +1819,14 @@ fn collect(cfg: &Config) -> (Vec<Spec>, Option<std::io::Error>) {
             tracing::error!("{name}: invalid proxy_url, so the account is off until it is fixed: {e}");
             format!("proxy_url in {name} is invalid: {e}")
         });
+        let (watch, watch_account, watch_problem) = file_watch(provider, &map, &name);
+        if let Some(problem) = &watch_problem {
+            tracing::error!("{problem}, so the account is off until it is fixed");
+        }
+        let problem = problem.or(watch_problem);
         let priority =
             map.get("priority").and_then(Value::as_i64).map(|p| p.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
+        let is_watch = watch.is_some();
         specs.push(Spec {
             prefix,
             excluded,
@@ -1540,14 +1834,27 @@ fn collect(cfg: &Config) -> (Vec<Spec>, Option<std::io::Error>) {
             priority: priority.unwrap_or(0),
             billing: map.get("billing").and_then(|v| serde_json::from_value(v.clone()).ok()),
             problem,
+            watch,
+            watch_account,
             extra: for_provider(&cfg.extra_models, provider),
             id: format!("file:{name}"),
             provider,
-            label: oauth
-                .email
-                .clone()
-                .or_else(|| oauth.field("user_name").map(String::from))
-                .unwrap_or_else(|| name.trim_end_matches(".json").to_string()),
+            label: if is_watch {
+                let user_name = oauth.field("user_name");
+                let explicit_name = user_name.filter(|u| !u.starts_with("Antigravity ("));
+                explicit_name
+                    .or_else(|| oauth.field(WATCH_LABEL_FIELD))
+                    .or(oauth.email.as_deref())
+                    .or(user_name)
+                    .map(String::from)
+                    .unwrap_or_else(|| name.trim_end_matches(".json").to_string())
+            } else {
+                oauth
+                    .email
+                    .clone()
+                    .or_else(|| oauth.field("user_name").map(String::from))
+                    .unwrap_or_else(|| name.trim_end_matches(".json").to_string())
+            },
             path: Some(path),
             group: None,
             models: vec![],
@@ -1588,6 +1895,8 @@ fn collect(cfg: &Config) -> (Vec<Spec>, Option<std::io::Error>) {
                 priority: e.priority,
                 billing: None,
                 problem: None,
+                watch: None,
+                watch_account: None,
             });
         }
     }
@@ -1612,6 +1921,8 @@ fn collect(cfg: &Config) -> (Vec<Spec>, Option<std::io::Error>) {
                 priority: c.priority,
                 billing: None,
                 problem: None,
+                watch: None,
+                watch_account: None,
             });
         }
         // Keyless local endpoints (Ollama, LM Studio, ...)
@@ -1635,6 +1946,8 @@ fn collect(cfg: &Config) -> (Vec<Spec>, Option<std::io::Error>) {
                 priority: c.priority,
                 billing: None,
                 problem: None,
+                watch: None,
+                watch_account: None,
             });
         }
     }
@@ -1810,9 +2123,17 @@ impl Pool {
                     // Only a file missing from a directory that is still there was
                     // deleted: `exists()` is also false when the directory can't be read,
                     // and Windows reports NotFound when the directory is gone or isn't one.
-                    if let Some((_, oauth, disabled, _)) = read_oauth_file(path) {
+                    if let Some((provider, oauth, disabled, map)) = read_oauth_file(path) {
                         s.cred = Credential::OAuth(oauth);
                         s.disabled = disabled;
+                        // The file may have become watch-only (or stopped being) since it was collected.
+                        let name = path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+                        let (watch, watch_account, watch_problem) = file_watch(provider, &map, &name);
+                        s.watch = watch;
+                        s.watch_account = watch_account;
+                        if watch_problem.is_some() {
+                            s.problem = watch_problem;
+                        }
                     } else if std::fs::metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
                         && path.parent().is_some_and(|dir| std::fs::metadata(dir).is_ok_and(|m| m.is_dir()))
                     {
@@ -1824,7 +2145,9 @@ impl Pool {
                 let disk_identity = s.cred.identity(s.provider);
                 let older_copy = disk_identity == current_identity
                     || pending.as_ref().is_some_and(|save| save.expected_identity == disk_identity);
-                if (guard.is_err() || pending.is_some()) && older_copy {
+                // A watch-only file's credential is the blank one it loads as: tokens rotated in
+                // memory must not outlive the sign-in the file gave up.
+                if (guard.is_err() || pending.is_some()) && older_copy && s.watch.is_none() {
                     s.cred = current.clone();
                 }
                 let identity = s.cred.identity(s.provider);
@@ -1840,7 +2163,7 @@ impl Pool {
                         }
                         _ => false,
                     };
-                if !identity_changed && guard.is_ok() && pending.is_none() {
+                if !identity_changed && ((guard.is_ok() && pending.is_none()) || s.watch.is_some()) {
                     *prev.cred.write() = s.cred.clone();
                 }
                 if signed_in {
@@ -1869,10 +2192,13 @@ impl Pool {
                     && prev.aliases == s.aliases
                     && prev.extra == s.extra
                     && prev.priority == s.priority
-                    && prev.billing == s.billing;
+                    && prev.billing == s.billing
+                    && prev.watch == s.watch
+                    && prev.watch_account == s.watch_account;
                 if same_shape {
                     let mut st = prev.state.lock();
-                    st.disabled = s.disabled || s.problem.is_some();
+                    // Watch-only accounts never route: out of rotation like a disabled one.
+                    st.disabled = s.disabled || s.problem.is_some() || s.watch.is_some();
                     if let Some(problem) = &s.problem {
                         st.set_error(problem.clone());
                     }
@@ -1883,6 +2209,7 @@ impl Pool {
             }
             let previous_identity = old.get(&s.id).filter(|_| !identity_changed);
             let discovered = previous_identity.map(|p| p.discovered.read().clone()).unwrap_or_default();
+            let unoffered = previous_identity.map(|p| p.unoffered.read().clone()).unwrap_or_default();
             let mut state = old
                 .get(&s.id)
                 .map(|p| {
@@ -1906,11 +2233,12 @@ impl Pool {
                         window_starter: st.window_starter.clone(),
                         window_starter_cancel: st.window_starter_cancel.clone(),
                         attribution: st.attribution.clone(),
+                        watch: st.watch.clone(),
                         ..Default::default()
                     }
                 })
                 .unwrap_or_default();
-            state.disabled = s.disabled || s.problem.is_some();
+            state.disabled = s.disabled || s.problem.is_some() || s.watch.is_some();
             state.credential_identity = s.cred.identity(s.provider);
             if let Some(problem) = &s.problem {
                 state.set_error(problem.clone());
@@ -1966,12 +2294,15 @@ impl Pool {
                 device_id,
                 session_id,
                 discovered: RwLock::new(discovered),
+                unoffered: RwLock::new(unoffered),
                 extra: s.extra,
                 prefix: s.prefix,
                 excluded: s.excluded,
                 aliases: s.aliases,
                 priority: s.priority,
                 billing: s.billing,
+                watch: s.watch,
+                watch_account: s.watch_account,
             }));
         }
         // Another program (CLIProxyAPI itself) may be rewriting a credential file
@@ -2044,13 +2375,19 @@ impl Pool {
     pub fn knows(&self, provider: Provider, model: &str) -> bool {
         let same =
             |m: &str| m.eq_ignore_ascii_case(model) || dot_versions(m).eq_ignore_ascii_case(&dot_versions(model));
-        provider.builtin_models().iter().any(|m| same(m))
-            || self
-                .accounts
-                .read()
-                .iter()
-                .filter(|a| a.provider == provider)
-                .any(|a| a.discovered.read().iter().any(|m| same(m)))
+        let builtin = provider.builtin_models().iter().any(|m| same(m));
+        let accounts = self.accounts.read();
+        let mut mine = accounts.iter().filter(|a| a.provider == provider).peekable();
+        // Each Antigravity account serves its own list once it has one (see
+        // `Account::lists_own_models`): a model is known only when every account serves
+        // it without `extra-models`, so one added for an account that lacks it stays.
+        if provider == Provider::Antigravity && mine.peek().is_some() {
+            return mine.all(|a| {
+                let listed = a.discovered.read();
+                if listed.is_empty() { builtin } else { listed.iter().any(|m| same(m)) }
+            });
+        }
+        builtin || mine.any(|a| a.discovered.read().iter().any(|m| same(m)))
     }
 
     pub fn get(&self, id: &str) -> Option<Arc<Account>> {
@@ -2078,7 +2415,7 @@ impl Pool {
         seen.into_iter().collect()
     }
 
-    /// Splits an optional `provider/` prefix off a model name (`antigravity/claude-sonnet-4-6`).
+    /// Splits an optional `provider/` prefix off a model name (`antigravity/claude-sonnet-5-5`).
     /// Names that some account serves verbatim (`openai/gpt-oss` on OpenRouter) are left alone.
     pub fn route(&self, model: &str) -> (Option<Only>, String) {
         if let Some((prefix, rest)) = model.split_once('/')
@@ -2268,6 +2605,8 @@ impl Pool {
             let Some(upstream) = self.resolve_account(a, model, only) else { continue };
             if a.state.lock().disabled {
                 rest.push(RouteStep::new(a, upstream, "disabled", None));
+            } else if a.google_hold().is_some() {
+                rest.push(RouteStep::new(a, upstream, "held", None));
             } else if a.held_out() {
                 rest.push(RouteStep::new(a, upstream, "signin", None));
             } else if let Some(until) = a.cooling_until(model) {
@@ -2326,7 +2665,7 @@ impl Pool {
             step.fallback = true;
             steps.push(step);
         }
-        rest.sort_by_key(|s| (s.state == "disabled", s.state == "signin", s.until));
+        rest.sort_by_key(|s| (s.state == "disabled", s.state == "signin" || s.state == "held", s.until));
         steps.extend(rest);
         steps
     }
@@ -2488,7 +2827,8 @@ impl Pool {
 pub struct RouteStep {
     pub account: String,
     pub upstream: String,
-    /// "ready", "cooling", "signin" (held out until a sign-in) or "disabled".
+    /// "ready", "cooling", "signin" (held out until a sign-in), "held" (Google holds the
+    /// account out) or "disabled".
     pub state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub until: Option<DateTime<Utc>>,
@@ -3189,6 +3529,48 @@ mod tests {
     }
 
     #[test]
+    fn retired_antigravity_models_stay_off_the_list_and_off_vendor_accounts() {
+        let dir = std::env::temp_dir().join(format!("fusebox-antigravity-retired-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cred =
+            serde_json::json!({"type":"antigravity","access_token":"t","email":"a@example.invalid","project_id":"p"});
+        std::fs::write(dir.join("antigravity-a.json"), cred.to_string()).unwrap();
+        let key = |k: &str| vec![crate::config::KeyEntry { api_key: k.into(), ..Default::default() }];
+        let cfg = Config {
+            auth_dir: dir.to_string_lossy().into(),
+            claude_api_key: key("claude"),
+            codex_api_key: key("codex"),
+            ..Default::default()
+        };
+        let pool = Pool::default();
+        pool.reload(&cfg);
+        let _ = std::fs::remove_dir_all(&dir);
+        let retired = ["claude-opus-4-6-thinking", "claude-sonnet-4-6", "gpt-oss-120b-medium"];
+        let names: Vec<String> = pool.models().into_iter().map(|(m, _)| m).collect();
+        let antigravity_names: Vec<String> =
+            pool.models().into_iter().filter(|(_, p)| *p == Provider::Antigravity).map(|(m, _)| m).collect();
+        for model in retired {
+            assert!(!ANTIGRAVITY_MODELS.contains(&model), "{model}");
+            assert!(!antigravity_names.contains(&model.to_string()), "{model}");
+        }
+        assert!(!names.iter().any(|m| m == "gpt-oss-120b-medium" || m == "claude-opus-4-6-thinking"), "{names:?}");
+        let picked = |model: &str| match pool.pick(model, &[], &cfg, None, None, &HashMap::new()) {
+            Pick::Ok(a, _) => Some(a.provider),
+            _ => None,
+        };
+        // Not the vendor's models, though the names look like theirs.
+        assert_eq!(picked("claude-opus-4-6-thinking"), None);
+        assert_eq!(picked("gpt-oss-120b-medium"), None);
+        // An account that still reports them keeps serving them until Google turns them off.
+        let antigravity = pool.all().into_iter().find(|a| a.provider == Provider::Antigravity).unwrap();
+        antigravity.discovered.write().extend(retired.map(String::from));
+        assert_eq!(picked("claude-opus-4-6-thinking"), Some(Provider::Antigravity));
+        assert_eq!(picked("gpt-oss-120b-medium"), Some(Provider::Antigravity));
+        // Sonnet 4.6 is also Anthropic's own model, so the vendor answers first.
+        assert_eq!(picked("claude-sonnet-4-6"), Some(Provider::Claude));
+    }
+
+    #[test]
     fn provider_prefix_routing() {
         let cfg = Config {
             auth_dir: "/nonexistent".into(),
@@ -3277,6 +3659,68 @@ oauth-model-alias:
     }
 
     #[test]
+    fn bare_gemini_4_names_reach_antigravity_at_its_default_effort() {
+        let dir = std::env::temp_dir().join(format!("fusebox-antigravity-gemini4-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cred =
+            serde_json::json!({"type":"antigravity","access_token":"t","email":"a@example.invalid","project_id":"p"});
+        std::fs::write(dir.join("antigravity-a.json"), cred.to_string()).unwrap();
+        let pool = Pool::default();
+        pool.reload(&Config { auth_dir: dir.to_string_lossy().into(), ..Default::default() });
+        let _ = std::fs::remove_dir_all(&dir);
+        // Neon, Carbon and Hydrogen default to High in Antigravity; Extra is asked for by name.
+        for (asked, upstream) in [
+            ("gemini-4-neon", "gemini-4-neon-high"),
+            ("gemini-4-carbon", "gemini-4-carbon-high"),
+            ("gemini-4-hydrogen", "gemini-4-hydrogen-high"),
+            ("google/gemini-4-neon", "gemini-4-neon-high"),
+            ("gemini-4-neon-xhigh", "gemini-4-neon-xhigh"),
+            ("gemini-4-hydrogen-low", "gemini-4-hydrogen-low"),
+        ] {
+            assert_eq!(pool.canonical(asked, None), upstream, "{asked}");
+        }
+        let names: Vec<String> = pool.models().into_iter().map(|(m, _)| m).collect();
+        assert!(names.iter().any(|m| m == "gemini-4-neon-xhigh"), "{names:?}");
+    }
+
+    #[test]
+    fn an_antigravity_accounts_own_list_decides_what_it_serves() {
+        let dir = std::env::temp_dir().join(format!("fusebox-antigravity-own-list-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cred =
+            serde_json::json!({"type":"antigravity","access_token":"t","email":"a@example.invalid","project_id":"p"});
+        std::fs::write(dir.join("antigravity-a.json"), cred.to_string()).unwrap();
+        let pool = Pool::default();
+        pool.reload(&Config { auth_dir: dir.to_string_lossy().into(), ..Default::default() });
+        let _ = std::fs::remove_dir_all(&dir);
+        let acct = pool.all()[0].clone();
+        // Until the account reports, the built-in list stands in; Google's retired names are gone.
+        assert!(!acct.lists_own_models());
+        assert!(acct.resolve("gemini-4-neon-low").is_some());
+        assert!(acct.resolve("gemini-3.8-flash-low").is_some());
+        assert!(acct.resolve("gemini-3.1-pro-low").is_none());
+        // Google once answered a bare Gemini 3.1 Pro with the retired `-low` (a 404).
+        assert_eq!(pool.canonical("gemini-3.1-pro", None), "gemini-3.1-pro");
+        *acct.discovered.write() = vec!["gemini-4-neon-high".into(), "gemini-pro-orchestrator".into()];
+        assert!(acct.lists_own_models());
+        assert!(acct.resolve("gemini-4-neon-high").is_some());
+        assert!(acct.resolve("gemini-4-neon-low").is_none(), "built in, but not offered to this account");
+        assert!(acct.resolve("gemini-pro-orchestrator").is_some());
+        assert_eq!(acct.public_models(), ["gemini-4-neon-high", "gemini-pro-orchestrator"]);
+        assert!(!acct.lists("gemini-4-neon-low") && acct.lists("gemini-4-neon-high"));
+        assert_eq!(pool.canonical("gemini-4-neon", None), "gemini-4-neon-high");
+        // Named with its provider, a model still goes: the client chose it.
+        assert!(acct.resolve_with("gemini-4-neon-low", true).is_some());
+        // Fusebox knows a model only when the account serves it without `extra-models`:
+        // one added for it stays added, though built in.
+        assert!(!pool.knows(Provider::Antigravity, "gemini-4-neon-low"));
+        assert!(pool.knows(Provider::Antigravity, "gemini-pro-orchestrator"));
+        acct.discovered.write().clear();
+        assert!(pool.knows(Provider::Antigravity, "gemini-4-neon-low"));
+        assert!(!pool.knows(Provider::Antigravity, "gemini-pro-orchestrator"));
+    }
+
+    #[test]
     fn close_model_names_resolve() {
         assert_eq!(dot_versions("gemini-3-8-flash"), "gemini-3.8-flash");
         assert_eq!(dot_versions("gpt-6-1-sol"), "gpt-6.1-sol");
@@ -3339,20 +3783,34 @@ oauth-model-alias:
             (Provider::Claude, "claude-haiku-5-5"),
             (Provider::Gemini, "gemini-4-argon"),
             (Provider::Vertex, "gemini-4-argon"),
+            (Provider::Gemini, "gemini-4-neon"),
+            (Provider::Gemini, "gemini-4-carbon"),
+            (Provider::Gemini, "gemini-4-hydrogen"),
+            (Provider::Vertex, "gemini-4-neon"),
+            (Provider::Vertex, "gemini-4-carbon"),
+            (Provider::Vertex, "gemini-4-hydrogen"),
             (Provider::Kimi, "kimi-k3.1-pro"),
             (Provider::Kimi, "kimi-k3.1-pro-highspeed"),
             (Provider::Xai, "grok-imagine-video-1.5-lite"),
             (Provider::Devin, "gpt-6-1-sol"),
             (Provider::Devin, "claude-haiku-5-5"),
             (Provider::Antigravity, "gemini-4-argon-high"),
-            (Provider::Antigravity, "claude-sonnet-5-5-max"),
+            (Provider::Antigravity, "claude-sonnet-5-5-high"),
+            (Provider::Antigravity, "gemini-3.8-flash-low"),
+            (Provider::Antigravity, "gemini-4-neon-xhigh"),
+            (Provider::Antigravity, "gemini-4-carbon-low"),
+            (Provider::Antigravity, "gemini-4-hydrogen-xhigh"),
         ] {
             assert!(provider.serves(model), "{} serves {model}", provider.as_str());
         }
         assert!(!Provider::Codex.serves("gpt-6-1-sol"));
         assert!(!Provider::Codex.serves("gemini-4-argon-high"));
         assert!(!Provider::Gemini.serves("gemini-4-argon-high"));
-        assert!(!Provider::Claude.serves("claude-sonnet-5-5-max"));
+        assert!(!Provider::Gemini.serves("gemini-4-neon-xhigh"));
+        assert!(!Provider::Vertex.serves("gemini-4-hydrogen-xhigh"));
+        assert!(!Provider::Claude.serves("claude-sonnet-5-5-max"), "retired from Antigravity, never Anthropic's");
+        assert!(!Provider::Antigravity.serves("claude-sonnet-5-5-max"));
+        assert!(!Provider::Gemini.serves("gemini-3.1-pro-low"));
         assert!(!Provider::Antigravity.family("gpt-6.1-terra"));
         assert!(!Provider::Devin.family("gpt-6.1-terra"));
         assert!(!Provider::Devin.first_party("claude-haiku-5-5"));
@@ -3478,12 +3936,15 @@ claude-api-key:
             device_id: String::new(),
             session_id: String::new(),
             discovered: RwLock::new(vec![]),
+            unoffered: RwLock::default(),
             extra: vec![],
             prefix: None,
             excluded: vec![],
             aliases,
             priority: 0,
             billing: None,
+            watch: None,
+            watch_account: None,
         };
         let renamed = acct(vec![a(false)]);
         assert_eq!(renamed.resolve("opus").as_deref(), Some("claude-opus-5-5"));

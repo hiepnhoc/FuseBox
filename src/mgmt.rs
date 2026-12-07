@@ -333,7 +333,12 @@ async fn save_sign_in(
         }
         *a.cred.write() = Credential::OAuth(saved);
         let mut st = a.state.lock();
-        if st.last_error(chrono::Utc::now()).is_some_and(crate::push::signin_error) {
+        // Signing in again is the owner's answer to Google's hold too.
+        st.end_google_hold();
+        if st
+            .last_error(chrono::Utc::now())
+            .is_some_and(|e| crate::push::signin_error(e) || crate::oauth::refresh_failure(e))
+        {
             st.clear_error();
         }
     }
@@ -537,6 +542,8 @@ pub fn router(app: Arc<App>) -> Router<Arc<App>> {
         .route("/accounts/{id}/models", put(set_account_models))
         .route("/accounts/{id}/models/fetch", post(fetch_account_models))
         .route("/accounts/{id}/billing", post(set_billing))
+        .route("/accounts/{id}/watch", post(crate::watch::link))
+        .route("/usage/collectors/{id}/watch-account", post(crate::watch::create))
         .route("/clients/usage", get(client_usage))
         .route("/client-identities", get(client_identities))
         .route("/client-identities/reset", post(reset_client_identities))
@@ -800,9 +807,13 @@ async fn overview(State(app): State<Arc<App>>) -> Json<Value> {
     for a in &accounts {
         *providers.entry(a.provider.as_str()).or_default() += 1;
         let held = a.held_out();
+        // Google's hold isn't a sign-in to redo: the account sits out like a paused one.
+        let google = a.google_hold().is_some();
         let st = a.state.lock();
         if st.disabled {
             disabled += 1;
+        } else if google {
+            cooling += 1;
         } else if held {
             // Out of rotation until a sign-in.
             signin += 1;
@@ -834,10 +845,11 @@ async fn overview(State(app): State<Arc<App>>) -> Json<Value> {
         "request_retry": cfg.request_retry.max(1),
         "management_key": !cfg.management_key.is_empty(),
         "totals": *app.stats.totals.lock(),
-        "active": app.stats.active.load(Ordering::Relaxed),
+        "active": active_in_flight(&app),
         "series": app.stats.series(),
         "accounts": { "total": accounts.len(), "active": active, "cooling": cooling, "disabled": disabled, "signin": signin, "providers": providers },
-        // Each provider's subscriptions together, per window: the dashboard's combined limits.
+        // Each provider's subscriptions together, per window, as the pace faults see them.
+        // Older iOS and Android builds still draw them.
         "pools": crate::push::current_pools(&app),
         "models": app.pool.models().len(),
         "config_path": app.cfg_path.display().to_string(),
@@ -862,8 +874,12 @@ async fn accounts(State(app): State<Arc<App>>) -> Json<Value> {
                 let shared = enabled.get(&a.provider).copied().unwrap_or(0) > 1;
                 snapshot["banked_reset_plan"] =
                     serde_json::to_value(crate::banked_resets::plan(a, &cfg, shared)).unwrap_or_default();
-                snapshot["quota_attribution"] = attribution_json(&a.state.lock().attribution, &cfg);
-                snapshot["window_starter_supported"] = json!(crate::window_starter::supported(a));
+                // No request goes to a watch-only account: its quota has no one to split by.
+                snapshot["quota_attribution"] = match a.watch {
+                    Some(_) => Value::Null,
+                    None => attribution_json(&a.state.lock().attribution, &cfg),
+                };
+                snapshot["window_starter_supported"] = json!(a.watch.is_none() && crate::window_starter::supported(a));
                 snapshot["window_starter_selected"] = json!(cfg.window_starter.selected(a));
                 snapshot
             })
@@ -969,6 +985,7 @@ async fn account_activity(State(app): State<Arc<App>>, Path(id): Path<String>) -
     struct Seen {
         session: String,
         since: Option<chrono::DateTime<chrono::Utc>>,
+        last_seen: Option<chrono::DateTime<chrono::Utc>>,
         client: &'static str,
         client_app: Option<&'static str>,
         source: Option<crate::source::Source>,
@@ -985,6 +1002,7 @@ async fn account_activity(State(app): State<Arc<App>>, Path(id): Path<String>) -
         let s = seen.entry(crate::affinity::owner_of(session)).or_default();
         s.session.clone_from(session);
         s.since = Some(s.since.map_or(log.ts, |t| t.min(log.ts)));
+        s.last_seen = Some(s.last_seen.map_or(log.ts, |t| t.max(log.ts)));
         (s.client, s.client_app) = (log.client, log.client_app);
         if log.source.is_some() {
             s.source.clone_from(&log.source);
@@ -996,9 +1014,10 @@ async fn account_activity(State(app): State<Arc<App>>, Path(id): Path<String>) -
         s.usage_missing += u64::from(log.usage_completeness == "missing");
         s.usage_partial += u64::from(log.usage_completeness == "partial");
     }
-    let sessions: Vec<Value> = app
+    let idle_secs = app.cfg().session_affinity_idle_seconds;
+    let mut sessions: Vec<Value> = app
         .sessions
-        .pinned(&id, app.cfg().session_affinity_idle_seconds)
+        .pinned(&id, idle_secs)
         .into_iter()
         .map(|p| {
             let s = seen.remove(&p.owner).unwrap_or_default();
@@ -1022,6 +1041,66 @@ async fn account_activity(State(app): State<Arc<App>>, Path(id): Path<String>) -
             })
         })
         .collect();
+    if let Some(cid) = &account.watch {
+        let now = chrono::Utc::now();
+        let active_runs =
+            app.collector_live.active_runs_for(cid, account.provider.as_str(), account.watch_account.as_deref());
+        let active_owners: std::collections::HashSet<String> =
+            active_runs.iter().map(|r| crate::affinity::owner_of(&r.session_id)).collect();
+        for run in active_runs {
+            let owner = crate::affinity::owner_of(&run.session_id);
+            let s = seen.entry(owner).or_default();
+            if s.session.is_empty() {
+                s.session = run.session_id;
+            }
+            if let Some(started) = chrono::DateTime::from_timestamp_millis(run.started_at_ms) {
+                s.since = Some(s.since.map_or(started, |t| t.min(started)));
+            }
+            s.last_seen = Some(now);
+            if s.client.is_empty() {
+                s.client = "t3_code";
+                s.client_app = Some("T3 Code");
+            }
+            if s.model.is_empty()
+                && let Some(m) = run.model
+            {
+                s.model = m;
+            }
+        }
+        let cutoff = now - chrono::Duration::seconds(idle_secs as i64);
+        let mut watch_sessions: Vec<(chrono::DateTime<chrono::Utc>, Value)> = seen
+            .into_iter()
+            .filter_map(|(owner, s)| {
+                let is_active = active_owners.contains(&owner);
+                let last_seen = s.last_seen?;
+                if !is_active && last_seen < cutoff {
+                    return None;
+                }
+                let quota = account.state.lock().attribution.session(&s.session);
+                Some((
+                    last_seen,
+                    json!({
+                        "quota": quota,
+                        "session": Some(s.session).filter(|s| !s.is_empty()),
+                        "last_seen": last_seen.to_rfc3339(),
+                        "active": is_active,
+                        "since": s.since.map(|t| t.to_rfc3339()),
+                        "client": Some(s.client).filter(|c| !c.is_empty()),
+                        "client_app": s.client_app,
+                        "source": s.source,
+                        "key_label": s.key_label,
+                        "model": Some(s.model).filter(|m| !m.is_empty()),
+                        "requests": s.requests,
+                        "cache_tokens": s.cache_tokens,
+                        "usage_missing": s.usage_missing,
+                        "usage_partial": s.usage_partial,
+                    }),
+                ))
+            })
+            .collect();
+        watch_sessions.sort_by_key(|a| std::cmp::Reverse(a.0));
+        sessions.extend(watch_sessions.into_iter().map(|(_, v)| v));
+    }
     Json(json!({ "series": app.stats.account_series(&id), "sessions": sessions })).into_response()
 }
 
@@ -1145,6 +1224,10 @@ struct ToggleBody {
 
 async fn toggle_account(State(app): State<Arc<App>>, Path(id): Path<String>, Json(b): Json<ToggleBody>) -> Response {
     let Some(acct) = app.pool.get(&id) else { return err(StatusCode::NOT_FOUND, "unknown account") };
+    // Switching one on would put an account with no sign-in into rotation.
+    if acct.watch.is_some() {
+        return err(StatusCode::CONFLICT, crate::watch::NO_SIGN_IN);
+    }
     if let Some(path) = &acct.path {
         let _save = acct.pending_oauth_save.lock();
         if let Err(e) = set_file_disabled(path, b.disabled) {
@@ -1160,6 +1243,9 @@ async fn toggle_account(State(app): State<Arc<App>>, Path(id): Path<String>, Jso
 
 async fn refresh_account(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
     let Some(acct) = app.pool.get(&id) else { return err(StatusCode::NOT_FOUND, "unknown account") };
+    if acct.watch.is_some() {
+        return err(StatusCode::CONFLICT, crate::watch::NO_SIGN_IN);
+    }
     if !acct.is_oauth() {
         return err(StatusCode::BAD_REQUEST, "API keys don't need refreshing");
     }
@@ -1228,6 +1314,9 @@ async fn test_account(
 ) -> Response {
     use futures::StreamExt as _;
     let Some(acct) = app.pool.get(&id) else { return err(StatusCode::NOT_FOUND, "unknown account") };
+    if acct.watch.is_some() {
+        return err(StatusCode::CONFLICT, crate::watch::NO_SIGN_IN);
+    }
     if acct.state.lock().disabled {
         return err(StatusCode::CONFLICT, "this account is disabled; enable it to test it");
     }
@@ -1240,6 +1329,13 @@ async fn test_account(
         Json(json!({ "ok": false, "status": status, "model": model, "ms": 0, "reply": "", "error": error, "sent": false }))
             .into_response()
     };
+    if let Some(hold) = acct.google_hold() {
+        let why = match hold.kind {
+            crate::antigravity::HoldKind::Suspended => "Google suspended this account",
+            crate::antigravity::HoldKind::Verify => "Google asks to verify this account",
+        };
+        return not_now(403, format!("{why}; nothing was sent"));
+    }
     if acct.held_out() {
         return not_now(401, "this account is waiting for a sign-in; nothing was sent".into());
     }
@@ -1372,6 +1468,9 @@ async fn start_window(
     Json(action): Json<crate::window_starter::Action>,
 ) -> Response {
     let Some(acct) = app.pool.get(&id) else { return err(StatusCode::NOT_FOUND, "unknown account") };
+    if acct.watch.is_some() {
+        return err(StatusCode::CONFLICT, crate::watch::NO_SIGN_IN);
+    }
     // The journal remains authoritative if the browser disconnects mid-request.
     match tokio::spawn(crate::window_starter::start(app, acct, action, false)).await {
         Ok(Ok(view)) => Json(view).into_response(),
@@ -1387,6 +1486,9 @@ async fn banked_resets(State(app): State<Arc<App>>, Path(id): Path<String>) -> R
         return err(StatusCode::NOT_FOUND, RESETS_OFF);
     }
     let Some(acct) = app.pool.get(&id) else { return err(StatusCode::NOT_FOUND, "unknown account") };
+    if acct.watch.is_some() {
+        return err(StatusCode::CONFLICT, crate::watch::NO_SIGN_IN);
+    }
     match crate::banked_resets::refresh(&app, &acct).await {
         Ok(view) => Json(view).into_response(),
         Err(e) => err(StatusCode::BAD_GATEWAY, e.to_string()),
@@ -1401,6 +1503,9 @@ async fn apply_banked_reset(
         return err(StatusCode::NOT_FOUND, RESETS_OFF);
     }
     let Some(acct) = app.pool.get(&id) else { return err(StatusCode::NOT_FOUND, "unknown account") };
+    if acct.watch.is_some() {
+        return err(StatusCode::CONFLICT, crate::watch::NO_SIGN_IN);
+    }
     match tokio::spawn(crate::banked_resets::apply(app, acct, body)).await {
         Ok(Ok(view)) => Json(view).into_response(),
         Ok(Err(e)) => err(StatusCode::CONFLICT, e.to_string()),
@@ -1411,6 +1516,9 @@ async fn apply_banked_reset(
 }
 async fn refresh_quota(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
     let Some(acct) = app.pool.get(&id) else { return err(StatusCode::NOT_FOUND, "unknown account") };
+    if acct.watch.is_some() {
+        return err(StatusCode::CONFLICT, crate::watch::NO_SIGN_IN);
+    }
     if !matches!(acct.provider, Provider::Codex | Provider::Claude | Provider::Meta | Provider::Kiro)
         || !acct.is_oauth()
     {
@@ -1444,23 +1552,39 @@ async fn refresh_quota(State(app): State<Arc<App>>, Path(id): Path<String>) -> R
 
 async fn delete_account(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
     let Some(acct) = app.pool.get(&id) else { return err(StatusCode::NOT_FOUND, "unknown account") };
-    if let Some(path) = &acct.path {
+    if acct.path.is_some() {
+        // Lock ordering invariant: acquire WATCH_FILE_LOCK before acct.refresh_lock.
+        let _watch_guard = if acct.provider == Provider::Antigravity || acct.watch.is_some() {
+            Some(crate::watch::lock_watch_files().await)
+        } else {
+            None
+        };
+        // Re-fetch under the lock in case a concurrent watch link/delete changed the account.
+        let Some(acct) = app.pool.get(&id) else { return err(StatusCode::NOT_FOUND, "unknown account") };
+        let Some(path) = &acct.path else { return err(StatusCode::NOT_FOUND, "unknown account") };
         // A submitted refresh may rotate and save tokens after its caller leaves.
         // Let it finish before deleting, then invalidate old request allocations so
         // a later save cannot recreate the removed credential file.
         let refreshing = acct.refresh_lock.lock().await;
-        let mut pending = acct.pending_oauth_save.lock();
-        if let Err(e) = std::fs::remove_file(path) {
+        let removed = {
+            let mut pending = acct.pending_oauth_save.lock();
+            let res = std::fs::remove_file(path);
+            if res.is_ok() {
+                *pending = None;
+                let mut state = acct.state.lock();
+                state.disabled = true;
+                state.update_identity(String::new());
+            }
+            res
+        };
+        drop(refreshing);
+        if let Err(e) = removed {
             return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
         }
-        *pending = None;
-        {
-            let mut state = acct.state.lock();
-            state.disabled = true;
-            state.update_identity(String::new());
+        if let (Some(cid), Some(store)) = (&acct.watch, app.usage.clone()) {
+            let key = crate::usage::t3::canonical_watch_key(acct.watch_account.as_deref()).to_string();
+            let _ = crate::usage::collector::mark_watch_state(&store, cid.clone(), key, "removed").await;
         }
-        drop(pending);
-        drop(refreshing);
         app.reload_accounts();
         return ok();
     }
@@ -1859,6 +1983,18 @@ async fn login_code(State(app): State<Arc<App>>, Path(target): Path<String>, Jso
     }
 }
 
+pub(crate) fn active_in_flight(app: &App) -> u64 {
+    app.stats.active.load(Ordering::Relaxed).saturating_add(app.collector_live.active_total())
+}
+
+/// Pushes current live load and totals immediately (e.g. when a collector reports active runs).
+pub(crate) fn broadcast_live_state(app: &App) {
+    if app.live.receiver_count() > 0 {
+        let _ = app.live.send(live_load(app));
+        let _ = app.live.send(live_tick(app));
+    }
+}
+
 /// What each busy account is doing right now: requests in flight (including
 /// streams that have not finished), coding sessions seen in the last few minutes,
 /// and those seen in the last half hour, which are still going on between turns.
@@ -1866,8 +2002,15 @@ fn account_load(app: &App) -> Value {
     let counts = app.sessions.session_counts(app.cfg().session_affinity_idle_seconds);
     let mut load = serde_json::Map::new();
     for a in app.pool.all() {
-        let in_flight = a.state.lock().active_requests.load(Ordering::Relaxed);
-        let (sessions, ongoing) = counts.get(&a.id).copied().unwrap_or_default();
+        let mut in_flight = a.state.lock().active_requests.load(Ordering::Relaxed);
+        let (mut sessions, mut ongoing) = counts.get(&a.id).copied().unwrap_or_default();
+        if let Some(cid) = &a.watch {
+            let (obs_active, obs_5m, obs_30m) =
+                app.collector_live.account_activity(cid, a.provider.as_str(), a.watch_account.as_deref());
+            in_flight = in_flight.saturating_add(obs_active);
+            sessions = sessions.saturating_add(obs_5m);
+            ongoing = ongoing.saturating_add(obs_30m);
+        }
         if in_flight > 0 || ongoing > 0 {
             load.insert(
                 a.id.clone(),
@@ -1880,7 +2023,7 @@ fn account_load(app: &App) -> Value {
 
 fn live_tick(app: &App) -> String {
     json!({ "type": "tick", "data": {
-        "active": app.stats.active.load(Ordering::Relaxed),
+        "active": active_in_flight(app),
         "totals": *app.stats.totals.lock(),
     }})
     .to_string()
@@ -2163,6 +2306,32 @@ async fn client_usage(State(app): State<Arc<App>>) -> Json<Value> {
         "addresses": addresses,
         "connected": connected,
     }))
+}
+
+/// The account endpoints, for other modules' tests.
+#[cfg(test)]
+pub(crate) mod tests_support {
+    use super::*;
+
+    pub async fn toggle(app: Arc<App>, id: &str, disabled: bool) -> Response {
+        toggle_account(State(app), Path(id.into()), Json(ToggleBody { disabled })).await
+    }
+
+    pub async fn refresh(app: Arc<App>, id: &str) -> Response {
+        refresh_account(State(app), Path(id.into())).await
+    }
+
+    pub async fn refresh_quota(app: Arc<App>, id: &str) -> Response {
+        super::refresh_quota(State(app), Path(id.into())).await
+    }
+
+    pub async fn test(app: Arc<App>, id: &str) -> Response {
+        test_account(State(app), Path(id.into()), axum::http::HeaderMap::new()).await
+    }
+
+    pub async fn accounts(app: Arc<App>) -> Value {
+        super::accounts(State(app)).await.0
+    }
 }
 
 #[cfg(test)]
@@ -2473,6 +2642,14 @@ mod tests {
         let again = crate::accounts::OAuth { refresh_token: "fresher".into(), ..o };
         save_sign_in(&app, Provider::Claude, &again, "claude-x@example.test.json", &[]).await.unwrap();
         assert_eq!(app.pool.all()[0].state.lock().last_error(chrono::Utc::now()), Some("500: upstream exploded"));
+        // A passing refresh failure is: the sign-in brings a working token.
+        app.pool.all()[0]
+            .state
+            .lock()
+            .set_error("refresh failed: OAuth endpoint returned HTTP 503 (temporarily_unavailable)");
+        let latest = crate::accounts::OAuth { refresh_token: "freshest".into(), ..again };
+        save_sign_in(&app, Provider::Claude, &latest, "claude-x@example.test.json", &[]).await.unwrap();
+        assert_eq!(app.pool.all()[0].state.lock().last_error(chrono::Utc::now()), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2936,11 +3113,8 @@ mod tests {
         let app = App::new(cfg, "/nonexistent/config.yaml".into());
         let resets = chrono::Utc::now() + chrono::Duration::days(3);
         for (a, used) in app.pool.all().iter().zip([90.0, 60.0]) {
-            let mut state = a.state.lock();
-            state.quota.windows =
+            a.state.lock().quota.windows =
                 vec![crate::quota::Window { name: "week".into(), used, resets_at: Some(resets), model: None }];
-            state.attribution.history =
-                vec![crate::outlook::test_history(&state.quota.windows[0], chrono::Utc::now(), 20.0)];
         }
         let Json(view) = overview(State(app.clone())).await;
         let [pool] = view["pools"].as_array().unwrap().as_slice() else { panic!("one pool: {}", view["pools"]) };
@@ -2951,9 +3125,6 @@ mod tests {
         );
         assert_eq!((pool["priced"].as_bool(), pool["runs_out_early"].as_bool()), (Some(false), Some(true)));
         assert_eq!(pool["until"], resets.to_rfc3339());
-        assert_eq!(pool["outlook"]["state"], "run_out");
-        assert_eq!(pool["outlook"]["min_remaining"], 0.0);
-        assert_eq!(pool["outlook"]["recovers_at"], json!(resets));
         let faults = crate::push::current_faults(&app);
         let pace: Vec<&Value> = faults.as_array().unwrap().iter().filter(|f| f["kind"] == "pace").collect();
         assert_eq!(pace.len(), 1);

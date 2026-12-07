@@ -4,16 +4,20 @@
 //! chunk in `{"response": ...}`.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
+use chrono::{DateTime, Utc};
 use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::accounts::{Account, Credential};
 use crate::schema;
 use crate::state::App;
+
+mod release;
 
 pub const CLIENT_ID: &str = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
 pub const CLIENT_SECRET: &str = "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";
@@ -28,13 +32,21 @@ pub const SCOPES: &str = "https://www.googleapis.com/auth/cloud-platform https:/
 pub const BASE_DAILY: &str = "https://daily-cloudcode-pa.googleapis.com";
 pub const BASE_PROD: &str = "https://cloudcode-pa.googleapis.com";
 
-pub(crate) const FALLBACK_VERSION: &str = "2.29.0";
+pub(crate) const FALLBACK_VERSION: &str = "2.33.0";
+/// The build changelist (`cl=`) each reviewed release stamps into its language
+/// server (`changelist N with baseline M`). Fusebox reads a newer release's number
+/// from the release itself (see `release`); this table is what it knows without that.
+const CHANGELISTS: &[(&str, &str)] = &[("2.33.0", "1023160026")];
+/// How long a release whose build number could not be read waits for another try.
+const RETRY_UNREAD: Duration = Duration::from_secs(24 * 3600);
 const MANIFEST_URL: &str =
     "https://antigravity-hub-auto-updater-974169037036.us-central1.run.app/manifest/latest-arm64-mac.yml";
 const NODE_CLIENT: &str = "google-api-nodejs-client/10.3.0";
 const GOOG_API_CLIENT: &str = "gl-node/22.21.1";
 
 static VERSION: RwLock<String> = RwLock::new(String::new());
+/// A release missing from `CHANGELISTS` and the build number read from it.
+static LEARNED: RwLock<Option<(String, String)>> = RwLock::new(None);
 /// Deprecated model id -> its replacement, from `fetchAvailableModels`
 /// (`gemini-3.1-pro-high` -> `gemini-pro-agent`). Old ids still list but fail.
 static RENAMED: RwLock<Vec<(String, String)>> = RwLock::new(Vec::new());
@@ -49,26 +61,84 @@ pub fn current_id(model: &str) -> String {
         .unwrap_or_else(|| model.to_string())
 }
 
-/// The IDE release from Google's update manifest (or the built-in fallback), unless
-/// `client-identities` names a newer one.
+/// The IDE release Fusebox claims (see `identity`).
 pub fn version() -> String {
+    identity().0
+}
+
+/// The language server's form: `antigravity/hub/<release> (aidev_client; os_type=darwin;
+/// arch=arm64; cl=<changelist>)`.
+pub fn user_agent() -> String {
+    let (version, changelist) = identity();
+    let changelist = changelist.map(|cl| format!("; cl={cl}")).unwrap_or_default();
+    format!("antigravity/hub/{version} (aidev_client; os_type=darwin; arch=arm64{changelist})")
+}
+
+/// The release from Google's update manifest (or the built-in fallback), unless
+/// `client-identities` names a newer one, with its build number.
+fn identity() -> (String, Option<String>) {
     let fetched = {
         let v = VERSION.read();
         if v.is_empty() { FALLBACK_VERSION.to_string() } else { v.clone() }
     };
-    crate::clients::newest(crate::clients::ANTIGRAVITY, fetched)
+    let wanted = crate::clients::newest(crate::clients::ANTIGRAVITY, fetched.clone());
+    choose(&fetched, &wanted, LEARNED.read().as_ref())
 }
 
-pub fn user_agent() -> String {
-    format!("antigravity/hub/{} darwin/arm64", version())
+/// A release goes out with its own build number, never another's and never none: until
+/// Fusebox knows a new release's number, it stays on the newest release whose number it
+/// knows, as an IDE that hasn't updated yet would. Only a release set in
+/// `client-identities` that Fusebox has no number for goes without: the operator's choice.
+fn choose(fetched: &str, wanted: &str, learned: Option<&(String, String)>) -> (String, Option<String>) {
+    let known = || CHANGELISTS.iter().map(|(v, cl)| (*v, *cl)).chain(learned.map(|(v, cl)| (v.as_str(), cl.as_str())));
+    if let Some((_, cl)) = known().find(|(v, _)| *v == wanted) {
+        return (wanted.to_string(), Some(cl.to_string()));
+    }
+    if wanted != fetched {
+        return (wanted.to_string(), None);
+    }
+    known()
+        .max_by_key(|(v, _)| crate::clients::parse(v))
+        .map(|(v, cl)| (v.to_string(), Some(cl.to_string())))
+        .unwrap_or_else(|| (wanted.to_string(), None))
 }
 
-/// Keeps the advertised IDE version current (the backend rejects stale clients).
+fn knows_build(version: &str) -> bool {
+    CHANGELISTS.iter().any(|(v, _)| *v == version) || LEARNED.read().as_ref().is_some_and(|(v, _)| v == version)
+}
+
+/// Keeps the advertised IDE release current (Cloud Code refuses newer models to older
+/// clients), reading a new release's build number from the release itself.
 pub async fn version_updater(app: Arc<App>) {
+    // A release whose build number could not be read, and when.
+    let mut unread: Option<(String, Instant)> = None;
     loop {
         if app.pool.all().iter().any(|a| a.provider == crate::accounts::Provider::Antigravity) {
-            match fetch_version(&app).await {
-                Ok(v) => *VERSION.write() = v,
+            match fetch_manifest(&app).await {
+                Ok((version, url)) => {
+                    *VERSION.write() = version.clone();
+                    let due = unread.as_ref().is_none_or(|(v, at)| *v != version || at.elapsed() >= RETRY_UNREAD);
+                    if !knows_build(&version) && due {
+                        let read = match &url {
+                            Some(url) => release::read_build(&app.http.client(None), url).await,
+                            None => Err(anyhow!("the update manifest names no release in Google's storage")),
+                        };
+                        match read {
+                            Ok(cl) => {
+                                tracing::info!("antigravity {version}: build {cl}, read from Google's release");
+                                *LEARNED.write() = Some((version, cl));
+                                unread = None;
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    "antigravity {version}: build number not readable ({e:#}); claiming {} until it is",
+                                    self::version()
+                                );
+                                unread = Some((version, Instant::now()));
+                            }
+                        }
+                    }
+                }
                 Err(e) => tracing::debug!("antigravity version check failed: {e:#}"),
             }
         }
@@ -76,13 +146,17 @@ pub async fn version_updater(app: Arc<App>) {
     }
 }
 
-async fn fetch_version(app: &App) -> Result<String> {
+/// The manifest's release and the URL of its macOS ZIP.
+async fn fetch_manifest(app: &App) -> Result<(String, Option<String>)> {
     let text = app.http.client(None).get(MANIFEST_URL).timeout(Duration::from_secs(10)).send().await?.text().await?;
-    text.lines()
+    let version = text
+        .lines()
         .find_map(|l| l.strip_prefix("version:"))
         .map(|v| v.trim().trim_matches(['"', '\'']).to_string())
-        .filter(|v| !v.is_empty())
-        .ok_or_else(|| anyhow!("no version in manifest"))
+        .filter(|v| crate::clients::parse(v).is_some())
+        .ok_or_else(|| anyhow!("no version in manifest"))?;
+    let url = release::release_url(&text, &version);
+    Ok((version, url))
 }
 
 fn base(acct: &Account, default: &str) -> String {
@@ -139,31 +213,184 @@ fn default_tier(v: &Value) -> String {
         .to_string()
 }
 
-/// The account's tier from `loadCodeAssist`, as (id, name to show): the paid tier
-/// ("Google AI Pro") when there is one, else the current tier. The free tier reads
-/// "Free" whatever Google calls it ("Antigravity Starter Quota").
-pub fn tier_of(v: &Value) -> Option<(String, String)> {
-    let named = |t: &Value| -> Option<(String, String)> {
-        let id = t["id"].as_str().map(str::trim).filter(|s| !s.is_empty())?;
-        let name = t["name"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(id);
-        Some((id.to_string(), if id == "free-tier" { "Free".into() } else { name.to_string() }))
-    };
-    named(&v["paidTier"]).or_else(|| named(&v["currentTier"]))
+/// Why Google keeps an Antigravity account from serving, until its owner acts: a
+/// suspension for a terms-of-service violation (`TOS_VIOLATION`), or a check that the
+/// account is a real person's (`VALIDATION_REQUIRED`). Google answers both with a 403
+/// that names a page to appeal or verify at; the account's token and model list keep
+/// working, so only this reason tells the account apart from a working one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Hold {
+    pub kind: HoldKind,
+    /// Google's own words.
+    pub message: String,
+    /// Where the owner appeals or verifies: an `https` page on a Google domain, shown and
+    /// never opened by Fusebox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_text: Option<String>,
+    pub since: DateTime<Utc>,
+    /// The account error that tells of it; dismissing that error ends the hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_id: Option<String>,
 }
 
-/// Asks Google which tier the account is on, as the Antigravity client does at start.
-pub async fn fetch_tier(http: &reqwest::Client, acct: &Account) -> Result<Option<(String, String)>> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HoldKind {
+    /// Suspended for a terms-of-service violation: out until the owner says otherwise.
+    Suspended,
+    /// To be verified: back once `loadCodeAssist` no longer asks for it.
+    Verify,
+}
+
+/// How long a verification hold waits between free `loadCodeAssist` checks.
+pub const VERIFY_RECHECK: chrono::Duration = chrono::Duration::minutes(10);
+
+impl Hold {
+    /// The account error: what happened, and where to go.
+    pub fn error_text(&self) -> String {
+        let what = match self.kind {
+            HoldKind::Suspended => "Google suspended this account for a terms-of-service violation",
+            HoldKind::Verify => "Google asks you to verify this account",
+        };
+        let link = self
+            .link
+            .as_deref()
+            .map(|l| format!(" {}: {l}", self.link_text.as_deref().unwrap_or("Open")))
+            .unwrap_or_default();
+        format!("{what}: {}.{link}", self.message.trim_end_matches('.'))
+    }
+}
+
+/// A link Google gave, if it is safe to show: `https` on google.com or one of its
+/// subdomains, without a user name, password or port (the dashboard checks the same).
+fn safe_link(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url.trim()).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    (parsed.scheme() == "https"
+        && (host == "google.com" || host.ends_with(".google.com"))
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.port().is_none())
+    .then(|| parsed.to_string())
+}
+
+/// The hold a 403 from Cloud Code reports, if it is one.
+pub fn hold_of(body: &str) -> Option<Hold> {
+    let v: Value = serde_json::from_str(body).ok()?;
+    let error = &v["error"];
+    let details = error["details"].as_array()?;
+    let info = details.iter().find(|d| d["@type"].as_str().is_some_and(|t| t.ends_with("google.rpc.ErrorInfo")))?;
+    let meta = &info["metadata"];
+    let text = |v: &Value| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+    let kind = match info["reason"].as_str()? {
+        "TOS_VIOLATION" => HoldKind::Suspended,
+        "VALIDATION_REQUIRED" => HoldKind::Verify,
+        _ => return None,
+    };
+    // A Help detail's first link comes first, as in Google's Gemini CLI.
+    let help = details
+        .iter()
+        .find(|d| d["@type"].as_str().is_some_and(|t| t.ends_with("google.rpc.Help")))
+        .and_then(|h| h["links"].get(0));
+    // The first one safe to show; a Help link elsewhere leaves the metadata's.
+    let safe = |link: Option<String>, link_text: Option<String>| Some((safe_link(&link?)?, link_text));
+    let (link, link_text) = match kind {
+        HoldKind::Suspended => safe(text(&meta["appeal_url"]), text(&meta["appeal_url_link_text"])),
+        HoldKind::Verify => safe(help.and_then(|l| text(&l["url"])), help.and_then(|l| text(&l["description"])))
+            .or_else(|| safe(text(&meta["validation_url"]), text(&meta["validation_url_link_text"])))
+            .or_else(|| safe(text(&meta["validation_link"]), text(&meta["validation_url_link_text"])))
+            .or_else(|| safe(text(&meta["validation_learn_more_url"]), None)),
+    }
+    .map_or((None, None), |(link, text)| (Some(link), text));
+    Some(Hold {
+        kind,
+        message: text(&error["message"]).unwrap_or_else(|| "Google refused this account".into()),
+        link_text: link.as_ref().and(link_text),
+        link,
+        since: Utc::now(),
+        error_id: None,
+    })
+}
+
+/// What `loadCodeAssist` says beyond the plan: the Google AI credit balance and whether
+/// Google still wants the account verified.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Standing {
+    pub plan: Option<String>,
+    pub plan_name: Option<String>,
+    /// Google AI credits (`GOOGLE_ONE_AI`): the balance, and the least a request needs.
+    pub credits: Option<(f64, Option<f64>)>,
+    /// Still to be verified, with Google's link.
+    pub verify: Option<Hold>,
+}
+
+/// The `loadCodeAssist` answer's credits and verification request (see `Standing`).
+pub fn standing(v: &Value) -> Standing {
+    let (plan, plan_name) = tier(v);
+    let number = |v: &Value| v.as_f64().or_else(|| v.as_str()?.trim().parse().ok()).filter(|n: &f64| n.is_finite());
+    let credits = v["paidTier"]["availableCredits"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|c| c["creditType"].as_str().is_some_and(|t| t.eq_ignore_ascii_case("GOOGLE_ONE_AI")))
+        // A zero balance is left out of Google's JSON, as protobuf leaves out every zero.
+        .map(|c| (number(&c["creditAmount"]).unwrap_or(0.0), number(&c["minimumCreditAmountForUsage"])));
+    let text = |v: &Value| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+    let verify =
+        v["ineligibleTiers"].as_array().into_iter().flatten().find(|t| t["reasonCode"] == "VALIDATION_REQUIRED").map(
+            |t| {
+                let link = text(&t["validationUrl"]).as_deref().and_then(safe_link);
+                Hold {
+                    kind: HoldKind::Verify,
+                    message: text(&t["validationErrorMessage"])
+                        .or_else(|| text(&t["reasonMessage"]))
+                        .unwrap_or_else(|| "Verify your account to continue".into()),
+                    link_text: link.as_ref().and(text(&t["validationUrlLinkText"])),
+                    link,
+                    since: Utc::now(),
+                    error_id: None,
+                }
+            },
+        );
+    Standing { plan, plan_name, credits, verify }
+}
+
+/// The account's Google AI plan from a `loadCodeAssist` answer: the identifier and
+/// Google's name for it. A subscription is `paidTier` (`g1-ultra-tier`, "Google AI
+/// Ultra"); without one `currentTier` names only the free tier, and its name is the
+/// product's ("Antigravity"), so it gives no plan name.
+pub fn tier(v: &Value) -> (Option<String>, Option<String>) {
+    let text = |t: &Value| t.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+    let paid = &v["paidTier"];
+    match text(&paid["id"]) {
+        // The free allowance listed as a paid tier ("Antigravity Starter Quota") is no plan.
+        Some(id) if id == "free-tier" => (Some(id), None),
+        Some(id) => (Some(id), text(&paid["name"])),
+        None => (text(&v["currentTier"]["id"]), None),
+    }
+}
+
+/// Reads the account's plan, credits and verification request (see `Standing`) without
+/// using model tokens.
+pub async fn load_standing(http: &reqwest::Client, acct: &Account, token: &str) -> Result<Standing> {
     let resp = http
         .post(format!("{}/v1internal:loadCodeAssist", base(acct, BASE_PROD)))
-        .bearer_auth(token(acct))
+        .bearer_auth(token)
         .header("user-agent", user_agent())
         .header("accept", "*/*")
         .json(&json!({ "metadata": { "ideType": "ANTIGRAVITY" } }))
         .timeout(Duration::from_secs(15))
         .send()
-        .await
-        .map_err(crate::oauth::transport_error)?;
-    Ok(tier_of(&crate::oauth::read_json(resp).await?))
+        .await?
+        .error_for_status()?;
+    let v: Value = resp.json().await?;
+    let found = standing(&v);
+    if found.plan.is_none() {
+        bail!("loadCodeAssist names no tier");
+    }
+    Ok(found)
 }
 
 /// Finds (or provisions) the Cloud project behind an Antigravity account.
@@ -227,23 +454,23 @@ pub async fn ensure_ready(app: &App, acct: &Arc<Account>) -> Result<()> {
             }
         }
     }
-    if acct.discovered.read().is_empty() {
-        let app_http = app.http.control_for_account(acct);
-        if let Ok(models) = fetch_models(&app_http, &request_base(acct), &token(acct)).await
-            && !models.is_empty()
-        {
-            *acct.discovered.write() = models;
-        }
-    }
     Ok(())
 }
 
-pub async fn fetch_models(http: &reqwest::Client, base: &str, token: &str) -> Result<Vec<String>> {
+/// The models Google offers this account (`fetchAvailableModels`, asked for its project
+/// as the IDE and CLIProxyAPI do), with their display names. `discovery` asks every six
+/// hours; an empty answer is an error, so a failed check never leaves an account serving
+/// nothing.
+pub async fn fetch_models(acct: &Account, http: &reqwest::Client) -> Result<Vec<crate::discovery::Listed>> {
+    let body = match project(acct) {
+        Some(p) => json!({ "project": p }),
+        None => json!({}),
+    };
     let resp = http
-        .post(format!("{base}/v1internal:fetchAvailableModels"))
-        .bearer_auth(token)
+        .post(format!("{}/v1internal:fetchAvailableModels", request_base(acct)))
+        .bearer_auth(token(acct))
         .header("user-agent", user_agent())
-        .json(&json!({}))
+        .json(&body)
         .timeout(Duration::from_secs(15))
         .send()
         .await?;
@@ -251,13 +478,10 @@ pub async fn fetch_models(http: &reqwest::Client, base: &str, token: &str) -> Re
         bail!("fetchAvailableModels returned {}", resp.status());
     }
     let v: Value = resp.json().await?;
-    let mut out: Vec<String> = match &v["models"] {
-        // Internal helpers (tab completion, tiered routers) have no display name.
-        Value::Object(m) => m.iter().filter(|(_, v)| v.get("displayName").is_some()).map(|(k, _)| k.clone()).collect(),
-        Value::Array(a) => a.iter().filter_map(|x| x["id"].as_str().or(x["name"].as_str()).map(String::from)).collect(),
-        _ => vec![],
-    };
-    out.retain(|m| !m.starts_with("chat_") && !m.starts_with("tab_") && !m.starts_with("gemini-2.5"));
+    let out = models_of(&v);
+    if out.is_empty() {
+        bail!("fetchAvailableModels listed no models");
+    }
     if let Some(Value::Object(dep)) = v.get("deprecatedModelIds") {
         let renamed: Vec<(String, String)> = dep
             .iter()
@@ -265,8 +489,36 @@ pub async fn fetch_models(http: &reqwest::Client, base: &str, token: &str) -> Re
             .collect();
         *RENAMED.write() = renamed;
     }
-    out.sort();
     Ok(out)
+}
+
+/// The chat models in a `fetchAvailableModels` answer, sorted by ID.
+fn models_of(v: &Value) -> Vec<crate::discovery::Listed> {
+    let listed = |id: &str, name: Option<&str>| crate::discovery::Listed {
+        id: id.to_string(),
+        name: name.map(String::from),
+        ..Default::default()
+    };
+    let mut out: Vec<crate::discovery::Listed> = match &v["models"] {
+        // Internal helpers (tab completion, tiered routers) have no display name.
+        Value::Object(m) => m
+            .iter()
+            .filter_map(|(id, info)| Some(listed(id, Some(info.get("displayName")?.as_str().unwrap_or(id)))))
+            .collect(),
+        Value::Array(a) => a
+            .iter()
+            .filter_map(|x| Some(listed(x["id"].as_str().or(x["name"].as_str())?, x["displayName"].as_str())))
+            .collect(),
+        _ => vec![],
+    };
+    out.retain(|m| {
+        crate::discovery::valid_model_id(&m.id)
+            && !m.id.starts_with("chat_")
+            && !m.id.starts_with("tab_")
+            && !m.id.starts_with("gemini-2.5")
+    });
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out
 }
 
 /// Stable per-conversation session id derived from the first user message.
@@ -422,27 +674,172 @@ pub fn unwrap(v: Value) -> Value {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
-    fn the_tier_shows_the_paid_plan_or_free() {
+    fn the_free_tier_has_no_plan_name_even_when_google_lists_it_as_paid() {
+        let starter = json!({"currentTier": {"id": "free-tier"},
+                             "paidTier": {"id": "free-tier", "name": "Antigravity Starter Quota"}});
+        assert_eq!(tier(&starter), (Some("free-tier".into()), None));
         let pro = json!({"currentTier": {"id": "standard-tier", "name": "Gemini Code Assist"},
                          "paidTier": {"id": "g1-pro-tier", "name": "Google AI Pro"}});
-        assert_eq!(tier_of(&pro), Some(("g1-pro-tier".into(), "Google AI Pro".into())));
-        let free = json!({"currentTier": {"id": "free-tier", "name": "Gemini Code Assist for individuals"}});
-        assert_eq!(tier_of(&free), Some(("free-tier".into(), "Free".into())));
-        let starter = json!({"currentTier": {"id": "free-tier"}, "paidTier": {"id": "free-tier", "name": "Antigravity Starter Quota"}});
-        assert_eq!(tier_of(&starter), Some(("free-tier".into(), "Free".into())));
-        let other =
-            json!({"currentTier": {"id": "standard-tier", "name": "Gemini Code Assist Standard"}, "paidTier": {}});
-        assert_eq!(tier_of(&other), Some(("standard-tier".into(), "Gemini Code Assist Standard".into())));
-        assert_eq!(tier_of(&json!({})), None);
+        assert_eq!(tier(&pro), (Some("g1-pro-tier".into()), Some("Google AI Pro".into())));
     }
 
     #[test]
     fn fallback_user_agent_matches_the_current_release() {
-        assert_eq!(user_agent(), "antigravity/hub/2.29.0 darwin/arm64");
+        assert_eq!(user_agent(), "antigravity/hub/2.33.0 (aidev_client; os_type=darwin; arch=arm64; cl=1023160026)");
+        assert!(
+            CHANGELISTS.iter().any(|(release, _)| *release == FALLBACK_VERSION),
+            "the fallback needs its changelist"
+        );
+    }
+
+    #[test]
+    fn the_plan_is_the_paid_tier_or_else_the_free_one_without_a_name() {
+        let pair = |id: Option<&str>, name: Option<&str>| (id.map(String::from), name.map(String::from));
+        // As Google answered for an AI Ultra account on 2026-11-21.
+        let ultra = json!({
+            "currentTier": {"id": "free-tier", "name": "Antigravity"},
+            "allowedTiers": [{"id": "free-tier", "name": "Antigravity", "isDefault": true}],
+            "paidTier": {"id": "g1-ultra-tier", "name": "Google AI Ultra"}
+        });
+        assert_eq!(tier(&ultra), pair(Some("g1-ultra-tier"), Some("Google AI Ultra")));
+        assert_eq!(
+            tier(&json!({"currentTier": {"id": "free-tier", "name": "Antigravity"}})),
+            pair(Some("free-tier"), None)
+        );
+        assert_eq!(tier(&json!({"paidTier": {"id": " "}, "currentTier": {}})), pair(None, None));
+    }
+
+    /// Google's 403 for a suspended account, as CLIProxyAPI #7296 quotes it.
+    pub(crate) fn tos_violation() -> Value {
+        json!({"error": {"code": 403, "status": "PERMISSION_DENIED",
+            "message": "This service has been disabled in this account for violation of Terms of Service.",
+            "details": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "TOS_VIOLATION",
+                "domain": "cloudcode-pa.googleapis.com",
+                "metadata": {"appeal_url": "https://support.google.com/accounts/contact/appeal?case=1",
+                    "appeal_url_link_text": "Submit an appeal"}}]}})
+    }
+
+    #[test]
+    fn google_says_when_it_holds_an_account_and_where_to_go() {
+        let hold = hold_of(&tos_violation().to_string()).unwrap();
+        assert_eq!(hold.kind, HoldKind::Suspended);
+        assert_eq!(hold.link.as_deref(), Some("https://support.google.com/accounts/contact/appeal?case=1"));
+        assert_eq!(hold.link_text.as_deref(), Some("Submit an appeal"));
+        assert_eq!(
+            hold.error_text(),
+            "Google suspended this account for a terms-of-service violation: This service has been disabled in this \
+             account for violation of Terms of Service. Submit an appeal: https://support.google.com/accounts/contact/appeal?case=1"
+        );
+        // As Google answered an unverified account's first request on 2026-11-21.
+        let verify = json!({"error": {"code": 403, "message": "Verify your account to continue.", "status": "PERMISSION_DENIED",
+            "details": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "VALIDATION_REQUIRED",
+                "domain": "cloudcode-pa.googleapis.com",
+                "metadata": {"validation_url_link_text": "Verify your account",
+                    "validation_url": "https://accounts.google.com/v3/signin/continue?plt=x&flowName=GlifWebSignIn"}}]}});
+        let hold = hold_of(&verify.to_string()).unwrap();
+        assert_eq!(hold.kind, HoldKind::Verify);
+        assert_eq!(hold.message, "Verify your account to continue.");
+        assert_eq!(
+            hold.link.as_deref(),
+            Some("https://accounts.google.com/v3/signin/continue?plt=x&flowName=GlifWebSignIn")
+        );
+        assert_eq!(hold.link_text.as_deref(), Some("Verify your account"));
+        // A link anywhere but Google is not shown; the hold stands.
+        let mut elsewhere = tos_violation();
+        elsewhere["error"]["details"][0]["metadata"]["appeal_url"] = "https://google.com.example.net/appeal".into();
+        let hold = hold_of(&elsewhere.to_string()).unwrap();
+        assert_eq!((hold.link, hold.link_text), (None, None));
+        for odd in ["https://user@support.google.com/appeal", "https://support.google.com:8443/appeal"] {
+            elsewhere["error"]["details"][0]["metadata"]["appeal_url"] = odd.into();
+            assert_eq!(hold_of(&elsewhere.to_string()).unwrap().link, None, "{odd}");
+        }
+        // A Help link Fusebox can't show leaves the one in Google's metadata.
+        let mut help = verify.clone();
+        help["error"]["details"].as_array_mut().unwrap().push(json!({"@type": "type.googleapis.com/google.rpc.Help",
+            "links": [{"description": "Short link", "url": "https://goo.gl/abc"}]}));
+        let hold = hold_of(&help.to_string()).unwrap();
+        assert_eq!(
+            (hold.link.as_deref(), hold.link_text.as_deref()),
+            (
+                Some("https://accounts.google.com/v3/signin/continue?plt=x&flowName=GlifWebSignIn"),
+                Some("Verify your account")
+            )
+        );
+        for other in [
+            json!({"error": {"code": 403, "status": "PERMISSION_DENIED", "message": "no",
+                "details": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "SOMETHING_ELSE"}]}}),
+            json!({"error": {"code": 403, "message": "Permission denied"}}),
+        ] {
+            assert_eq!(hold_of(&other.to_string()), None);
+        }
+        assert_eq!(hold_of("not json"), None);
+    }
+
+    #[test]
+    fn load_code_assist_gives_the_plan_credits_and_any_verification_request() {
+        // As Google answered before the owner verified (2026-11-21), with the link shortened.
+        let before = json!({
+            "currentTier": {"id": "standard-tier", "name": "Antigravity"},
+            "ineligibleTiers": [{"reasonCode": "VALIDATION_REQUIRED", "tierId": "free-tier",
+                "validationErrorMessage": "Verify your account to continue.",
+                "validationUrlLinkText": "Verify your account",
+                "validationUrl": "https://accounts.google.com/v3/signin/continue?plt=x"}],
+            "paidTier": {"id": "g1-ultra-tier", "name": "Google AI Ultra",
+                "availableCredits": [{"creditType": "GOOGLE_ONE_AI", "minimumCreditAmountForUsage": "50"}]}
+        });
+        let s = standing(&before);
+        assert_eq!((s.plan.as_deref(), s.plan_name.as_deref()), (Some("g1-ultra-tier"), Some("Google AI Ultra")));
+        assert_eq!(s.credits, Some((0.0, Some(50.0))), "Google leaves a zero balance out");
+        let verify = s.verify.unwrap();
+        assert_eq!(verify.link.as_deref(), Some("https://accounts.google.com/v3/signin/continue?plt=x"));
+        let mut after = before.clone();
+        after.as_object_mut().unwrap().remove("ineligibleTiers");
+        after["paidTier"]["availableCredits"][0]["creditAmount"] = "1250".into();
+        let s = standing(&after);
+        assert_eq!(s.verify, None);
+        assert_eq!(s.credits, Some((1250.0, Some(50.0))));
+        assert_eq!(standing(&json!({"currentTier": {"id": "free-tier"}})).credits, None);
+    }
+
+    #[test]
+    fn the_model_list_keeps_named_chat_models() {
+        // Part of Google's answer on 2026-11-21.
+        let v = json!({"models": {
+            "gemini-4-neon-high": {"displayName": "Gemini 4 Neon (High)"},
+            "claude-opus-5-5-medium": {"displayName": "Claude Opus 5.5 (Medium)"},
+            "gemini-3.8-flash-tiered": {},
+            "tab_flash_lite_preview": {},
+            "gemini-2.5-pro": {"displayName": "Gemini 2.5 Pro"},
+            "gemini-pro-orchestrator": {"displayName": "Orchestrator (Carbon)"}
+        }});
+        let listed: Vec<(String, Option<String>)> = models_of(&v).into_iter().map(|m| (m.id, m.name)).collect();
+        assert_eq!(
+            listed,
+            [
+                ("claude-opus-5-5-medium".to_string(), Some("Claude Opus 5.5 (Medium)".to_string())),
+                ("gemini-4-neon-high".into(), Some("Gemini 4 Neon (High)".into())),
+                ("gemini-pro-orchestrator".into(), Some("Orchestrator (Carbon)".into())),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_release_goes_out_only_with_its_own_build() {
+        let pair = |v: &str, cl: Option<&str>| (v.to_string(), cl.map(String::from));
+        assert_eq!(choose("2.33.0", "2.33.0", None), pair("2.33.0", Some("1023160026")));
+        // A new release whose number isn't known yet: stay on the newest one that is.
+        assert_eq!(choose("2.34.0", "2.34.0", None), pair("2.33.0", Some("1023160026")));
+        let learned = ("2.34.0".to_string(), "1024000001".to_string());
+        assert_eq!(choose("2.34.0", "2.34.0", Some(&learned)), pair("2.34.0", Some("1024000001")));
+        // Learned for an older manifest, then the manifest moves on again.
+        assert_eq!(choose("2.35.0", "2.35.0", Some(&learned)), pair("2.34.0", Some("1024000001")));
+        // `client-identities` named it: the operator's choice, with its number if known.
+        assert_eq!(choose("2.33.0", "2.34.0", Some(&learned)), pair("2.34.0", Some("1024000001")));
+        assert_eq!(choose("2.33.0", "2.36.0", Some(&learned)), pair("2.36.0", None));
     }
 
     #[test]

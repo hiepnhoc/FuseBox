@@ -51,8 +51,10 @@ fi
 if "$FLY" volumes list -a "$APP" 2>/dev/null | grep -q "$VOLUME"; then
   say "Volume $VOLUME exists"
 else
-  say "Creating 1GB volume $VOLUME in $REGION (sign-ins, config and usage database live here)"
-  "$FLY" volumes create "$VOLUME" -a "$APP" -r "$REGION" -s 1 --yes
+  # 2GB, not 1: the dashboard reports "Disk almost full" under 1GiB free, which a 1GB
+  # volume is from its first day.
+  say "Creating 2GB volume $VOLUME in $REGION (sign-ins, config and usage database live here)"
+  "$FLY" volumes create "$VOLUME" -a "$APP" -r "$REGION" -s 2 --yes
 fi
 
 # ------------------------------------------------------------------- ips ----
