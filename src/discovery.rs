@@ -187,6 +187,18 @@ impl Store {
         }
         entry.models.iter().find(|m| m.id.eq_ignore_ascii_case(model)).cloned()
     }
+    /// The model ids an account's provider lists for it, in the provider's order.
+    pub fn listed_ids(&self, account: &Account) -> Vec<String> {
+        if !eligible(account) {
+            return vec![];
+        }
+        let stored = self.stored.lock();
+        let Some(entry) = stored.accounts.get(&account.id) else { return vec![] };
+        if entry.provider.as_deref().is_some_and(|p| Provider::parse(p) != Some(account.provider)) {
+            return vec![];
+        }
+        entry.models.iter().map(|m| m.id.clone()).collect()
+    }
     pub fn load(auth_dir: &Path) -> Self {
         let path = auth_dir.join(STATE_FILE);
         let stored: Stored = match std::fs::read(&path) {

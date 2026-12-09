@@ -28,6 +28,16 @@ pub(crate) const MUSE_VIDEO_MODEL: &str = "muse-video";
 /// Codex runs the image tool from a small chat model.
 const CODEX_IMAGE_HOST_MODEL: &str = "gpt-5.4-mini";
 
+/// The chat model that runs Codex's image tool for this account. OpenAI drops
+/// older models from ChatGPT accounts, so when the account no longer lists the
+/// usual small model, use the last one it lists (its oldest, cheapest model).
+fn codex_image_host(listed: &[String]) -> String {
+    if listed.is_empty() || listed.iter().any(|m| m.eq_ignore_ascii_case(CODEX_IMAGE_HOST_MODEL)) {
+        return CODEX_IMAGE_HOST_MODEL.to_string();
+    }
+    listed.iter().rev().find(|m| m.contains("mini")).unwrap_or(&listed[listed.len() - 1]).clone()
+}
+
 pub type Outcome = Result<Value, (u16, Value)>;
 
 pub(crate) fn fail(status: u16, msg: impl Into<String>) -> (u16, Value) {
@@ -202,8 +212,9 @@ async fn codex_image(app: &App, acct: &Account, headers: &HeaderMap, body: &Valu
     for img in image_inputs(body) {
         content.push(json!({ "type": "input_image", "image_url": img }));
     }
+    let host = codex_image_host(&app.models.listed_ids(acct));
     let req = json!({
-        "model": CODEX_IMAGE_HOST_MODEL, "instructions": "", "stream": true, "store": false,
+        "model": host, "instructions": "", "stream": true, "store": false,
         "reasoning": { "effort": "medium", "summary": "auto" }, "parallel_tool_calls": true,
         "include": ["reasoning.encrypted_content"],
         "tool_choice": { "type": "image_generation" }, "tools": [tool],
@@ -220,7 +231,7 @@ async fn codex_image(app: &App, acct: &Account, headers: &HeaderMap, body: &Valu
         acct,
         cfg: &cfg,
         client_headers: headers,
-        model: CODEX_IMAGE_HOST_MODEL,
+        model: &host,
         wire: Format::Responses,
         passthrough: true,
         stream: true,
@@ -738,6 +749,17 @@ pub async fn compact(app: Arc<App>, headers: HeaderMap, body: Value) -> Outcome 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_host_follows_the_accounts_model_list() {
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Nothing known yet, or the usual model still listed: keep it.
+        assert_eq!(codex_image_host(&[]), CODEX_IMAGE_HOST_MODEL);
+        assert_eq!(codex_image_host(&ids(&["gpt-6-sol", "gpt-5.4-mini"])), CODEX_IMAGE_HOST_MODEL);
+        // Dropped from the account: a listed mini model, else the last listed.
+        assert_eq!(codex_image_host(&ids(&["gpt-6-sol", "gpt-6-mini", "gpt-5.6-luna"])), "gpt-6-mini");
+        assert_eq!(codex_image_host(&ids(&["gpt-6.2-sol", "gpt-6-luna", "gpt-5.6-luna"])), "gpt-5.6-luna");
+    }
 
     #[test]
     fn sizes_map_to_aspect_ratios() {

@@ -516,6 +516,8 @@ fn models_of(v: &Value) -> Vec<crate::discovery::Listed> {
             && !m.id.starts_with("chat_")
             && !m.id.starts_with("tab_")
             && !m.id.starts_with("gemini-2.5")
+            // Google keeps models it switched off for the account, renamed `*-disabled`.
+            && !m.id.ends_with("-disabled")
     });
     out.sort_by(|a, b| a.id.cmp(&b.id));
     out
@@ -814,6 +816,7 @@ pub(crate) mod tests {
             "gemini-3.8-flash-tiered": {},
             "tab_flash_lite_preview": {},
             "gemini-2.5-pro": {"displayName": "Gemini 2.5 Pro"},
+            "gemini-4-carbon-disabled": {"displayName": "Gemini 4 Carbon"},
             "gemini-pro-orchestrator": {"displayName": "Orchestrator (Carbon)"}
         }});
         let listed: Vec<(String, Option<String>)> = models_of(&v).into_iter().map(|m| (m.id, m.name)).collect();

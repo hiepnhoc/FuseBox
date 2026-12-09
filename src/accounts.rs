@@ -143,6 +143,9 @@ const KIRO_MODELS: &[&str] = &[
     "gpt-5.6-luna",
 ];
 
+/// Codex's image models: the account's model list never names them.
+const CODEX_IMAGE_MODELS: &[&str] = &["gpt-image-2", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst"];
+
 impl Provider {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -1035,9 +1038,13 @@ impl Account {
     }
 
     /// The provider's built-in names, unless the account's own list has replaced them.
+    /// Codex's list leaves out the image models, which run as a tool, so those stay.
     fn builtin(&self) -> &'static [&'static str] {
-        let kiro_listed = self.provider == Provider::Kiro && !self.discovered.read().is_empty();
-        if kiro_listed || self.lists_own_models() {
+        let listed = !self.discovered.read().is_empty();
+        if self.provider == Provider::Codex && listed {
+            return CODEX_IMAGE_MODELS;
+        }
+        if (self.provider == Provider::Kiro && listed) || self.lists_own_models() {
             return &[];
         }
         self.provider.builtin_models()
@@ -3681,6 +3688,26 @@ oauth-model-alias:
         }
         let names: Vec<String> = pool.models().into_iter().map(|(m, _)| m).collect();
         assert!(names.iter().any(|m| m == "gemini-4-neon-xhigh"), "{names:?}");
+    }
+
+    #[test]
+    fn a_codex_accounts_own_list_replaces_the_built_in_names() {
+        let dir = std::env::temp_dir().join(format!("fusebox-codex-own-list-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cred = serde_json::json!({"type":"codex","access_token":"t","email":"a@example.invalid"});
+        std::fs::write(dir.join("codex-a.json"), cred.to_string()).unwrap();
+        let pool = Pool::default();
+        pool.reload(&Config { auth_dir: dir.to_string_lossy().into(), ..Default::default() });
+        let _ = std::fs::remove_dir_all(&dir);
+        let acct = pool.all()[0].clone();
+        // Before the account reports, the built-in names stand in.
+        assert!(acct.public_models().iter().any(|m| m == "gpt-5.5"));
+        *acct.discovered.write() = vec!["gpt-6-sol".into(), "gpt-5.6-luna".into()];
+        let names = acct.public_models();
+        assert!(!names.iter().any(|m| m == "gpt-5.5"), "the account no longer offers it: {names:?}");
+        assert!(!acct.lists("gpt-5.5") && acct.lists("gpt-6-sol"));
+        // Its list never names the image models; they stay.
+        assert!(names.iter().any(|m| m == "gpt-image-2"), "{names:?}");
     }
 
     #[test]
