@@ -91,6 +91,7 @@ impl Action {
 
 /// The order a signal visits a tree given root-first: children first when stopping or
 /// ending it, so a parent cannot respawn them in between; parents first when resuming.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub fn order(action: Action, pids: &[i32]) -> Vec<i32> {
     let mut out: Vec<i32> = pids.iter().copied().filter(|&p| p > 1).collect();
     if action != Action::Resume {

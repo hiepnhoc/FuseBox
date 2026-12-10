@@ -35,6 +35,10 @@ zones (Node's time zone data differs), and upstream's Python tests of its benchm
 maintenance scripts (`test_context_benchmark`, `test_keeper_retirement` and others), which
 use POSIX-only calls. The fork's own script tests below pass on Windows, Linux and macOS.
 
+Clippy is part of CI on Linux only. On Windows it also reports two of upstream's functions
+in `src/usage/collector.rs` as never used (`read_quota`, `record_quota`): they are called
+only on Unix. That is upstream's to fix; a Clippy run on Windows is clean apart from them.
+
 ## What the fork's script tests cover
 
 The install and deploy scripts run on other people's machines and, for Fly.io, on a
