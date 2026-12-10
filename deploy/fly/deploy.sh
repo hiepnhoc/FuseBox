@@ -34,13 +34,24 @@ else die "flyctl is not installed. See https://fly.io/docs/flyctl/install/ (Wind
 fi
 "$FLY" auth whoami >/dev/null 2>&1 || die "not signed in to Fly.io. Run: $FLY auth login"
 
+# Whether a command's output mentions a word. The output is read whole first: with
+# pipefail, `cmd | grep -q` fails when grep leaves before cmd has finished writing, which
+# reads as "not there" and would create a second volume or address.
+has() {
+  local word="$1" out
+  shift
+  out="$("$@" 2>/dev/null)" || true
+  grep -q -i -- "$word" <<<"$out"
+}
+
 random_key() {
   if command -v openssl >/dev/null 2>&1; then openssl rand -hex 24
   else LC_ALL=C tr -dc 'a-f0-9' < /dev/urandom | head -c 48; fi
 }
 
 # ------------------------------------------------------------------- app ----
-if "$FLY" status -a "$APP" >/dev/null 2>&1 || "$FLY" apps list 2>/dev/null | awk '{print $1}' | grep -qx "$APP"; then
+APPS="$("$FLY" apps list 2>/dev/null || true)"
+if "$FLY" status -a "$APP" >/dev/null 2>&1 || awk -v app="$APP" '$1 == app { found = 1 } END { exit !found }' <<<"$APPS"; then
   say "App $APP exists"
 else
   say "Creating app $APP"
@@ -48,7 +59,7 @@ else
 fi
 
 # ---------------------------------------------------------------- volume ----
-if "$FLY" volumes list -a "$APP" 2>/dev/null | grep -q "$VOLUME"; then
+if has "$VOLUME" "$FLY" volumes list -a "$APP"; then
   say "Volume $VOLUME exists"
 else
   # 2GB, not 1: the dashboard reports "Disk almost full" under 1GiB free, which a 1GB
@@ -62,10 +73,10 @@ fi
 # appends the app's own public address to X-Forwarded-For, and Fusebox only
 # looks past addresses it trusts to find the real client.
 # The Free plan has no dedicated IPv4; a shared one (free) is enough for HTTPS.
-if ! "$FLY" ips list -a "$APP" 2>/dev/null | grep -q -i 'v4'; then
+if ! has v4 "$FLY" ips list -a "$APP"; then
   "$FLY" ips allocate-v4 --shared -a "$APP" >/dev/null 2>&1 || warn "could not allocate a shared IPv4; run: $FLY ips allocate-v4 --shared -a $APP"
 fi
-if ! "$FLY" ips list -a "$APP" 2>/dev/null | grep -q -i 'v6'; then
+if ! has v6 "$FLY" ips list -a "$APP"; then
   "$FLY" ips allocate-v6 -a "$APP" >/dev/null 2>&1 || true
 fi
 APP_IPS="$("$FLY" ips list -a "$APP" --json 2>/dev/null | grep -o '"Address": *"[^"]*"' | cut -d'"' -f4 | tr '\n' ',' | sed 's/,$//')"
@@ -75,7 +86,7 @@ TRUSTED="172.16.0.0/12,fdaa::/16${APP_IPS:+,$APP_IPS}"
 # The keys only seed config.yaml on the first boot. They are written to a local
 # file (ignored by git) rather than printed, so they stay out of the terminal log.
 KEYS_FILE="$HERE/.keys-$APP.txt"
-if "$FLY" secrets list -a "$APP" 2>/dev/null | grep -q FUSEBOX_MANAGEMENT_KEY; then
+if has FUSEBOX_MANAGEMENT_KEY "$FLY" secrets list -a "$APP"; then
   say "Secrets already set"
 else
   say "Generating the dashboard key and one client key for: $CLIENTS"
