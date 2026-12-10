@@ -35,7 +35,7 @@ $FuseboxHome = if ($env:FUSEBOX_HOME) { $env:FUSEBOX_HOME } else { Join-Path $en
 $Exe         = Join-Path $InstallDir 'fusebox.exe'
 $Launcher    = Join-Path $InstallDir 'run-fusebox.ps1'
 $Config      = Join-Path $FuseboxHome 'config.yaml'
-$Port        = 8317
+$Port        = if ($env:FUSEBOX_PORT) { [int]$env:FUSEBOX_PORT } else { 8317 }
 $TaskName    = 'Fusebox'
 $Target      = 'x86_64-pc-windows-msvc'
 
@@ -156,7 +156,9 @@ if (-not $Force -and $installed -and $installed.Contains($Tag.TrimStart('v'))) {
 } else {
   # ---------------------------------------------------------- download ----
   $Asset = "fusebox-$Tag-$Target.zip"
-  $Base  = "https://github.com/$Repo/releases/download/$Tag"
+  # FUSEBOX_DOWNLOAD_URL fetches release files from elsewhere: a mirror, or the test server.
+  $From  = if ($env:FUSEBOX_DOWNLOAD_URL) { $env:FUSEBOX_DOWNLOAD_URL } else { "https://github.com/$Repo/releases/download" }
+  $Base  = "$From/$Tag"
   $Tmp   = Join-Path ([IO.Path]::GetTempPath()) ("fusebox-install-" + [Guid]::NewGuid().ToString('N'))
   New-Item -ItemType Directory -Force -Path $Tmp | Out-Null
   try {

@@ -5,12 +5,14 @@ it cannot reach flyctl, systemctl or a Fusebox that happens to be installed here
 Windows the shell is Git's bash; `C:\\Windows\\System32\\bash.exe` starts WSL and is not it.
 """
 
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import os
 import shutil
 import stat
 import subprocess
 import sys
+import threading
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -92,3 +94,41 @@ def run(script, args=(), env=None, stubs=None, with_curl=False, shell_name="bash
         errors="replace",
         timeout=120,
     )
+
+
+class LocalServer:
+    """Serves files from memory on a local port, as a release host an installer downloads from.
+
+    `/healthz` stands for the installed Fusebox: it answers 200 while `up_flag` exists.
+    """
+
+    def __init__(self, up_flag=None):
+        self.files = {}
+        self.requests = []
+        server = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                server.requests.append(self.path)
+                if self.path == "/healthz":
+                    body, status = (b"ok", 200) if up_flag is not None and up_flag.exists() else (b"down", 503)
+                elif self.path in server.files:
+                    body, status = server.files[self.path], 200
+                else:
+                    body, status = b"not found", 404
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        self.http = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.http.server_address[1]
+        self.url = f"http://127.0.0.1:{self.port}"
+        threading.Thread(target=self.http.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.http.shutdown()
+        self.http.server_close()

@@ -5,13 +5,11 @@ uname, systemctl, launchctl and loginctl. So one test run covers both systems wh
 bash exists, and nothing is downloaded from GitHub or registered on the machine.
 """
 
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import hashlib
 import io
 import tarfile
 import tempfile
-import threading
 import unittest
 
 import shell_harness as sh
@@ -66,34 +64,8 @@ def archive(tag, target):
     return f"{name}.tar.gz", data.getvalue()
 
 
-class Releases:
-    """Serves release files and the installed Fusebox's health check on one local port."""
-
-    def __init__(self, up_flag):
-        self.files = {}
-        self.requests = []
-        releases = self
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                releases.requests.append(self.path)
-                if self.path == "/healthz":
-                    body, status = (b"ok", 200) if up_flag.exists() else (b"down", 503)
-                elif self.path in releases.files:
-                    body, status = releases.files[self.path], 200
-                else:
-                    body, status = b"not found", 404
-                self.send_response(status)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def log_message(self, *args):
-                pass
-
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.port = self.server.server_address[1]
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+class Releases(sh.LocalServer):
+    """The release host, and the installed Fusebox's health check, on one local port."""
 
     def publish(self, tag, targets=("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-apple-darwin")):
         sums = []
@@ -105,10 +77,6 @@ class Releases:
 
     def downloads(self):
         return [r for r in self.requests if r.endswith(".tar.gz")]
-
-    def close(self):
-        self.server.shutdown()
-        self.server.server_close()
 
 
 @unittest.skipUnless(sh.BASH, "needs bash")
@@ -140,7 +108,7 @@ class InstallSh(unittest.TestCase):
             "FUSEBOX_HOME": sh.posix(self.fusebox_home),
             "CODEX_HOME": sh.posix(self.codex),
             "FUSEBOX_VERSION": version,
-            "FUSEBOX_DOWNLOAD_URL": f"http://127.0.0.1:{self.releases.port}",
+            "FUSEBOX_DOWNLOAD_URL": self.releases.url,
             "FUSEBOX_PORT": self.releases.port,
             "STUB_LOG": sh.posix(self.log),
             "STUB_UP": sh.posix(self.up),
