@@ -8,3 +8,6 @@ tests/golden/** text eol=lf
 
 # Built on a Linux builder from a Windows checkout: keep the multi-line RUN free of CRs.
 deploy/fly/Dockerfile text eol=lf
+
+# Windows command scripts need CRLF: cmd.exe misreads labels and blocks in LF-only files.
+*.cmd text eol=crlf
