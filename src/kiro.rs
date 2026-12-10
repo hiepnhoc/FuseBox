@@ -353,7 +353,8 @@ enum Turn {
 }
 
 fn image_value(mime: &str, data: &str) -> Value {
-    let format = match mime.rsplit('/').next().unwrap_or("png") {
+    // `rsplit` always yields something, so an empty type needs its own fallback.
+    let format = match mime.rsplit('/').next().filter(|subtype| !subtype.is_empty()).unwrap_or("png") {
         "jpg" => "jpeg",
         other => other,
     };
@@ -1863,5 +1864,196 @@ mod tests {
         assert_eq!((l[1].scope.clone(), l[1].enabled, l[1].limit), (Scope::Credits, Some(false), Some(500.0)));
         assert_eq!((l[2].name.as_str(), l[2].enabled, l[2].used), ("Welcome bonus", Some(true), Some(1.0)));
         assert!(limits(&json!({"usageBreakdownList":[{"currentUsage":5}]})).is_empty());
+    }
+
+    fn sign_in(raw: Value) -> OAuth {
+        OAuth { access_token: "token".into(), raw: raw.as_object().cloned().unwrap_or_default(), ..Default::default() }
+    }
+
+    #[test]
+    fn requests_go_to_the_profiles_region_then_the_saved_one_then_the_default() {
+        let arn = "arn:aws:codewhisperer:eu-central-1:123456789012:profile/ABCDEF";
+        let c = creds(&sign_in(json!({"profile_arn": arn, "profile_region": "us-west-2"})), "device");
+        assert_eq!((c.region.as_str(), c.profile_arn.as_deref()), ("eu-central-1", Some(arn)));
+        assert_eq!(c.token, "token");
+        assert_eq!(creds(&sign_in(json!({"profile_region": "us-west-2"})), "device").region, "us-west-2");
+        assert_eq!(creds(&sign_in(json!({})), "device").region, DEFAULT_REGION);
+        // The region goes into a hostname: another service's ARN and a saved value that
+        // is no region both fall back to the default.
+        let odd = json!({"profile_arn": "arn:aws:iam:eu-west-1:1:role/x", "profile_region": "evil.example.com/"});
+        let c = creds(&sign_in(odd), "device");
+        assert_eq!(c.region, DEFAULT_REGION);
+        assert_eq!(
+            c.profile_arn.as_deref(),
+            Some("arn:aws:iam:eu-west-1:1:role/x"),
+            "the profile is still sent as saved"
+        );
+    }
+
+    #[test]
+    fn the_machine_id_is_the_sign_ins_own_or_else_this_devices() {
+        assert_eq!(creds(&sign_in(json!({"machine_id": "from-sign-in"})), "device").machine_id, "from-sign-in");
+        assert_eq!(creds(&sign_in(json!({})), "device").machine_id, "device");
+        assert_eq!(creds(&sign_in(json!({"machine_id": "  "})), "device").machine_id, "device", "blank is unset");
+    }
+
+    #[test]
+    fn only_names_shaped_like_a_region_reach_a_hostname() {
+        for region in ["us-east-1", "eu-central-1", "ap-southeast-12"] {
+            assert!(valid_region(region), "{region}");
+        }
+        for region in [
+            "",
+            "us-east",
+            "us-east-1-b",
+            "US-east-1",
+            "us-east-one",
+            "us-e4st-1",
+            "a.b-c-1",
+            "us-east-123",
+            "usa-east-1",
+            "us--1",
+            "us-east-1.evil.example",
+            "us-east-1/x",
+        ] {
+            assert!(!valid_region(region), "{region:?}");
+        }
+        assert_eq!(arn_region("arn:aws:codewhisperer:us-east-1:123456789012:profile/X"), Some("us-east-1"));
+        assert_eq!(arn_region("arn:aws:codewhisperer:not a region:1:profile/X"), None);
+        assert_eq!(arn_region("arn:aws:s3:us-east-1:1:bucket"), None, "another service's ARN");
+        assert_eq!(arn_region("arn:aws:codewhisperer"), None);
+        assert_eq!(arn_region(""), None);
+        assert_eq!(data_plane("eu-central-1"), "https://q.eu-central-1.amazonaws.com");
+        assert_eq!(oidc("eu-central-1"), "https://oidc.eu-central-1.amazonaws.com");
+    }
+
+    #[test]
+    fn the_context_window_follows_the_model_as_kiro_names_it() {
+        // Kiro reports context use as a percentage; the window turns it into tokens.
+        for model in [
+            "claude-opus-4.6",
+            "claude-sonnet-4.8",
+            "claude-opus-5.5",
+            "claude-haiku-5",
+            "CLAUDE-SONNET-4.6",
+            "gpt-5.6-sol",
+        ] {
+            assert_eq!(context_window(model), 1_000_000, "{model}");
+        }
+        for model in [
+            "claude-sonnet-4.5",
+            "claude-haiku-4.5",
+            "claude-opus-4",
+            "claude-sonnet",
+            "claude-",
+            "auto",
+            "deepseek-3",
+            "",
+        ] {
+            assert_eq!(context_window(model), 200_000, "{model:?}");
+        }
+        // Every name a client may send reaches it through `model_id`.
+        assert_eq!(context_window(&model_id("claude-opus-4-6-thinking")), 1_000_000);
+        assert_eq!(context_window(&model_id("claude-haiku-4-5-20251001")), 200_000);
+    }
+
+    #[test]
+    fn a_named_effort_sets_the_thinking_length_and_a_budget_fills_in_within_bounds() {
+        for (effort, length) in [
+            ("max", 120_000),
+            ("xhigh", 64_000),
+            ("high", 32_000),
+            ("medium", 16_000),
+            ("low", 8_000),
+            ("minimal", 8_000),
+        ] {
+            assert_eq!(thinking_length(Some(effort), None), length, "{effort}");
+            assert_eq!(thinking_length(Some(effort), Some(5)), length, "{effort} wins over a budget");
+        }
+        assert_eq!(thinking_length(None, None), 32_000);
+        assert_eq!(thinking_length(None, Some(5_000)), 5_000);
+        assert_eq!(thinking_length(None, Some(1)), 1_024, "raised to the least Kiro takes");
+        assert_eq!(thinking_length(None, Some(9_000_000)), 200_000, "capped");
+        assert_eq!(thinking_length(Some("unheard-of"), Some(5_000)), 5_000, "an unknown effort is no effort");
+    }
+
+    #[test]
+    fn tool_schemas_lose_what_kiro_rejects_at_every_depth() {
+        let mut schema = json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "type": "object",
+            "additionalProperties": false,
+            "required": [],
+            "properties": {
+                "path": {"type": "string"},
+                "options": {"type": "object", "additionalProperties": false, "required": ["mode"],
+                            "properties": {"mode": {"type": "string"}}},
+                "items": {"type": "array", "items": [{"type": "object", "required": [], "$schema": "x"}]}
+            }
+        });
+        clean_schema(&mut schema);
+        assert_eq!(
+            schema,
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "options": {"type": "object", "required": ["mode"], "properties": {"mode": {"type": "string"}}},
+                    "items": {"type": "array", "items": [{"type": "object"}]}
+                }
+            }),
+            "a `required` that names something stays"
+        );
+    }
+
+    #[test]
+    fn a_tool_always_has_an_object_schema_and_a_description_kiro_accepts() {
+        let tool = |description: &str, parameters: Value| crate::ir::Tool {
+            name: "read_file".into(),
+            description: description.into(),
+            parameters,
+        };
+        let spec = |t: &crate::ir::Tool| tool_spec(t)["toolSpecification"].clone();
+
+        let full = spec(&tool("Reads a file", json!({"type": "object", "properties": {"path": {"type": "string"}}})));
+        assert_eq!(full["name"], "read_file");
+        assert_eq!(full["description"], "Reads a file");
+        assert_eq!(full["inputSchema"]["json"], json!({"type": "object", "properties": {"path": {"type": "string"}}}));
+
+        // No schema, a schema that is no object, and one without properties all become an empty object schema.
+        for parameters in [Value::Null, json!("string"), json!([]), json!({}), json!({"properties": "odd"})] {
+            let s = spec(&tool("x", parameters.clone()));
+            assert_eq!(s["inputSchema"]["json"], json!({"type": "object", "properties": {}}), "{parameters}");
+        }
+        assert_eq!(spec(&tool("  ", json!({})))["description"], "Tool: read_file", "a blank description is filled in");
+
+        // The limit counts characters, not bytes, and a description at the limit is left whole.
+        let at_limit = "é".repeat(MAX_TOOL_DESCRIPTION);
+        assert_eq!(spec(&tool(&at_limit, json!({})))["description"], at_limit.as_str());
+        let over = "é".repeat(MAX_TOOL_DESCRIPTION + 1);
+        let cut = spec(&tool(&over, json!({})))["description"].as_str().unwrap().to_string();
+        assert_eq!(cut.chars().count(), MAX_TOOL_DESCRIPTION + 3);
+        assert!(cut.ends_with("...") && cut.starts_with("é"));
+    }
+
+    #[test]
+    fn an_image_is_named_by_its_subtype_as_kiro_spells_it() {
+        assert_eq!(image_value("image/png", "AAAA"), json!({"format": "png", "source": {"bytes": "AAAA"}}));
+        assert_eq!(image_value("image/jpg", "AAAA")["format"], "jpeg");
+        assert_eq!(image_value("image/jpeg", "AAAA")["format"], "jpeg");
+        assert_eq!(image_value("image/webp", "AAAA")["format"], "webp");
+        assert_eq!(image_value("gif", "AAAA")["format"], "gif", "a bare subtype");
+        assert_eq!(image_value("", "AAAA")["format"], "png", "no type at all is taken for PNG");
+        assert_eq!(image_value("image/", "AAAA")["format"], "png");
+    }
+
+    #[test]
+    fn a_token_answer_says_when_it_expires() {
+        let before = Utc::now();
+        let at = token_expiry(&json!({"expiresIn": 3600})).unwrap();
+        let after = Utc::now();
+        assert!(at >= before + chrono::Duration::seconds(3600) && at <= after + chrono::Duration::seconds(3600));
+        assert_eq!(token_expiry(&json!({})), None);
+        assert_eq!(token_expiry(&json!({"expiresIn": "3600"})), None, "a number, as AWS sends it");
     }
 }
