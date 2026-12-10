@@ -11,6 +11,9 @@
 #   FUSEBOX_VERSION=latest             or a tag such as v0.14.0
 #   FUSEBOX_BIN_DIR=~/.local/bin       where the binary goes
 #   FUSEBOX_HOME=~/.fusebox            config.yaml, sign-ins, usage database
+#   FUSEBOX_DOWNLOAD_URL=...           where release files are fetched from, instead of
+#                                      GitHub: a mirror, or the test server
+#   FUSEBOX_PORT=8317                  the port the installed Fusebox answers on
 set -euo pipefail
 
 REPO="${FUSEBOX_REPO:-hiepnhoc/FuseBox}"
@@ -18,7 +21,7 @@ VERSION="${FUSEBOX_VERSION:-latest}"
 BIN_DIR="${FUSEBOX_BIN_DIR:-$HOME/.local/bin}"
 FUSEBOX_HOME="${FUSEBOX_HOME:-$HOME/.fusebox}"
 CONFIG="$FUSEBOX_HOME/config.yaml"
-PORT=8317
+PORT="${FUSEBOX_PORT:-8317}"
 LABEL="com.fusebox.proxy"
 
 WITH_CODEX=0; WITH_SERVICE=1; FORCE=0; UNINSTALL=0
@@ -117,7 +120,7 @@ UNIT
     systemctl --user enable --now fusebox.service
     systemctl --user restart fusebox.service
     say "systemd user service fusebox.service installed (logs: journalctl --user -u fusebox)"
-    if command -v loginctl >/dev/null 2>&1 && ! loginctl show-user "$USER" 2>/dev/null | grep -q 'Linger=yes'; then
+    if command -v loginctl >/dev/null 2>&1 && [[ "$(loginctl show-user "$USER" 2>/dev/null || true)" != *Linger=yes* ]]; then
       warn "run 'loginctl enable-linger $USER' so Fusebox also runs when you are not logged in"
     fi
   else
@@ -172,7 +175,10 @@ else
   TAG="$VERSION"; [[ "$TAG" == v* ]] || TAG="v$TAG"
 fi
 
-if [[ $FORCE -eq 0 && -x "$BIN_DIR/fusebox" ]] && "$BIN_DIR/fusebox" --version 2>/dev/null | grep -qF "${TAG#v}"; then
+# Read whole rather than piped into `grep -q`, which pipefail can fail (see deploy.sh).
+INSTALLED=""
+if [[ -x "$BIN_DIR/fusebox" ]]; then INSTALLED="$("$BIN_DIR/fusebox" --version 2>/dev/null || true)"; fi
+if [[ $FORCE -eq 0 && "$INSTALLED" == *"${TAG#v}"* ]]; then
   say "Fusebox $TAG is already installed at $BIN_DIR/fusebox"
   if [[ $WITH_SERVICE -eq 1 ]] && ! healthy; then
     say "It is not running; (re)installing the service"
@@ -182,14 +188,16 @@ if [[ $FORCE -eq 0 && -x "$BIN_DIR/fusebox" ]] && "$BIN_DIR/fusebox" --version 2
 else
   # ---------------------------------------------------------- download ----
   ASSET="fusebox-$TAG-$TARGET.tar.gz"
-  BASE="https://github.com/$REPO/releases/download/$TAG"
+  BASE="${FUSEBOX_DOWNLOAD_URL:-https://github.com/$REPO/releases/download}/$TAG"
   TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
   say "Downloading $ASSET from $REPO"
   curl -fsSL --retry 3 -o "$TMP/$ASSET" "$BASE/$ASSET"
   curl -fsSL --retry 3 -o "$TMP/SHA256SUMS" "$BASE/SHA256SUMS"
 
   say "Verifying checksum"
-  expected="$(grep -F " $ASSET" "$TMP/SHA256SUMS" | awk '{print $1}')"
+  # By exact name, and without grep: finding nothing must reach the message below, not
+  # end the script silently under `set -e`.
+  expected="$(awk -v name="$ASSET" '$2 == name || $2 == "*" name { print $1; exit }' "$TMP/SHA256SUMS")"
   [[ -n "$expected" ]] || die "$ASSET is not listed in SHA256SUMS"
   if command -v sha256sum >/dev/null 2>&1; then
     actual="$(sha256sum "$TMP/$ASSET" | awk '{print $1}')"
