@@ -21,13 +21,17 @@ mcp:
 accounts by name. Leave it out and every key sees pooled numbers only. `["*"]` gives every
 key that signs in the account tools.
 
-The setting is read without a restart. It can also be set through the management API:
+The setting is read without a restart. In the dashboard it goes in **Config → YAML file**.
+The management API takes it as a change to the settings, with the revision it last gave:
 
 ```sh
-curl -X PUT https://<host>/api/config \
+curl https://<host>/api/config/settings -H "authorization: Bearer <management key>"   # "revision": "..."
+curl -X PATCH https://<host>/api/config/settings \
   -H "authorization: Bearer <management key>" -H "content-type: application/json" \
-  -d '{"mcp": {"enabled": true, "account-details": ["desktop", "laptop"]}}'
+  -d '{"revision": "<revision>", "changes": {"mcp": {"enabled": true, "account-details": ["desktop", "laptop"]}}}'
 ```
+
+Add `"dry_run": true` to see the file before and after without saving it.
 
 ## Who may call it
 
