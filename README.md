@@ -186,6 +186,8 @@ gemini-api-key:
 | [The dashboard](docs/dashboard.md) | Quota meters, notifications, banked resets |
 | [Configuration](docs/configuration.md) | Settings, clients and their limits, model groups |
 | [Routing, retries and sessions](docs/routing.md) | Account choice, failover, prompt caching |
+| [HiBox: one address for every account](docs/hibox-connect.md) | This fork's short guide: tools, providers, checking requests and quota |
+| [HiBox as an MCP server](docs/hibox-mcp.md) | Quota, models and failed requests as tools for Claude Code and Codex |
 | [Notifications](docs/notifications.md) · [Moving Fusebox](docs/moving.md) · [Source addresses](docs/source-addresses.md) | |
 | [Development](docs/development.md) | Building, tests, client compatibility, releases |
 

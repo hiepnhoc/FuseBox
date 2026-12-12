@@ -1,6 +1,9 @@
 # HiBox as an MCP server: plan
 
-Written 2026-12-10. Nothing here is built yet. Work starts from `kiro` at `d0997ec`.
+Written 2026-12-10. Built on 2026-12-12 as planned (steps 1 to 4; of step 5, Claude Code 2.1.334 connected to a
+local build, Codex was not tried):
+what it does and how to connect is in [hibox-mcp.md](hibox-mcp.md). This page stays as the
+reasoning behind it.
 
 ## Goal
 

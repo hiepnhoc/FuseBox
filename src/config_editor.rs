@@ -446,7 +446,7 @@ fn check_url(value: &str, label: &str) -> Result<()> {
 
 /// Settings left out of `values` while unset, so the settings a dashboard reads don't
 /// change for those who never use them, but that can still be set.
-const OPTIONAL: &[&str] = &["trusted-proxies", "proxy-protocol-port", "upstream-header-allowlist"];
+const OPTIONAL: &[&str] = &["trusted-proxies", "proxy-protocol-port", "upstream-header-allowlist", "mcp"];
 
 fn validate(values: &Value, changes: &Map<String, Value>) -> Result<()> {
     for (field, value) in changes {
@@ -525,6 +525,9 @@ fn validate(values: &Value, changes: &Map<String, Value>) -> Result<()> {
                 let policy: crate::banked_resets::Policy =
                     serde_json::from_value(value.clone()).context("Invalid banked-reset-policy")?;
                 policy.validate().map_err(anyhow::Error::msg)?;
+            }
+            "mcp" => {
+                let _: crate::mcp::Config = serde_json::from_value(value.clone()).context("Invalid mcp")?;
             }
             "window-starter" => {
                 let policy: crate::window_starter::Config =

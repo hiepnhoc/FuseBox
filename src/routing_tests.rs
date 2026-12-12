@@ -482,6 +482,65 @@ fn answer(response: &Value) -> &str {
 }
 
 #[tokio::test]
+async fn astra_63_lists_and_routes_with_fast_and_a_low_effort_floor() {
+    for oauth in [false, true] {
+        let f = Fixture::new(Routing::default(), oauth).await;
+        let client = reqwest::Client::new();
+        let models: Value = client
+            .get(format!("{}/v1/models", f.proxy.url))
+            .bearer_auth("client-one")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(models["data"].as_array().unwrap().iter().any(|m| m["id"] == "gpt-6.3-astra"));
+        let (status, _) = f
+            .request(
+                None,
+                json!({"model":"openai/gpt-6-3-astra","input":"hello",
+            "reasoning":{"effort":"none","summary":"auto"},"service_tier":"fast"}),
+            )
+            .await;
+        assert_eq!(status, 200);
+        {
+            let calls = f.mock.calls.lock();
+            let (_, body, _) = calls.last().unwrap();
+            assert_eq!(body["model"], "gpt-6.3-astra");
+            assert_eq!(body["reasoning"], json!({"effort":"low","summary":"auto"}));
+            assert_eq!(body["service_tier"], "fast");
+        }
+        let chat = client.post(format!("{}/v1/chat/completions", f.proxy.url))
+            .bearer_auth("client-one")
+            .json(&json!({"model":"gpt-6-3-astra","messages":[{"role":"user","content":"hello"}],
+                "reasoning_effort":"minimal","tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]}))
+            .send().await.unwrap();
+        assert_eq!(chat.status(), StatusCode::OK);
+        {
+            let calls = f.mock.calls.lock();
+            let (_, body, _) = calls.last().unwrap();
+            assert_eq!(body["model"], "gpt-6.3-astra");
+            assert_eq!(body["reasoning"]["effort"], "low");
+            assert_eq!(body["tools"][0]["name"], "lookup");
+        }
+        if oauth {
+            let mut socket = f.socket("astra-websocket").await;
+            for (suffix, expected) in [("none", "low"), ("max", "max")] {
+                let response =
+                    turn(&mut socket, json!({"model":format!("gpt-6.3-astra({suffix})"),"input":"hello"})).await;
+                assert_eq!(response["status"], "completed");
+                let calls = f.mock.calls.lock();
+                let (_, body, transport) = calls.last().unwrap();
+                assert_eq!(*transport, "ws");
+                assert_eq!(body["model"], "gpt-6.3-astra");
+                assert_eq!(body["reasoning"]["effort"], expected);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn terra_lists_and_routes_native_translated_and_websocket_tools() {
     for native in [false, true] {
         let f = Fixture::new(Routing::default(), native).await;
@@ -1035,11 +1094,14 @@ async fn a_dry_pool_advertises_only_short_waits_that_limits_impose() {
         }
         clear();
     }
-    // A sign-in or permission pause is never a wait, however short.
+    // A sign-in or permission pause is never a wait, however short. In HiBox it is not
+    // called a rate limit either: the client is told what it is.
     account.cool(None, soon(), "401: unauthorized");
     let (status, body, retry_after) = ask(&fixture, Some("task"), prompt()).await;
-    assert_eq!((status, retry_after), (429, None));
-    generic(&body);
+    assert_eq!((status, retry_after), (503, None));
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(message.contains("paused after a sign-in or permission failure, not a rate limit"), "{body}");
+    assert!(!message.contains("rate limited"), "{body}");
     clear();
     // A longer one has no header; OpenAI clients get a usage limit with its reset, others
     // the usual error.
@@ -1083,6 +1145,59 @@ async fn a_dry_pool_advertises_only_short_waits_that_limits_impose() {
     assert_eq!(status, 429);
     assert_eq!(body["error"]["code"], "rate_limit_exceeded", "the provider's own error: {body}");
     assert!(retry_after.is_some_and(|s| (19..=20).contains(&s)), "{retry_after:?}");
+}
+
+/// A model whose only accounts are held out or switched off is served here, just not now.
+/// The client is told so, with what the owner has to do; "no account serves it" is kept
+/// for a model no account has.
+#[tokio::test]
+async fn a_model_whose_accounts_are_held_or_off_is_not_reported_as_unknown() {
+    let fixture = Fixture::new(Routing::RoundRobin, false).await;
+    let mut cfg = fixture.cfg.clone();
+    cfg.codex_api_key.truncate(2);
+    fixture.app.set_config(cfg);
+    let accounts = fixture.app.pool.all();
+    let message = |body: &Value| body["error"]["message"].as_str().unwrap().to_string();
+
+    // A model nothing here serves is still unknown.
+    let mut unknown = prompt();
+    unknown["model"] = "no-such-model".into();
+    let (status, body, _) = ask(&fixture, None, unknown).await;
+    assert_eq!(status, 404, "{body}");
+    assert!(message(&body).contains("no available account serves model"), "{body}");
+
+    // Both switched off.
+    for account in &accounts {
+        account.state.lock().disabled = true;
+    }
+    for task in [Some("task"), None] {
+        let (status, body, retry_after) = ask(&fixture, task, prompt()).await;
+        assert_eq!((status, retry_after), (503, None), "{body}");
+        assert!(message(&body).contains("2 accounts for it are switched off"), "{body}");
+    }
+
+    // One held by its provider until the owner verifies it: that is what the client hears,
+    // without the provider's link, which belongs in the dashboard.
+    accounts[0].state.lock().disabled = false;
+    accounts[0].hold_for_google(crate::antigravity::Hold {
+        kind: crate::antigravity::HoldKind::Verify,
+        message: "Verify your account to continue.".into(),
+        link: Some("https://accounts.google.com/v3/signin/continue?plt=secret".into()),
+        link_text: Some("Verify your account".into()),
+        since: chrono::Utc::now(),
+        error_id: None,
+    });
+    let (status, body, retry_after) = ask(&fixture, Some("held"), prompt()).await;
+    assert_eq!((status, retry_after), (503, None), "{body}");
+    let text = message(&body);
+    assert!(text.contains("1 account for it waits on the owner"), "{body}");
+    assert!(text.contains("See Accounts in the dashboard"), "{body}");
+    assert!(!text.contains("accounts.google.com") && !text.contains("plt="), "{body}");
+
+    // Once it is back, requests are served again.
+    accounts[0].release_google_hold();
+    let (status, body, _) = ask(&fixture, Some("back"), prompt()).await;
+    assert_eq!(status, 200, "{body}");
 }
 
 /// The private keys an error reply carries for `server::reply` never show in a log.
@@ -1225,10 +1340,10 @@ async fn a_spent_claude_subscription_tells_claude_clients_which_limit_and_its_re
     assert_eq!((status, limit(&headers)), (429, told("seven_day", reset)));
     assert!(headers.get("retry-after").is_none());
     clear();
-    // A sign-in pause is no limit, whatever a usage reading says.
+    // A sign-in pause is no limit, whatever a usage reading says, and HiBox says so.
     account.cool(None, reset, "401: unauthorized");
     let (status, headers, _) = ask_claude(&fixture, model).await;
-    assert_eq!((status, limit(&headers)), (429, (None, None, None)));
+    assert_eq!((status, limit(&headers)), (503, (None, None, None)));
     clear();
 
     // A used-up window in a usage reading names the limit: the one that renews last.
@@ -1795,6 +1910,105 @@ async fn an_overload_rides_out_on_the_same_account_over_http_and_streams() {
     assert_eq!(status, 529, "{text}");
     assert!(text.contains("overloaded"), "{text}");
     assert_eq!(called(before), ["a"; 6]);
+}
+
+/// ChatGPT reports an overload several seconds into a stream that opened normally, past
+/// the hold other providers' streams get. Nothing has reached the client by then, so the
+/// same account is asked again and the client sees one clean answer.
+#[tokio::test]
+async fn a_codex_overload_seconds_into_a_stream_is_asked_again_on_the_same_account() {
+    use axum::body::{Body, Bytes};
+    let fixture = Fixture::new(Routing::RoundRobin, false).await;
+    let overloads = Arc::new(Mutex::new(0u64));
+    let (provider, calls) = scripted({
+        let overloads = overloads.clone();
+        move |account| {
+            let overloaded = {
+                let mut left = overloads.lock();
+                let met = *left > 0;
+                *left = left.saturating_sub(1);
+                met
+            };
+            let account = account.to_string();
+            let frame = |event: Value| Ok::<_, std::convert::Infallible>(Bytes::from(format!("data: {event}\n\n")));
+            let stream = async_stream::stream! {
+                yield frame(json!({"type":"response.created","response":{"id":"resp_busy","model":"gpt-6.1-sol"}}));
+                if overloaded {
+                    // Twice the hold of other providers in tests (300 ms), within Codex's own.
+                    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                    yield frame(json!({"type":"response.failed","response":{"error":{"code":"server_is_overloaded",
+                        "message":"Our servers are currently overloaded. Please try again later."}}}));
+                } else {
+                    let done = json!({"id":"resp_busy","model":"gpt-6.1-sol","status":"completed",
+                        "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":account}]}],
+                        "usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}});
+                    yield frame(json!({"type":"response.output_text.delta","delta":account,"output_index":0,"content_index":0}));
+                    yield frame(json!({"type":"response.completed","response":done}));
+                }
+            };
+            ([("content-type", "text/event-stream")], Body::from_stream(stream)).into_response()
+        }
+    })
+    .await;
+    let ask_as = |thread: &'static str| {
+        let url = format!("{}/v1/responses", fixture.proxy.url);
+        async move {
+            let response = reqwest::Client::new()
+                .post(url)
+                .bearer_auth("client-one")
+                .header("thread-id", thread)
+                .json(&json!({"model":"gpt-6.1-sol","input":"question","stream":true}))
+                .send()
+                .await
+                .unwrap();
+            (response.status().as_u16(), response.text().await.unwrap())
+        }
+    };
+    let ask = || ask_as("task");
+
+    // One account, overloaded twice in a row: the third try answers, on that account.
+    codex_keys_at(&fixture, &provider, 1);
+    *overloads.lock() = 2;
+    let (status, text) = ask().await;
+    assert_eq!(status, 200, "{text}");
+    assert!(text.contains("response.completed") && !text.contains("server_is_overloaded"), "{text}");
+    assert_eq!(text.matches("response.created").count(), 1, "the client sees one stream: {text}");
+    assert_eq!(*calls.lock(), ["a", "a", "a"]);
+    let account = fixture.app.pool.all().into_iter().next().unwrap();
+    assert_eq!(account.snapshot()["cooldowns"], json!({}), "an overload pauses nothing");
+    let log = fixture.logs(1).await.pop().unwrap();
+    assert_eq!((log.status, log.attempts), (200, 3), "{:?}", log.error);
+
+    // With another account free the session still stays where its prompt cache is.
+    codex_keys_at(&fixture, &provider, 2);
+    calls.lock().clear();
+    *overloads.lock() = 1;
+    let (status, text) = ask().await;
+    assert_eq!(status, 200, "{text}");
+    assert_eq!(*calls.lock(), ["a", "a"]);
+
+    // An overload that outlasts every wait is the answer, as ChatGPT gave it.
+    codex_keys_at(&fixture, &provider, 1);
+    calls.lock().clear();
+    *overloads.lock() = 100;
+    let (status, text) = ask().await;
+    assert_eq!(status, 503, "{text}");
+    assert!(text.contains("overloaded"), "{text}");
+    assert_eq!(calls.lock().len(), 6, "the first try and five retries");
+
+    // A session that is new here has no cache to keep: with another account free it
+    // moves there at once, as it does after any other failure.
+    codex_keys_at(&fixture, &provider, 2);
+    for account in fixture.app.pool.all() {
+        account.state.lock().clear_error();
+    }
+    calls.lock().clear();
+    *overloads.lock() = 1;
+    let (status, text) = ask_as("another-task").await;
+    assert_eq!(status, 200, "{text}");
+    let calls = calls.lock().clone();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_ne!(calls[0], calls[1], "the overload moves a new session to the free account");
 }
 
 #[tokio::test]
