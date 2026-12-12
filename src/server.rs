@@ -91,6 +91,8 @@ pub fn router(app: Arc<App>) -> Router {
                 .route("/v1/fusebox/status", get(fusebox_status))
                 .layer(middleware::from_fn_with_state(app.clone(), status_auth)),
         )
+        // The same reads as tools for coding agents; it signs callers in itself.
+        .merge(crate::mcp::router())
         // Before anything else, so every check and log line sees the real client.
         .layer(middleware::from_fn_with_state(app.clone(), crate::source::layer))
         .with_state(app)
@@ -145,7 +147,7 @@ fn header_key(h: &HeaderMap) -> Option<String> {
 }
 
 /// The credential a request carries, in the spellings clients use.
-fn provided_key(req: &Request) -> Option<String> {
+pub(crate) fn provided_key(req: &Request) -> Option<String> {
     let key = header_key(req.headers()).or_else(|| {
         req.uri().query().and_then(|q| {
             url::form_urlencoded::parse(q.as_bytes()).find(|(k, _)| k == "key").map(|(_, v)| v.into_owned())
@@ -307,6 +309,36 @@ async fn fusebox_status(
     State(app): State<Arc<App>>,
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
+    let status = pool_status(&app);
+    if query.get("format").is_some_and(|f| f == "line") {
+        let mut parts: Vec<String> = Vec::new();
+        for pool in status["pools"].as_array().map(Vec::as_slice).unwrap_or_default() {
+            parts.push(format!(
+                "{} {} {:.0}%",
+                pool["provider"].as_str().unwrap_or_default(),
+                pool["window"].as_str().unwrap_or_default(),
+                pool["used"].as_f64().unwrap_or_default()
+            ));
+        }
+        for provider in status["providers"].as_array().map(Vec::as_slice).unwrap_or_default() {
+            for window in provider["windows"].as_array().map(Vec::as_slice).unwrap_or_default() {
+                parts.push(format!(
+                    "{} {} {:.0}%",
+                    provider["provider"].as_str().unwrap_or_default(),
+                    window["name"].as_str().unwrap_or_default(),
+                    window["used"].as_f64().unwrap_or_default()
+                ));
+            }
+        }
+        parts.push(format!("{}/{} accounts ready", status["accounts"]["ready"], status["accounts"]["total"]));
+        return ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], format!("{}\n", parts.join(" · ")))
+            .into_response();
+    }
+    axum::Json(status).into_response()
+}
+
+/// What `/v1/fusebox/status` answers, which the MCP tool `hibox_status` answers too.
+pub(crate) fn pool_status(app: &App) -> Value {
     let now = chrono::Utc::now();
     let accounts = app.pool.all();
     let (mut ready, mut cooling, mut held, mut disabled) = (0usize, 0usize, 0usize, 0usize);
@@ -343,7 +375,7 @@ async fn fusebox_status(
             }
         }
     }
-    let mut pools = crate::push::current_pools(&app);
+    let mut pools = crate::push::current_pools(app);
     let pooled: std::collections::HashSet<String> = pools
         .as_array()
         .map(|list| list.iter().filter_map(|p| p["provider"].as_str().map(str::to_string)).collect())
@@ -369,40 +401,13 @@ async fn fusebox_status(
         })
         .collect();
     let status = if ready > 0 { "ready" } else { "unavailable" };
-    if query.get("format").is_some_and(|f| f == "line") {
-        let mut parts: Vec<String> = Vec::new();
-        if let Some(list) = pools.as_array() {
-            for pool in list {
-                parts.push(format!(
-                    "{} {} {:.0}%",
-                    pool["provider"].as_str().unwrap_or_default(),
-                    pool["window"].as_str().unwrap_or_default(),
-                    pool["used"].as_f64().unwrap_or_default()
-                ));
-            }
-        }
-        for provider in &providers {
-            for window in provider["windows"].as_array().map(Vec::as_slice).unwrap_or_default() {
-                parts.push(format!(
-                    "{} {} {:.0}%",
-                    provider["provider"].as_str().unwrap_or_default(),
-                    window["name"].as_str().unwrap_or_default(),
-                    window["used"].as_f64().unwrap_or_default()
-                ));
-            }
-        }
-        parts.push(format!("{ready}/{} accounts ready", accounts.len()));
-        return ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], format!("{}\n", parts.join(" · ")))
-            .into_response();
-    }
-    axum::Json(json!({
+    json!({
         "status": status,
         "accounts": {"total": accounts.len(), "ready": ready, "cooling": cooling, "held": held, "disabled": disabled},
         "providers": providers,
         "pools": pools,
         "models": app.pool.models().len(),
-    }))
-    .into_response()
+    })
 }
 
 /// A named client's admitted request: its address is recorded, and is news when new.
@@ -968,7 +973,7 @@ async fn gemini(
 }
 
 /// Model ids clients can ask for: every account's, plus model groups (as `fusebox`'s).
-fn listed_models(app: &App) -> Vec<(String, &'static str)> {
+pub(crate) fn listed_models(app: &App) -> Vec<(String, &'static str)> {
     let mut list: Vec<(String, &'static str)> =
         app.pool.models().into_iter().map(|(id, provider)| (id, provider.as_str())).collect();
     for name in app.cfg().model_groups.keys() {

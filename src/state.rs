@@ -59,6 +59,8 @@ pub struct App {
     pub addresses: Arc<crate::addresses::Addresses>,
     /// Live activity reported by collectors (e.g. T3 Code active runs and turns).
     pub collector_live: crate::watch::CollectorLive,
+    /// Calls each key made to the MCP endpoint this minute.
+    pub mcp_calls: crate::mcp::Calls,
 }
 
 impl App {
@@ -137,6 +139,7 @@ impl App {
             key_guesses: Default::default(),
             addresses,
             collector_live: Default::default(),
+            mcp_calls: Default::default(),
         })
     }
 

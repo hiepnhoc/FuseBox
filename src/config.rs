@@ -126,6 +126,9 @@ pub struct Config {
     /// Explicit additional inbound header names permitted to reach each provider.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub upstream_header_allowlist: BTreeMap<String, Vec<String>>,
+    /// HiBox as an MCP server on `/mcp`, for the agents that send their requests here.
+    #[serde(skip_serializing_if = "crate::mcp::Config::is_off")]
+    pub mcp: crate::mcp::Config,
     /// CLIProxyAPI settings found in the file that have no effect here.
     #[serde(skip)]
     pub ignored: Vec<String>,
@@ -502,6 +505,7 @@ impl Default for Config {
             model_groups: BTreeMap::new(),
             model_capabilities: BTreeMap::new(),
             background_model: None,
+            mcp: Default::default(),
             ignored: vec![],
             legacy_auth_dir: false,
             claude_api_key: vec![],

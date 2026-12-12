@@ -29,6 +29,7 @@ mod json_size;
 mod kiro;
 mod latency;
 mod lazy_json;
+mod mcp;
 mod media;
 mod metrics;
 mod mgmt;
