@@ -1856,6 +1856,105 @@ async fn an_overload_rides_out_on_the_same_account_over_http_and_streams() {
     assert_eq!(called(before), ["a"; 6]);
 }
 
+/// ChatGPT reports an overload several seconds into a stream that opened normally, past
+/// the hold other providers' streams get. Nothing has reached the client by then, so the
+/// same account is asked again and the client sees one clean answer.
+#[tokio::test]
+async fn a_codex_overload_seconds_into_a_stream_is_asked_again_on_the_same_account() {
+    use axum::body::{Body, Bytes};
+    let fixture = Fixture::new(Routing::RoundRobin, false).await;
+    let overloads = Arc::new(Mutex::new(0u64));
+    let (provider, calls) = scripted({
+        let overloads = overloads.clone();
+        move |account| {
+            let overloaded = {
+                let mut left = overloads.lock();
+                let met = *left > 0;
+                *left = left.saturating_sub(1);
+                met
+            };
+            let account = account.to_string();
+            let frame = |event: Value| Ok::<_, std::convert::Infallible>(Bytes::from(format!("data: {event}\n\n")));
+            let stream = async_stream::stream! {
+                yield frame(json!({"type":"response.created","response":{"id":"resp_busy","model":"gpt-6.1-sol"}}));
+                if overloaded {
+                    // Twice the hold of other providers in tests (300 ms), within Codex's own.
+                    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                    yield frame(json!({"type":"response.failed","response":{"error":{"code":"server_is_overloaded",
+                        "message":"Our servers are currently overloaded. Please try again later."}}}));
+                } else {
+                    let done = json!({"id":"resp_busy","model":"gpt-6.1-sol","status":"completed",
+                        "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":account}]}],
+                        "usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}});
+                    yield frame(json!({"type":"response.output_text.delta","delta":account,"output_index":0,"content_index":0}));
+                    yield frame(json!({"type":"response.completed","response":done}));
+                }
+            };
+            ([("content-type", "text/event-stream")], Body::from_stream(stream)).into_response()
+        }
+    })
+    .await;
+    let ask_as = |thread: &'static str| {
+        let url = format!("{}/v1/responses", fixture.proxy.url);
+        async move {
+            let response = reqwest::Client::new()
+                .post(url)
+                .bearer_auth("client-one")
+                .header("thread-id", thread)
+                .json(&json!({"model":"gpt-6.1-sol","input":"question","stream":true}))
+                .send()
+                .await
+                .unwrap();
+            (response.status().as_u16(), response.text().await.unwrap())
+        }
+    };
+    let ask = || ask_as("task");
+
+    // One account, overloaded twice in a row: the third try answers, on that account.
+    codex_keys_at(&fixture, &provider, 1);
+    *overloads.lock() = 2;
+    let (status, text) = ask().await;
+    assert_eq!(status, 200, "{text}");
+    assert!(text.contains("response.completed") && !text.contains("server_is_overloaded"), "{text}");
+    assert_eq!(text.matches("response.created").count(), 1, "the client sees one stream: {text}");
+    assert_eq!(*calls.lock(), ["a", "a", "a"]);
+    let account = fixture.app.pool.all().into_iter().next().unwrap();
+    assert_eq!(account.snapshot()["cooldowns"], json!({}), "an overload pauses nothing");
+    let log = fixture.logs(1).await.pop().unwrap();
+    assert_eq!((log.status, log.attempts), (200, 3), "{:?}", log.error);
+
+    // With another account free the session still stays where its prompt cache is.
+    codex_keys_at(&fixture, &provider, 2);
+    calls.lock().clear();
+    *overloads.lock() = 1;
+    let (status, text) = ask().await;
+    assert_eq!(status, 200, "{text}");
+    assert_eq!(*calls.lock(), ["a", "a"]);
+
+    // An overload that outlasts every wait is the answer, as ChatGPT gave it.
+    codex_keys_at(&fixture, &provider, 1);
+    calls.lock().clear();
+    *overloads.lock() = 100;
+    let (status, text) = ask().await;
+    assert_eq!(status, 503, "{text}");
+    assert!(text.contains("overloaded"), "{text}");
+    assert_eq!(calls.lock().len(), 6, "the first try and five retries");
+
+    // A session that is new here has no cache to keep: with another account free it
+    // moves there at once, as it does after any other failure.
+    codex_keys_at(&fixture, &provider, 2);
+    for account in fixture.app.pool.all() {
+        account.state.lock().clear_error();
+    }
+    calls.lock().clear();
+    *overloads.lock() = 1;
+    let (status, text) = ask_as("another-task").await;
+    assert_eq!(status, 200, "{text}");
+    let calls = calls.lock().clone();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_ne!(calls[0], calls[1], "the overload moves a new session to the free account");
+}
+
 #[tokio::test]
 async fn connection_errors_expire_without_another_inference() {
     use tokio::io::AsyncReadExt;

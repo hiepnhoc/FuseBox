@@ -626,8 +626,16 @@ async fn private_event_upstream() -> (Arc<App>, Upstream, Arc<parking_lot::Mutex
         label: Some(name.into()),
         ..Default::default()
     };
-    let cfg = Config { auth_dir: "/nonexistent".into(), codex_api_key: vec![key("a"), key("b")], ..Default::default() };
-    (App::new(cfg, "/nonexistent/config.yaml".into()), server, calls)
+    // Under a file, where no system can make a folder. On Windows `/nonexistent` is a
+    // folder on the current drive, and the sessions an earlier run saved there would
+    // make this run's first request one that returns to its account.
+    let nowhere = std::env::current_exe().unwrap().join("nonexistent");
+    let cfg = Config {
+        auth_dir: nowhere.to_string_lossy().into(),
+        codex_api_key: vec![key("a"), key("b")],
+        ..Default::default()
+    };
+    (App::new(cfg, nowhere.join("config.yaml")), server, calls)
 }
 
 #[tokio::test]

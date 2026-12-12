@@ -2514,6 +2514,9 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
     let mut retry_same: Option<String> = None;
     // Same-account retries for blips (capacity errors, soft rate limits).
     let mut soft_tries: HashMap<String, u32> = HashMap::new();
+    // The account this request's session was already on when it arrived: earlier turns
+    // left their prompt cache there.
+    let mut home: Option<String> = None;
     // A pinned call (the dashboard's account test) gets exactly one account:
     // its failure is the answer, never a reason to try another account.
     let attempts = if call.pinned_account.is_some() { 1 } else { (cfg.request_retry as usize).clamp(1, MAX_ACCOUNTS) };
@@ -2645,6 +2648,9 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
         }
         if !budget.take(&model, &selected.account.id) {
             break;
+        }
+        if selected.reason == "session_reused" {
+            home = Some(selected.account.id.clone());
         }
         tracker.selected(&selected);
         // An inferred assignment is a best guess: it is written in the background, so
@@ -3041,8 +3047,16 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 .chain(absolute_deadline.map(|d| d.saturating_duration_since(tokio::time::Instant::now())))
                 .min();
             let mut first_error = None;
-            let boot =
-                bootstrap(stream, native, first_event, &cfg.stream_limits, &upstream_model, &mut first_error).await;
+            let boot = bootstrap(
+                stream,
+                native,
+                first_event,
+                boot_hold(provider),
+                &cfg.stream_limits,
+                &upstream_model,
+                &mut first_error,
+            )
+            .await;
             if provider == Provider::Codex
                 && let Some(error) = &first_error
             {
@@ -3085,7 +3099,22 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                     // again on the same account, as over plain HTTP: the session keeps its
                     // account and prompt cache, and a lone account rides out the burst.
                     let raw = first_error.as_ref().map_or("", |e| e.raw.as_str());
-                    if call.pinned_account.is_none() && (overloaded(status, &message) || overloaded(status, raw)) {
+                    // ChatGPT's overload stays on the account when the session was already
+                    // there, with its prompt cache, or when no other account is free. A
+                    // request with neither moves on, as any other failure does.
+                    let stays = home.as_deref() == Some(acct.id.as_str())
+                        || !app.pool.all().iter().any(|other| {
+                            other.id != acct.id
+                                && !excluded.contains(&other.id)
+                                && !other.held_out()
+                                && !other.state.lock().disabled
+                                && app.pool.resolve_account(other, &model, only.as_ref()).is_some()
+                                && other.cooling_until(&model).is_none()
+                        });
+                    let busy = overloaded(status, &message)
+                        || overloaded(status, raw)
+                        || (stays && codex_overloaded(provider, status, &message, raw));
+                    if call.pinned_account.is_none() && busy {
                         let n = soft_tries.entry(acct.id.clone()).or_default();
                         if let Some(wait) = overload_wait(*n) {
                             *n += 1;
@@ -3452,6 +3481,25 @@ const RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
 const BOOT_HOLD: std::time::Duration =
     if cfg!(test) { std::time::Duration::from_millis(300) } else { std::time::Duration::from_secs(5) };
 
+/// The hold for one provider's streams. ChatGPT reports an overload 6 to 12 seconds into
+/// a stream that opened normally, not at once: on 2026-12-12, 19 of 300 requests ended
+/// that way, each before any content and after the stream was let through, so none could
+/// be asked again. Codex streams are therefore held four times as long. Only events
+/// without content wait; the first content still releases the stream at once.
+fn boot_hold(provider: Provider) -> std::time::Duration {
+    if provider == Provider::Codex { BOOT_HOLD * 4 } else { BOOT_HOLD }
+}
+
+/// ChatGPT's own overload, reported inside a stream as `server_is_overloaded` (a 503).
+/// Like Anthropic's it passes within seconds and is no fault of the account. Before the
+/// first token, a session's request is asked again on its account, which keeps the
+/// prompt cache; so is one with no other account to go to.
+fn codex_overloaded(provider: Provider, status: u16, message: &str, raw: &str) -> bool {
+    provider == Provider::Codex
+        && status == 503
+        && (raw.contains("server_is_overloaded") || message.to_ascii_lowercase().contains("overloaded"))
+}
+
 fn stalled_message(limit: Option<std::time::Duration>) -> String {
     format!("upstream sent nothing within {}s", limit.map_or(0, |d| d.as_secs()))
 }
@@ -3471,20 +3519,21 @@ enum Boot {
 /// Holds a stream back until its first content (text, reasoning or a tool call), its
 /// end or an error, so a rate limit or overload that arrives inside a 200 response
 /// can go to another account before the client sees anything. The first event must
-/// come within `first_event`; after it, content gets `BOOT_HOLD` before the stream is
+/// come within `first_event`; after it, content gets `hold` before the stream is
 /// let through as it is. An error that comes before any content or end is noted in
 /// `first_error`, whether or not it fails the stream here.
 async fn bootstrap(
     mut body: ByteStream,
     native: Format,
     first_event: Option<std::time::Duration>,
+    hold: std::time::Duration,
     limits: &crate::stream_limits::Limits,
     model: &str,
     first_error: &mut Option<FirstError>,
 ) -> Boot {
     let start = tokio::time::Instant::now();
     let stall_at = first_event.map(|d| start + d);
-    let mut release_at = stall_at.is_none().then(|| start + BOOT_HOLD);
+    let mut release_at = stall_at.is_none().then(|| start + hold);
     let mut held: Vec<bytes::Bytes> = Vec::new();
     let mut held_bytes = 0usize;
     let mut dec = SseDecoder::with_limit(limits.for_model(model));
@@ -3510,7 +3559,7 @@ async fn bootstrap(
         held_bytes = held_bytes.saturating_add(chunk.len());
         held.push(chunk.clone());
         for sse in dec.push_bytes(&chunk) {
-            release_at.get_or_insert_with(|| tokio::time::Instant::now() + BOOT_HOLD);
+            release_at.get_or_insert_with(|| tokio::time::Instant::now() + hold);
             let parsed = serde_json::from_slice::<Value>(&sse.data).ok();
             let before = events.len();
             parser.feed_bytes(&sse, parsed.as_ref(), &mut events);
@@ -4707,7 +4756,7 @@ mod fast_relay_tests {
     async fn boot(events: Events) -> Boot {
         let limits = crate::stream_limits::Limits::default();
         let mut first_error = None;
-        bootstrap(body(&[events], true), Format::Claude, None, &limits, "model-x", &mut first_error).await
+        bootstrap(body(&[events], true), Format::Claude, None, BOOT_HOLD, &limits, "model-x", &mut first_error).await
     }
 
     #[tokio::test]
