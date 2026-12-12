@@ -1274,6 +1274,11 @@ fn responses_api(t: &Target, mut body: Value) -> Prepared {
 
 // ---------------------------------------------------------------------- compat
 
+/// Whether a Chat base URL is OpenAI's own API, the one server known to take `developer`.
+fn openai_host(base: &str) -> bool {
+    url::Url::parse(base).ok().is_some_and(|u| u.host_str().is_some_and(|h| h.eq_ignore_ascii_case("api.openai.com")))
+}
+
 fn compat(t: &Target, mut body: Value) -> Prepared {
     let (token, base, _, _) = creds(t.acct);
     let base = base.unwrap_or_else(|| OPENAI_API.into());
@@ -1286,6 +1291,10 @@ fn compat(t: &Target, mut body: Value) -> Prepared {
             .any(|entry| t.acct.group.as_deref() == Some(entry.name.as_str()) && entry.strict_chat_template)
         {
             crate::formats::chat::normalize_strict_template(&mut body);
+        } else if !openai_host(&base) {
+            // A request translated from Codex carries `developer` messages, which servers
+            // other than OpenAI's refuse.
+            crate::formats::chat::developer_as_system(&mut body);
         }
     }
     let mut headers = vec![
@@ -2617,11 +2626,73 @@ mod tests {
                             {"role":"user","content":"agents\n\nprompt"}
                         ])
                     );
-                } else {
+                } else if passthrough {
                     assert_eq!(prepared.body["messages"], translated["messages"]);
+                } else {
+                    // HiBox: a server other than OpenAI's gets `system` for `developer`,
+                    // with the messages otherwise as translated.
+                    assert_eq!(
+                        prepared.body["messages"],
+                        json!([
+                            {"role":"system","content":"base"},
+                            {"role":"system","content":"permissions"},
+                            {"role":"user","content":"agents"},
+                            {"role":"user","content":"prompt"}
+                        ])
+                    );
                 }
             }
         }
+    }
+
+    #[test]
+    fn developer_messages_reach_only_openai_as_developer() {
+        let source = json!({"input":[{"role":"developer","content":"rules"}, {"role":"user","content":"prompt"}]});
+        let translated = crate::formats::chat::build_request(
+            &crate::formats::responses::parse_request(&source).unwrap(),
+            "some-model",
+        );
+        assert_eq!(translated["messages"][0]["role"], "developer", "as Codex sent it");
+        let headers = HeaderMap::new();
+        let first_role = |base_url: &str, passthrough: bool| {
+            let cfg = Config {
+                auth_dir: "/nonexistent".into(),
+                openai_compatibility: vec![crate::config::CompatEntry {
+                    name: "provider".into(),
+                    base_url: base_url.into(),
+                    api_keys: vec!["key".into()],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let pool = crate::accounts::Pool::default();
+            pool.reload(&cfg);
+            let acct = pool.all().remove(0);
+            let prepared = prepare(
+                &Target {
+                    acct: &acct,
+                    cfg: &cfg,
+                    client_headers: &headers,
+                    model: "some-model",
+                    wire: Format::Chat,
+                    passthrough,
+                    stream: true,
+                    count_tokens: false,
+                    cache_key: None,
+                    provider_session: None,
+                    cache_defaults: true,
+                },
+                translated.clone(),
+            );
+            prepared.body["messages"][0]["role"].as_str().unwrap().to_string()
+        };
+        // DeepSeek answers 400 "messages/0/role" to `developer`.
+        assert_eq!(first_role("https://api.deepseek.com/v1", false), "system");
+        assert_eq!(first_role("http://localhost:11434/v1", false), "system");
+        assert_eq!(first_role("https://api.openai.com/v1", false), "developer");
+        assert_eq!(first_role("https://API.OpenAI.com/v1", false), "developer");
+        // A Chat client's own body is sent as it came.
+        assert_eq!(first_role("https://api.deepseek.com/v1", true), "developer");
     }
 
     #[test]

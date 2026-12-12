@@ -188,6 +188,18 @@ pub(crate) fn normalize_strict_template(body: &mut Value) {
     *messages = turns;
 }
 
+/// Gives `developer` messages the role `system`, changing nothing else. OpenAI's newer
+/// name for the role is refused by most servers that speak its Chat API (DeepSeek answers
+/// 400 "messages/0/role"), and every one of them, OpenAI included, takes `system`.
+pub(crate) fn developer_as_system(body: &mut Value) {
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else { return };
+    for message in messages {
+        if message["role"] == "developer" {
+            message["role"] = "system".into();
+        }
+    }
+}
+
 fn append_content(left: &mut Value, right: Value) {
     if right.is_null() {
         return;
