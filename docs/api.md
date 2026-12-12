@@ -65,7 +65,7 @@ curl http://127.0.0.1:8317/v1/messages \
 | `POST /v1/videos/generations` · `/edits` · `/extensions` · `GET /v1/videos/{id}` | xAI video |
 | `POST /v1/completions` | Legacy OpenAI completions |
 | `POST /v1/embeddings` | OpenAI embeddings, from OpenAI, OpenAI-compatible, Gemini and Vertex keys |
-| `GET /v1/models` · `GET /v1beta/models` | Model lists, model groups included |
+| `GET /v1/models` · `GET /v1beta/models` | Model lists, model groups included (`?client_version=...` and `GET /backend-api/codex/models` return Codex's model catalog format) |
 | `GET /muse-code/models` · `GET /muse-code/config` · `POST /muse-code/search` | Muse Code's own catalog, settings and web search, passed to Meta with a Meta account's key |
 | `GET /v1/fusebox/status` | Pool-level quota status for client keys (`?format=line` for one text line) |
 
@@ -99,6 +99,8 @@ Model names are forgiving: `gpt-6-1-sol` finds `gpt-6.1-sol`, and `gemini-3-8-fl
 When more than one provider has a model, the vendor's own accounts answer first and Antigravity or Devin take the overflow when those are rate limited. To choose a provider yourself, prefix the model: `antigravity/claude-sonnet-5-5`, `devin/gpt-6-astra`, `vertex/gemini-3.1-pro`.
 
 ## New models
+
+For [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra), request `gpt-6.3-astra` or `openai/gpt-6-3-astra` with an eligible Codex account or OpenAI API key. If the key has an explicit model list, include the new ID. Choose `low`, `medium`, `high`, `xhigh` or `max`, for example `gpt-6.3-astra(high)`. Fusebox maps `none` and `minimal` to `low`. For Fast mode, use `service_tier: "fast"` in Responses. Remove Ultrafast, Flex and Pro settings when switching to this model.
 
 A [model support review dated 2026-10-27](model-support-2026-10-27.md) adds GPT-6.1 Terra and verified releases from the other providers, with their request compatibility rules and source evidence.
 

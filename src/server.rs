@@ -14,9 +14,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use futures::StreamExt;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tower_http::cors::{AllowHeaders, Any, CorsLayer};
 
-use crate::formats::{self, Frame};
+use crate::formats::{self, WireFrame as Frame};
 use crate::ir::Format;
 use crate::proxy::{self, Call, FrameStream, Reply};
 use crate::state::App;
@@ -40,6 +41,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/videos/{kind}", post(video_create).get(video_status))
         .route("/v1/models", get(models))
+        .route("/backend-api/codex/models", get(codex_models_gateway))
         .route("/v1/codex/models.json", get(codex_models))
         .route("/v1beta/models", get(gemini_models))
         .route("/v1beta/models/{*rest}", post(gemini))
@@ -438,6 +440,23 @@ fn parse_body(app: &Arc<App>, format: Format, headers: &HeaderMap, body: &Bytes)
         .ok_or_else(|| Box::new(body_error(app, format, headers, 400, "request body must be a JSON object")))
 }
 
+fn parse_call_body(
+    app: &Arc<App>,
+    format: Format,
+    headers: &HeaderMap,
+    body: Bytes,
+) -> Result<(Value, Option<crate::lazy_json::LazyBody>), Box<Response>> {
+    // Small bodies cost less to materialize once than to project several times.
+    if body.len() < 4096 {
+        return parse_body(app, format, headers, &body).map(|body| (body, None));
+    }
+    match crate::lazy_json::LazyBody::parse(body) {
+        Ok(raw) if raw.raw_safe() => Ok((Value::Null, Some(raw))),
+        Ok(raw) => Ok((raw.into_value(), None)),
+        Err(_) => Err(Box::new(body_error(app, format, headers, 400, "request body must be a JSON object"))),
+    }
+}
+
 /// Record rejected input without assigning a provider or recording a provider attempt.
 fn body_error(app: &Arc<App>, format: Format, headers: &HeaderMap, status: u16, message: &str) -> Response {
     let mut tracker = proxy::Tracker::new(app, format, false, "http", "");
@@ -447,12 +466,16 @@ fn body_error(app: &Arc<App>, format: Format, headers: &HeaderMap, status: u16, 
 }
 
 async fn run(app: Arc<App>, format: Format, headers: HeaderMap, body: Bytes) -> Response {
-    let body = match parse_body(&app, format, &headers, &body) {
+    let (body, raw_body) = match parse_call_body(&app, format, &headers, body) {
         Ok(v) => v,
         Err(r) => return *r,
     };
-    let stream = body["stream"].as_bool().unwrap_or(false);
+    let stream = match &raw_body {
+        Some(raw) => raw.get("stream").and_then(|stream| stream.as_bool()).unwrap_or(false),
+        None => body["stream"].as_bool().unwrap_or(false),
+    };
     let call = Call {
+        raw_body,
         format,
         body,
         headers,
@@ -577,7 +600,7 @@ async fn video_create(
 
 async fn embeddings(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
     match parse_body(&app, Format::Chat, &headers, &body) {
-        Ok(v) => outcome(crate::embeddings::embeddings(app, headers, v).await),
+        Ok(v) => crate::embeddings::embeddings_response(app, headers, v).await,
         Err(r) => *r,
     }
 }
@@ -620,6 +643,7 @@ pub async fn playground(
         "messages": [{ "role": "user", "content": b.prompt }],
     });
     let call = Call {
+        raw_body: None,
         format: Format::Chat,
         body,
         headers,
@@ -824,6 +848,7 @@ async fn completions(State(app): State<Arc<App>>, headers: HeaderMap, body: Byte
     }
     let stream = body["stream"].as_bool().unwrap_or(false);
     let call = Call {
+        raw_body: None,
         format: Format::Chat,
         body: chat,
         headers,
@@ -836,7 +861,8 @@ async fn completions(State(app): State<Arc<App>>, headers: HeaderMap, body: Byte
         pinned_account: None,
     };
     match proxy::execute(app, call).await {
-        Reply::Json(v) => {
+        reply @ (Reply::Json(_) | Reply::RawJson { .. }) => {
+            let v = reply.into_json_value().expect("JSON reply");
             let choice = &v["choices"][0];
             axum::Json(json!({
                 "id": v["id"].as_str().map(|s| s.replace("chatcmpl-", "cmpl-")),
@@ -851,7 +877,7 @@ async fn completions(State(app): State<Arc<App>>, headers: HeaderMap, body: Byte
         }
         Reply::Stream { frames, account } => {
             let frames: FrameStream = Box::pin(frames.filter_map(|f| async move {
-                let Ok(v) = serde_json::from_str::<Value>(&f.data) else { return Some(f) };
+                let Ok(v) = serde_json::from_slice::<Value>(&f.data) else { return Some(f) };
                 if v["error"].is_object() {
                     return Some(f);
                 }
@@ -869,7 +895,7 @@ async fn completions(State(app): State<Arc<App>>, headers: HeaderMap, body: Byte
                 if !v["usage"].is_null() {
                     out["usage"] = v["usage"].clone();
                 }
-                Some(Frame::data(out.to_string()))
+                Some(Frame::from_data(out.to_string()))
             }));
             reply(Format::Chat, Reply::Stream { frames, account }, false)
         }
@@ -905,14 +931,17 @@ async fn gemini(
             false,
         );
     };
-    let body = match parse_body(&app, Format::Gemini, &headers, &body) {
+    let (body, raw_body) = match parse_call_body(&app, Format::Gemini, &headers, body) {
         Ok(v) => v,
         Err(r) => return *r,
     };
     let stream = match action {
         "generateContent" => false,
         "streamGenerateContent" => true,
-        "countTokens" => return token_count_response(json!({ "totalTokens": proxy::estimate_tokens(&body) }), true),
+        "countTokens" => {
+            let body = raw_body.map_or(body, crate::lazy_json::LazyBody::into_value);
+            return token_count_response(json!({ "totalTokens": proxy::estimate_tokens(&body) }), true);
+        }
         _ => {
             return reply(
                 Format::Gemini,
@@ -923,6 +952,7 @@ async fn gemini(
     };
     let json_array = stream && q.get("alt").map(String::as_str) != Some("sse");
     let call = Call {
+        raw_body,
         format: Format::Gemini,
         body,
         headers,
@@ -949,7 +979,15 @@ fn listed_models(app: &App) -> Vec<(String, &'static str)> {
     list
 }
 
-async fn models(State(app): State<Arc<App>>, Extension(auth): Extension<ClientAuth>) -> Response {
+async fn models(
+    State(app): State<Arc<App>>,
+    Extension(auth): Extension<ClientAuth>,
+    headers: HeaderMap,
+    Query(query): Query<std::collections::BTreeMap<String, String>>,
+) -> Response {
+    if query.get("client_version").is_some_and(|v| !v.trim().is_empty()) {
+        return codex_catalog(&app, &auth, &headers, &query, true);
+    }
     let created = app.started.timestamp();
     let cfg = app.cfg();
     let data: Vec<Value> = listed_models(&app)
@@ -1003,41 +1041,108 @@ async fn gemini_models(State(app): State<Arc<App>>, Extension(auth): Extension<C
     axum::Json(json!({ "models": models })).into_response()
 }
 
+/// Codex's native `/backend-api/codex/models` catalog endpoint.
+async fn codex_models_gateway(
+    State(app): State<Arc<App>>,
+    Extension(auth): Extension<ClientAuth>,
+    headers: HeaderMap,
+    Query(query): Query<std::collections::BTreeMap<String, String>>,
+) -> Response {
+    codex_catalog(&app, &auth, &headers, &query, true)
+}
+
 /// Codex needs its full provider template for custom aliases, rather than an
 /// OpenAI model-name list. Cached discovery supplies the versioned template.
 async fn codex_models(
     State(app): State<Arc<App>>,
     Extension(auth): Extension<ClientAuth>,
+    headers: HeaderMap,
     Query(query): Query<std::collections::BTreeMap<String, String>>,
 ) -> Response {
+    codex_catalog(&app, &auth, &headers, &query, false)
+}
+
+const CODEX_CATALOG_MAX_BYTES: usize = 1_048_576;
+
+fn codex_catalog(
+    app: &App,
+    auth: &ClientAuth,
+    headers: &HeaderMap,
+    query: &std::collections::BTreeMap<String, String>,
+    fit_budget: bool,
+) -> Response {
     let cfg = app.cfg();
-    let version = |s: &str| -> Option<Vec<u64>> { s.split('.').map(str::parse).collect::<Result<Vec<_>, _>>().ok() };
+    if crate::clients::observe_trusted(headers, crate::policy::trusted_identity_source(&cfg, headers)) {
+        app.models.save_clients();
+    }
+    let version = |s: &str| -> Option<Vec<u64>> {
+        s.split(['-', '+']).next().unwrap_or(s).split('.').map(str::parse).collect::<Result<Vec<_>, _>>().ok()
+    };
     let requested_version = query.get("client_version").and_then(|s| version(s));
-    let models: Vec<Value> = listed_models(&app)
+    let snapshot = crate::model_catalog::CatalogSnapshot::new(app);
+    let mut seen_slugs = std::collections::HashSet::new();
+    let mut models: Vec<Value> = listed_models(app)
         .into_iter()
         .filter(|(id, _)| query.get("model").is_none_or(|selected| selected == id))
         .filter(|(id, _)| auth.named(&cfg).is_none_or(|client| crate::policy::model_allowed(client, id)))
-        .filter_map(|(id, _)| crate::model_catalog::codex_template(&app, &id))
+        .filter_map(|(id, _)| snapshot.codex_template(app, &id))
         .filter(|m| {
             requested_version.as_ref().is_none_or(|requested| {
                 m["minimal_client_version"].as_str().and_then(version).is_none_or(|min| requested >= &min)
             })
         })
+        .filter(|m| m["slug"].as_str().is_some_and(|s| !s.trim().is_empty() && seen_slugs.insert(s.to_string())))
         .collect();
     if models.is_empty() {
         return (StatusCode::UNPROCESSABLE_ENTITY, axum::Json(json!({"error":"No complete Codex model metadata is available for the selected models/client version. Check for new models in Fusebox or use the client's built-in catalog."}))).into_response();
     }
-    let body = serde_json::to_vec(&json!({ "models": models })).unwrap();
-    if body.len() > 1_048_576 {
-        return (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            axum::Json(
-                json!({"error":"Codex catalogs must fit in 1 MiB. Select one model with the model query parameter."}),
-            ),
-        )
-            .into_response();
+    fn codex_sort_key(m: &Value) -> (i64, bool, &str) {
+        let slug = m["slug"].as_str().unwrap_or_default();
+        (m["priority"].as_i64().unwrap_or(i64::MAX), slug.contains('/'), slug)
     }
-    ([(header::CONTENT_TYPE, "application/json"), (header::CACHE_CONTROL, "private, no-cache")], body).into_response()
+    models.sort_by(|a, b| codex_sort_key(a).cmp(&codex_sort_key(b)));
+    let mut body = serde_json::to_vec(&json!({ "models": &models })).unwrap();
+    if body.len() > CODEX_CATALOG_MAX_BYTES {
+        if !fit_budget {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                axum::Json(json!({"error":"Codex catalogs must fit in 1 MiB. Select one model with the model query parameter."})),
+            )
+                .into_response();
+        }
+        // Automatic gateway probes cannot pass `?model=`: keep the highest-priority
+        // models that fit within Codex's 1 MiB gateway catalog limit.
+        let mut lo = 0usize;
+        let mut hi = models.len();
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            let candidate = serde_json::to_vec(&json!({ "models": &models[..mid] })).unwrap();
+            if candidate.len() <= CODEX_CATALOG_MAX_BYTES {
+                lo = mid;
+                body = candidate;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        if lo == 0 {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                axum::Json(json!({"error":"Codex catalogs must fit in 1 MiB. Select one model with the model query parameter."})),
+            )
+                .into_response();
+        }
+    }
+    let digest = Sha256::digest(&body);
+    let etag = format!("W/\"{}\"", hex::encode(&digest[..16]));
+    (
+        [
+            (header::CONTENT_TYPE, "application/json".to_string()),
+            (header::CACHE_CONTROL, "private, no-cache".to_string()),
+            (header::ETAG, etag),
+        ],
+        body,
+    )
+        .into_response()
 }
 
 // -------------------------------------------------------------------- replies
@@ -1048,6 +1153,7 @@ fn reply(_format: Format, r: Reply, json_array: bool) -> Response {
             let limit = proxy::take_limit_headers(&mut v);
             with_headers(axum::Json(v).into_response(), limit)
         }
+        Reply::RawJson { bytes, .. } => ([(header::CONTENT_TYPE, "application/json")], bytes).into_response(),
         Reply::Error(status, mut v) => {
             let code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
             let wait = proxy::take_retry_after(&mut v);
@@ -1120,30 +1226,77 @@ fn drain_ready(frames: &mut FrameStream, mut write: impl FnMut(Frame) -> usize) 
     false
 }
 
-fn sse_body(mut frames: FrameStream) -> Body {
-    Body::from_stream(async_stream::stream! {
-        let keepalive = tokio::time::sleep(KEEPALIVE);
-        tokio::pin!(keepalive);
-        loop {
-            match next_or_keepalive(&mut frames, &mut keepalive).await {
-                Some(Some(f)) => {
-                    let mut buf = Vec::with_capacity(f.data.len() + 48);
-                    f.write_sse(&mut buf);
-                    let ended = drain_ready(&mut frames, |f| {
-                        let before = buf.len();
-                        f.write_sse(&mut buf);
-                        buf.len() - before
-                    });
-                    yield Ok::<_, Infallible>(Bytes::from(buf));
-                    if ended {
+fn sse_body(frames: FrameStream) -> Body {
+    struct SseBodyStream {
+        frames: FrameStream,
+        buf: bytes::BytesMut,
+        keepalive: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+        last_activity: tokio::time::Instant,
+        done: bool,
+    }
+
+    impl futures::Stream for SseBodyStream {
+        type Item = Result<Bytes, Infallible>;
+
+        fn poll_next(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            use std::{future::Future, task::Poll};
+
+            let this = self.as_mut().get_mut();
+            if this.done {
+                return Poll::Ready(None);
+            }
+            while this.buf.len() < BATCH_BYTES {
+                match this.frames.as_mut().poll_next(cx) {
+                    Poll::Ready(Some(frame)) => frame.write_sse(&mut this.buf),
+                    Poll::Ready(None) => {
+                        this.done = true;
                         break;
                     }
+                    Poll::Pending => break,
                 }
-                Some(None) => break,
-                None => yield Ok(Bytes::from_static(b": keepalive\n\n")),
             }
-            keepalive.as_mut().reset(tokio::time::Instant::now() + KEEPALIVE);
+            if !this.buf.is_empty() {
+                if this.keepalive.is_some() {
+                    this.last_activity = tokio::time::Instant::now();
+                }
+                return Poll::Ready(Some(Ok(this.buf.split().freeze())));
+            }
+            if this.done {
+                return Poll::Ready(None);
+            }
+            loop {
+                let last_activity = &mut this.last_activity;
+                let sleep = this.keepalive.get_or_insert_with(|| {
+                    let now = tokio::time::Instant::now();
+                    *last_activity = now;
+                    Box::pin(tokio::time::sleep_until(now + KEEPALIVE))
+                });
+                match sleep.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(()) => {
+                        let now = tokio::time::Instant::now();
+                        let deadline = *last_activity + KEEPALIVE;
+                        if now >= deadline {
+                            *last_activity = now;
+                            sleep.as_mut().reset(now + KEEPALIVE);
+                            return Poll::Ready(Some(Ok(Bytes::from_static(b": keepalive\n\n"))));
+                        }
+                        sleep.as_mut().reset(deadline);
+                    }
+                }
+            }
         }
+    }
+
+    Body::from_stream(SseBodyStream {
+        frames,
+        buf: bytes::BytesMut::with_capacity(8192),
+        keepalive: None,
+        last_activity: tokio::time::Instant::now(),
+        done: false,
     })
 }
 
@@ -1163,7 +1316,7 @@ fn json_array_body(mut frames: FrameStream) -> Body {
                             buf.extend_from_slice(b",\r\n");
                         }
                         first = false;
-                        buf.extend_from_slice(data.as_bytes());
+                        buf.extend_from_slice(&data);
                         data.len()
                     };
                     append(f);

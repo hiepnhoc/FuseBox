@@ -351,19 +351,19 @@ pub async fn preview(app: &App) -> Result<Value> {
     Ok(summary(&plan, &path))
 }
 
+/// The synced rates as the catalogue file that is written beside the bundled one. Built
+/// through its JSON shape: the catalogue keeps a lookup index of its own that only its
+/// module may set.
+fn supplement(version: String, verified_at: String, rates: &[Rate]) -> Result<Catalogue> {
+    Ok(serde_json::from_value(json!({ "version": version, "verified_at": verified_at, "rates": rates }))?)
+}
+
 /// Writes the synced prices, reloads the catalogue and prices earlier unpriced usage.
 pub async fn apply(app: &App) -> Result<Value> {
     let Some(store) = app.usage.clone() else { bail!("usage analytics is off") };
     let (plan, path) = prepare(app).await?;
     let today = Utc::now().format("%Y-%m-%d").to_string();
-    let file = Catalogue {
-        version: format!("models.dev-{today}"),
-        verified_at: today,
-        rates: plan.rates.clone(),
-        calculation: Default::default(),
-        local_override: false,
-        currency: "USD".into(),
-    };
+    let file = supplement(format!("models.dev-{today}"), today, &plan.rates)?;
     crate::files::write_private(&path, &serde_json::to_vec_pretty(&file)?)?;
     let catalogue = Catalogue::load_with_supplement(overrides(app).as_deref(), Some(&path))?;
     let version = catalogue.version.clone();
@@ -472,14 +472,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fusebox-sync-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("pricing-sync.json");
-        let file = Catalogue {
-            version: "models.dev-test".into(),
-            verified_at: "2026-10-29".into(),
-            rates: again.rates.clone(),
-            calculation: Default::default(),
-            local_override: false,
-            currency: "USD".into(),
-        };
+        let file = supplement("models.dev-test".into(), "2026-10-29".into(), &again.rates).unwrap();
         std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
         let merged = Catalogue::load_with_supplement(None, Some(&path)).unwrap();
         assert_eq!(merged.rates.len(), base.rates.len() + 4);

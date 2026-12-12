@@ -19,10 +19,10 @@ pub const CC_VERSION: &str = "2.1.318";
 pub const CC_USER_AGENT: &str = "claude-cli/2.1.318 (external, cli)";
 const CC_IDENTITY: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
 const CC_FINGERPRINT_SALT: &str = "59cf53e54c78";
-pub const CODEX_USER_AGENT: &str = "codex-tui/0.166.0 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.166.0)";
+pub const CODEX_USER_AGENT: &str = "codex-tui/0.177.1 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.177.1)";
 pub const CODEX_ORIGINATOR: &str = "codex-tui";
 /// The Codex release `CODEX_USER_AGENT` claims; its model list depends on it.
-pub const CODEX_VERSION: &str = "0.166.0";
+pub const CODEX_VERSION: &str = "0.177.1";
 pub const CODEX_WS_BETA: &str = "responses_websockets=2026-02-06";
 
 pub struct Prepared {
@@ -350,7 +350,9 @@ fn stamp(values: impl IntoIterator<Item = String>) -> String {
     hex::encode(hash.finalize())
 }
 
-fn creds(acct: &Account) -> (String, Option<String>, bool, Option<String>) {
+pub(crate) type Credentials = (String, Option<String>, bool, Option<String>);
+
+pub(crate) fn creds(acct: &Account) -> Credentials {
     match &*acct.cred.read() {
         Credential::OAuth(o) => (
             o.access_token.clone(),
@@ -386,11 +388,57 @@ fn push_custom(acct: &Account, client: &HeaderMap, headers: &mut Vec<(String, St
     }
 }
 
+/// Fields the normal native preparation can leave at their original positions
+/// without inspecting or editing them. Its URL, headers and small fields still
+/// follow the same provider code as materialized requests.
+pub fn deferred_fields(
+    provider: Provider,
+    oauth: bool,
+    cfg: &Config,
+    headers: &HeaderMap,
+    format: Format,
+    body: &crate::lazy_json::LazyBody,
+) -> Vec<&'static str> {
+    let untouched = |key| body.raw(key).is_some();
+    match (provider, format) {
+        (Provider::Compat, Format::Chat) if untouched("messages") => vec!["messages"],
+        (Provider::Codex, Format::Responses) => {
+            let can_defer = body.raw("input").is_some_and(|input| {
+                !oauth
+                    || (input.starts_with('[')
+                        && !body.field_has_id_key("input")
+                        && !body.field_has_system_role("input")
+                        && !body.field_has_cpx_value("input"))
+            });
+            if can_defer { vec!["input"] } else { Vec::new() }
+        }
+        (Provider::Claude, Format::Claude) if !oauth || !cfg.claude_cloak || is_claude_code(headers) => {
+            let mut fields = Vec::new();
+            // Keep small `system` ahead of `messages` so cache marker scans hit it first.
+            if untouched("system") {
+                fields.push("system");
+            }
+            if body.raw("messages").is_some()
+                && !body.field_has_cpx_value("messages")
+                && body.raw_array_all_have_content("messages")
+            {
+                fields.push("messages");
+            }
+            fields
+        }
+        _ => Vec::new(),
+    }
+}
+
 pub fn prepare(t: &Target, body: Value) -> Prepared {
+    prepare_with_credentials(t, body, None)
+}
+
+pub(crate) fn prepare_with_credentials(t: &Target, body: Value, credentials: Option<Credentials>) -> Prepared {
     use crate::accounts::Provider::*;
     let mut p = match t.acct.provider {
-        Claude => claude(t, body),
-        Codex => codex(t, body),
+        Claude => claude(t, body, credentials.unwrap_or_else(|| creds(t.acct))),
+        Codex => codex(t, body, credentials.unwrap_or_else(|| creds(t.acct))),
         Gemini => gemini(t, body),
         Vertex => vertex(t, body),
         Antigravity => antigravity(t, body),
@@ -407,8 +455,7 @@ pub fn prepare(t: &Target, body: Value) -> Prepared {
 
 // ---------------------------------------------------------------------- claude
 
-fn claude(t: &Target, mut body: Value) -> Prepared {
-    let (token, base, oauth, account_uuid) = creds(t.acct);
+fn claude(t: &Target, mut body: Value, (token, base, oauth, account_uuid): Credentials) -> Prepared {
     // Anthropic-style base URLs end at the host; one given with `/v1` (the OpenAI habit)
     // would otherwise be asked for `/v1/v1/messages`.
     let base = base.map(|b| b.trim_end_matches("/v1").to_string()).unwrap_or_else(|| CLAUDE_API.into());
@@ -766,7 +813,8 @@ pub fn sanitize_codex_body(body: &mut Value, model: &str, websocket: bool) {
             }
         }
         // The ChatGPT backend only takes a list ("Input must be a list").
-        if let Some(Value::String(text)) = o.get("input").cloned() {
+        // Only a string is read: the (possibly very large) input array is never copied.
+        if let Some(text) = o.get("input").and_then(Value::as_str).map(str::to_owned) {
             o.insert(
                 "input".into(),
                 json!([{ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": text }] }]),
@@ -920,8 +968,19 @@ pub fn bind_codex_session(headers: &mut Vec<(String, String)>, session: &str) {
     headers.push(("session-id".into(), session.into()));
 }
 
-fn codex(t: &Target, mut body: Value) -> Prepared {
-    let (token, base, oauth, account_id) = creds(t.acct);
+/// Native Responses skip the translation step. Apply the same effort floor
+/// after any model suffix, without adding an effort to requests that omit it.
+pub fn codex_effort(body: &mut Value, model: &str) {
+    if let Some(effort @ ("none" | "minimal")) = body["reasoning"]["effort"].as_str() {
+        let normalized = crate::formats::responses::normalize_reasoning_effort(effort, model);
+        if normalized != effort {
+            body["reasoning"]["effort"] = normalized.into();
+        }
+    }
+}
+
+fn codex(t: &Target, mut body: Value, (token, base, oauth, account_id): Credentials) -> Prepared {
+    codex_effort(&mut body, t.model);
     let base = base.unwrap_or_else(|| if oauth { CODEX_BACKEND.into() } else { OPENAI_API.into() });
     if oauth {
         sanitize_codex_body(&mut body, t.model, false);

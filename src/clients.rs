@@ -198,8 +198,10 @@ fn attribution(value: &str) -> bool {
 }
 
 fn codex_product(name: &str) -> bool {
-    matches!(name, "codex_cli_rs" | "codex-tui" | "codex_vscode" | "codex_atlas" | "codex_chatgpt_desktop")
-        || name.starts_with("Codex ")
+    matches!(
+        name,
+        "codex_cli_rs" | "codex-tui" | "codex_exec" | "codex_vscode" | "codex_atlas" | "codex_chatgpt_desktop"
+    ) || name.starts_with("Codex ")
 }
 
 /// App-server attribution is `(client name; client version)`. A desktop/editor
@@ -304,11 +306,21 @@ pub fn observe_trusted(headers: &HeaderMap, source: Option<&str>) -> bool {
     if !plausible(client, builtin(client), &version) {
         return false;
     }
+    // Nearly every request repeats what is already known: decide that under the shared
+    // lock, so requests never queue on the exclusive one for nothing. The checks are
+    // those below, which make no change when none of them holds.
+    {
+        let state = state().read();
+        if !learns_version(&state, client, &version)
+            && !stale_profile(&state)
+            && (client != CLAUDE_CODE || learned_profile(&state, headers, &version).is_none())
+        {
+            return false;
+        }
+    }
     let mut state = state().write();
     let mut changed = false;
-    if parse(&version) > parse(builtin(client))
-        && state.seen.get(client).is_none_or(|seen| parse(&seen.version) < parse(&version))
-    {
+    if learns_version(&state, client, &version) {
         tracing::info!("{client} {version} learned from a trusted named client");
         state.seen.insert(client, Observation { version: version.clone(), source: source.to_string() });
         changed = true;
@@ -333,33 +345,50 @@ fn valid_profile_value(name: &str, value: &str) -> bool {
     }
 }
 
-fn discard_stale_profile(state: &mut State) -> bool {
+/// Whether `version` is newer than both the bundled one and the one seen so far.
+fn learns_version(state: &State, client: &'static str, version: &str) -> bool {
+    parse(version) > parse(builtin(client))
+        && state.seen.get(client).is_none_or(|seen| parse(&seen.version) < parse(version))
+}
+
+/// Whether the learned profile describes a release other than the newest known.
+fn stale_profile(state: &State) -> bool {
     let effective = newest_in(state, CLAUDE_CODE, CC_VERSION.to_string());
-    if state.profile.as_ref().is_some_and(|profile| profile.observation.version != effective) {
+    state.profile.as_ref().is_some_and(|profile| profile.observation.version != effective)
+}
+
+fn discard_stale_profile(state: &mut State) -> bool {
+    if stale_profile(state) {
         state.profile = None;
         return true;
     }
     false
 }
 
-fn learn_profile(state: &mut State, headers: &HeaderMap, version: &str, source: &str) -> bool {
+/// The profile these headers teach, when they teach one that differs from the one kept.
+fn learned_profile(state: &State, headers: &HeaderMap, version: &str) -> Option<Vec<String>> {
     // Profiles describe exactly the release claimed. A newer version without a
     // valid complete profile discards the old profile and uses bundled defaults.
     if version != newest_in(state, CLAUDE_CODE, CC_VERSION.to_string())
         || !plausible(CLAUDE_CODE, CC_VERSION, version)
         || (headers.contains_key("x-stainless-runtime") && header(headers, "x-stainless-runtime") != Some("node"))
     {
-        return false;
+        return None;
     }
     let values: Option<Vec<String>> = PROFILE
         .iter()
         .map(|(name, _)| header(headers, name).filter(|v| valid_profile_value(name, v)).map(String::from))
         .collect();
-    let Some(values) = values else { return false };
+    let values = values?;
     if state.profile.as_ref().is_some_and(|profile| profile.observation.version == version && profile.values == values)
     {
-        return false;
+        return None;
     }
+    Some(values)
+}
+
+fn learn_profile(state: &mut State, headers: &HeaderMap, version: &str, source: &str) -> bool {
+    let Some(values) = learned_profile(state, headers, version) else { return false };
     state.profile =
         Some(Profile { observation: Observation { version: version.to_string(), source: source.to_string() }, values });
     true
@@ -618,6 +647,10 @@ mod tests {
         assert_eq!(version_of(&codex), Some((CODEX, "0.170.2".into())));
         assert!(is_codex(&codex));
         assert_eq!(native_codex_version(&codex).as_deref(), Some("0.170.2"));
+        let exec =
+            headers(&[("user-agent", "codex_exec/0.177.1 (Debian 13.0.0; x86_64) dumb"), ("originator", "codex_exec")]);
+        assert!(is_codex(&exec));
+        assert_eq!(native_codex_version(&exec).as_deref(), Some("0.177.1"));
         // A Codex-looking agent without Codex's originator is some other program.
         assert!(!is_codex(&headers(&[("user-agent", "codex_cli_rs/0.170.2")])));
         assert_eq!(version_of(&headers(&[("user-agent", "curl/8.9.0")])), None);
