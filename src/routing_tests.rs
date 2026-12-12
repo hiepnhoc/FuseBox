@@ -1094,11 +1094,14 @@ async fn a_dry_pool_advertises_only_short_waits_that_limits_impose() {
         }
         clear();
     }
-    // A sign-in or permission pause is never a wait, however short.
+    // A sign-in or permission pause is never a wait, however short. In HiBox it is not
+    // called a rate limit either: the client is told what it is.
     account.cool(None, soon(), "401: unauthorized");
     let (status, body, retry_after) = ask(&fixture, Some("task"), prompt()).await;
-    assert_eq!((status, retry_after), (429, None));
-    generic(&body);
+    assert_eq!((status, retry_after), (503, None));
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(message.contains("paused after a sign-in or permission failure, not a rate limit"), "{body}");
+    assert!(!message.contains("rate limited"), "{body}");
     clear();
     // A longer one has no header; OpenAI clients get a usage limit with its reset, others
     // the usual error.
@@ -1142,6 +1145,59 @@ async fn a_dry_pool_advertises_only_short_waits_that_limits_impose() {
     assert_eq!(status, 429);
     assert_eq!(body["error"]["code"], "rate_limit_exceeded", "the provider's own error: {body}");
     assert!(retry_after.is_some_and(|s| (19..=20).contains(&s)), "{retry_after:?}");
+}
+
+/// A model whose only accounts are held out or switched off is served here, just not now.
+/// The client is told so, with what the owner has to do; "no account serves it" is kept
+/// for a model no account has.
+#[tokio::test]
+async fn a_model_whose_accounts_are_held_or_off_is_not_reported_as_unknown() {
+    let fixture = Fixture::new(Routing::RoundRobin, false).await;
+    let mut cfg = fixture.cfg.clone();
+    cfg.codex_api_key.truncate(2);
+    fixture.app.set_config(cfg);
+    let accounts = fixture.app.pool.all();
+    let message = |body: &Value| body["error"]["message"].as_str().unwrap().to_string();
+
+    // A model nothing here serves is still unknown.
+    let mut unknown = prompt();
+    unknown["model"] = "no-such-model".into();
+    let (status, body, _) = ask(&fixture, None, unknown).await;
+    assert_eq!(status, 404, "{body}");
+    assert!(message(&body).contains("no available account serves model"), "{body}");
+
+    // Both switched off.
+    for account in &accounts {
+        account.state.lock().disabled = true;
+    }
+    for task in [Some("task"), None] {
+        let (status, body, retry_after) = ask(&fixture, task, prompt()).await;
+        assert_eq!((status, retry_after), (503, None), "{body}");
+        assert!(message(&body).contains("2 accounts for it are switched off"), "{body}");
+    }
+
+    // One held by its provider until the owner verifies it: that is what the client hears,
+    // without the provider's link, which belongs in the dashboard.
+    accounts[0].state.lock().disabled = false;
+    accounts[0].hold_for_google(crate::antigravity::Hold {
+        kind: crate::antigravity::HoldKind::Verify,
+        message: "Verify your account to continue.".into(),
+        link: Some("https://accounts.google.com/v3/signin/continue?plt=secret".into()),
+        link_text: Some("Verify your account".into()),
+        since: chrono::Utc::now(),
+        error_id: None,
+    });
+    let (status, body, retry_after) = ask(&fixture, Some("held"), prompt()).await;
+    assert_eq!((status, retry_after), (503, None), "{body}");
+    let text = message(&body);
+    assert!(text.contains("1 account for it waits on the owner"), "{body}");
+    assert!(text.contains("See Accounts in the dashboard"), "{body}");
+    assert!(!text.contains("accounts.google.com") && !text.contains("plt="), "{body}");
+
+    // Once it is back, requests are served again.
+    accounts[0].release_google_hold();
+    let (status, body, _) = ask(&fixture, Some("back"), prompt()).await;
+    assert_eq!(status, 200, "{body}");
 }
 
 /// The private keys an error reply carries for `server::reply` never show in a log.
@@ -1284,10 +1340,10 @@ async fn a_spent_claude_subscription_tells_claude_clients_which_limit_and_its_re
     assert_eq!((status, limit(&headers)), (429, told("seven_day", reset)));
     assert!(headers.get("retry-after").is_none());
     clear();
-    // A sign-in pause is no limit, whatever a usage reading says.
+    // A sign-in pause is no limit, whatever a usage reading says, and HiBox says so.
     account.cool(None, reset, "401: unauthorized");
     let (status, headers, _) = ask_claude(&fixture, model).await;
-    assert_eq!((status, limit(&headers)), (429, (None, None, None)));
+    assert_eq!((status, limit(&headers)), (503, (None, None, None)));
     clear();
 
     // A used-up window in a usage reading names the limit: the one that renews last.

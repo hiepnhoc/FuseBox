@@ -543,7 +543,10 @@ where
             }
         }
     }
-    let (s, b) = last.unwrap_or_else(|| fail(404, format!("no available account serves model `{model}`")));
+    let (s, b) = last.unwrap_or_else(|| match crate::proxy::out_of_rotation(app, &model, None) {
+        Some(reason) => fail(503, reason),
+        None => fail(404, format!("no available account serves model `{model}`")),
+    });
     tracker.finish(s, &Usage::default(), Some(error_message(&b.to_string())));
     Err((s, b))
 }

@@ -1208,6 +1208,46 @@ fn bench_stalled(
     }
 }
 
+/// Why a model that accounts here do serve has none to answer: they are held out until
+/// their owner acts (a sign-in that ran out, a provider asking to verify the account) or
+/// switched off. `None` when no account serves the model at all, which is the only case
+/// that should read as an unknown model.
+pub(crate) fn out_of_rotation(app: &App, model: &str, only: Option<&crate::accounts::Only>) -> Option<String> {
+    let (mut held, mut off) = (0usize, 0usize);
+    for a in app.pool.all() {
+        if app.pool.resolve_account(&a, model, only).is_none() {
+            continue;
+        }
+        // Before the state lock, which `held_out` takes too.
+        let is_held = a.held_out();
+        if a.state.lock().disabled {
+            off += 1;
+        } else if is_held {
+            held += 1;
+        }
+    }
+    let accounts = |n: usize| if n == 1 { "1 account".to_string() } else { format!("{n} accounts") };
+    if held > 0 {
+        Some(format!(
+            "no account can serve `{model}` right now: {} for it {} on the owner (a sign-in to renew, or the provider \
+             asking to verify the account). See Accounts in the dashboard.",
+            accounts(held),
+            if held == 1 { "waits" } else { "wait" }
+        ))
+    } else if off > 0 {
+        Some(format!(
+            "no account can serve `{model}` right now: {} for it {} switched off",
+            accounts(off),
+            if off == 1 { "is" } else { "are" }
+        ))
+    } else {
+        None
+    }
+}
+
+/// The message of the answer `Pick::Cooling` gives, which a sign-in pause shares.
+const COOLING_PREFIX: &str = "all accounts for ";
+
 /// The answer for a request left without an account. A 429 tells when the next account
 /// is back if a rate limit, spent quota or a quota check is all that keeps it away: within
 /// a minute as Retry-After; later with no such header, which clients would sleep through
@@ -1255,6 +1295,15 @@ fn no_account_left(
             } else {
                 (status, body)
             }
+        }
+        // A sign-in or permission pause. The accounts are not rate limited, and saying so
+        // sends the client waiting on a limit that isn't there; nor is there a wait to tell.
+        Some(Dry::Other) if error_message(&body.to_string()).starts_with(COOLING_PREFIX) => {
+            let message = format!(
+                "every account for {model} is paused after a sign-in or permission failure, not a rate limit. \
+                 See Accounts in the dashboard."
+            );
+            (503, formats::error_body(format, 503, &message))
         }
         _ => (status, body),
     }
@@ -2619,6 +2668,14 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 if residency.is_some() && status == 404 {
                     status = 400;
                     msg = "Requested Codex residency requires an available Codex subscription route".into();
+                }
+                // The model is served here, by accounts that are held out or switched off:
+                // "no account serves it" would read as a model that doesn't exist.
+                if status == 404
+                    && let Some(reason) = out_of_rotation(&app, &model, only.as_ref())
+                {
+                    status = 503;
+                    msg = reason;
                 }
                 // Judged by the accounts this request could reach, including those it tried.
                 let unreachable: Vec<_> = residency_excluded.iter().chain(&budget.skipped).cloned().collect();
