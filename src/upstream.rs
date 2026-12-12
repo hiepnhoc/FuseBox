@@ -1283,19 +1283,20 @@ fn compat(t: &Target, mut body: Value) -> Prepared {
     let (token, base, _, _) = creds(t.acct);
     let base = base.unwrap_or_else(|| OPENAI_API.into());
     body["model"] = t.model.into();
-    if !t.passthrough {
-        body["stream"] = true.into();
-        if t.cfg
+    let strict = !t.passthrough
+        && t.cfg
             .openai_compatibility
             .iter()
-            .any(|entry| t.acct.group.as_deref() == Some(entry.name.as_str()) && entry.strict_chat_template)
-        {
-            crate::formats::chat::normalize_strict_template(&mut body);
-        } else if !openai_host(&base) {
-            // A request translated from Codex carries `developer` messages, which servers
-            // other than OpenAI's refuse.
-            crate::formats::chat::developer_as_system(&mut body);
-        }
+            .any(|entry| t.acct.group.as_deref() == Some(entry.name.as_str()) && entry.strict_chat_template);
+    if !t.passthrough {
+        body["stream"] = true.into();
+    }
+    if strict {
+        crate::formats::chat::normalize_strict_template(&mut body);
+    } else if !openai_host(&base) {
+        // Servers other than OpenAI's refuse `developer` messages, whether the request was
+        // translated from Codex or a Chat client wrote the role itself.
+        crate::formats::chat::developer_as_system(&mut body);
     }
     let mut headers = vec![
         ("content-type".into(), "application/json".into()),
@@ -2626,11 +2627,9 @@ mod tests {
                             {"role":"user","content":"agents\n\nprompt"}
                         ])
                     );
-                } else if passthrough {
-                    assert_eq!(prepared.body["messages"], translated["messages"]);
                 } else {
                     // HiBox: a server other than OpenAI's gets `system` for `developer`,
-                    // with the messages otherwise as translated.
+                    // with the messages otherwise as translated or as the client sent them.
                     assert_eq!(
                         prepared.body["messages"],
                         json!([
@@ -2691,8 +2690,9 @@ mod tests {
         assert_eq!(first_role("http://localhost:11434/v1", false), "system");
         assert_eq!(first_role("https://api.openai.com/v1", false), "developer");
         assert_eq!(first_role("https://API.OpenAI.com/v1", false), "developer");
-        // A Chat client's own body is sent as it came.
-        assert_eq!(first_role("https://api.deepseek.com/v1", true), "developer");
+        // A Chat client's own `developer` message is refused there just the same.
+        assert_eq!(first_role("https://api.deepseek.com/v1", true), "system");
+        assert_eq!(first_role("https://api.openai.com/v1", true), "developer");
     }
 
     #[test]

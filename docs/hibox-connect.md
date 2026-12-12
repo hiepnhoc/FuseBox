@@ -61,9 +61,7 @@ openai-compatibility:
       - name: "deepseek-reasoner"
 ```
 
-A request translated for such a server (from Codex, Claude Code or a Gemini client) has its
-`developer` messages sent as `system`, since most of these servers refuse the newer role. A
-client that speaks Chat Completions itself is passed through as it wrote the request.
+Such servers get `developer` messages as `system`, since most of them refuse the newer role.
 
 When two providers have the same model, the vendor's own accounts answer first. To choose,
 prefix the model: `antigravity/claude-sonnet-5-5`, `kiro/claude-sonnet-5-5`.
