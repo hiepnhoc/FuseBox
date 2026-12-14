@@ -219,6 +219,20 @@ fn codex_template_from_routes(cfg: &crate::config::Config, public: &str, routes:
     Some(template)
 }
 
+/// What HiBox knows of a model a provider never lists for it: Kiro's context windows.
+fn built_in(
+    provider: Provider,
+    canonical: &str,
+) -> Option<(Arc<crate::discovery::Listed>, crate::discovery::Freshness)> {
+    if provider != Provider::Kiro {
+        return None;
+    }
+    let context_window = Some(crate::kiro::known_context_window(canonical)?);
+    let caps = Capabilities { context_window, ..Default::default() };
+    let listed = crate::discovery::Listed { id: canonical.to_string(), capabilities: caps, ..Default::default() };
+    Some((Arc::new(listed), (None, None)))
+}
+
 fn routes(app: &App, public: &str) -> Vec<RouteEntry> {
     let (only, model) = app.pool.route(public);
     let matched: Vec<(Arc<Account>, String)> = app
@@ -234,7 +248,13 @@ fn routes(app: &App, public: &str) -> Vec<RouteEntry> {
     if matched.is_empty() {
         return Vec::new();
     }
-    app.models.listed_batch(&matched)
+    let mut entries = app.models.listed_batch(&matched);
+    for ((provider, listed), (_, canonical)) in entries.iter_mut().zip(&matched) {
+        if listed.is_none() {
+            *listed = built_in(*provider, canonical);
+        }
+    }
+    entries
 }
 
 fn direct(app: &App, cfg: &crate::config::Config, public: &str) -> Capabilities {
@@ -292,10 +312,13 @@ impl CatalogSnapshot {
             .zip(&self.listed)
             .filter_map(|(a, models)| {
                 let canonical = app.pool.resolve_account(a, model, only)?;
-                let listed = models.as_ref().and_then(|(list, freshness)| {
-                    let found = list.iter().find(|m| m.id.eq_ignore_ascii_case(&canonical)).cloned()?;
-                    Some((found, *freshness))
-                });
+                let listed = models
+                    .as_ref()
+                    .and_then(|(list, freshness)| {
+                        let found = list.iter().find(|m| m.id.eq_ignore_ascii_case(&canonical)).cloned()?;
+                        Some((found, *freshness))
+                    })
+                    .or_else(|| built_in(a.provider, &canonical));
                 Some((a.provider, listed))
             })
             .collect()
@@ -351,6 +374,18 @@ mod tests {
     use super::*;
     use crate::discovery::Listed;
     use serde_json::json;
+
+    #[test]
+    fn kiro_models_carry_the_context_window_kiro_states() {
+        let caps = |p, m| built_in(p, m).map(|(l, _)| l.capabilities.context_window);
+        assert_eq!(caps(Provider::Kiro, "claude-opus-5.5"), Some(Some(1_000_000)));
+        assert_eq!(caps(Provider::Kiro, "glm-5"), Some(Some(200_000)));
+        // Kiro doesn't say, and other providers report their own.
+        assert_eq!(caps(Provider::Kiro, "auto"), None);
+        assert_eq!(caps(Provider::Codex, "gpt-6-sol"), None);
+        let routes = vec![(Provider::Kiro, built_in(Provider::Kiro, "claude-opus-5.5"))];
+        assert_eq!(combine_routes(&routes).context_window, Some(1_000_000));
+    }
 
     #[test]
     fn discovery_keeps_reported_limits_without_guessing_missing_capabilities() {
