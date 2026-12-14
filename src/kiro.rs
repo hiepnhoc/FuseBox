@@ -275,14 +275,31 @@ fn supports_effort(model_id: &str) -> Option<&'static str> {
 }
 
 fn context_window(model_id: &str) -> u64 {
-    let m = model_id.to_ascii_lowercase();
+    known_context_window(model_id).unwrap_or(200_000)
+}
+
+/// The context window Kiro gives a model (kiro.dev/docs/models/available-models), by
+/// Kiro's model id; None where Kiro doesn't say.
+pub fn known_context_window(model_id: &str) -> Option<u64> {
+    let m = model_id.trim().to_ascii_lowercase();
     if let Some(rest) = m.strip_prefix("claude-") {
         let v = rest.split('-').nth(1).unwrap_or_default();
         let (a, b) = v.split_once('.').unwrap_or((v, "0"));
         let (major, minor) = (a.parse::<u32>().unwrap_or(0), b.parse::<u32>().unwrap_or(0));
-        return if major >= 5 || (major == 4 && minor >= 6) { 1_000_000 } else { 200_000 };
+        return Some(if major >= 5 || (major == 4 && minor >= 6) { 1_000_000 } else { 200_000 });
     }
-    if m.starts_with("gpt-") { 1_000_000 } else { 200_000 }
+    let window = if m.starts_with("gpt-") || m.starts_with("kimi-k3") || m.contains("ergo") {
+        1_000_000
+    } else if m.starts_with("grok-") {
+        500_000
+    } else if m.starts_with("qwen3-coder-next") {
+        256_000
+    } else if m.starts_with("glm-5") {
+        200_000
+    } else {
+        return None;
+    };
+    Some(window)
 }
 
 // -------------------------------------------------------------------- request
@@ -1925,6 +1942,19 @@ mod tests {
         assert_eq!(arn_region(""), None);
         assert_eq!(data_plane("eu-central-1"), "https://q.eu-central-1.amazonaws.com");
         assert_eq!(oidc("eu-central-1"), "https://oidc.eu-central-1.amazonaws.com");
+    }
+
+    #[test]
+    fn kiro_states_some_context_windows_and_not_others() {
+        assert_eq!(known_context_window(&model_id("claude-opus-5-5")), Some(1_000_000));
+        assert_eq!(known_context_window("glm-5"), Some(200_000));
+        assert_eq!(known_context_window("qwen3-coder-next"), Some(256_000));
+        assert_eq!(known_context_window("grok-4.7"), Some(500_000));
+        assert_eq!(known_context_window("kimi-k3"), Some(1_000_000));
+        for unknown in ["auto", "deepseek-3.2", "minimax-m2.5"] {
+            assert_eq!(known_context_window(unknown), None, "{unknown}");
+            assert_eq!(context_window(unknown), 200_000, "usage estimates still need a size");
+        }
     }
 
     #[test]
