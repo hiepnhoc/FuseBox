@@ -1005,6 +1005,10 @@ impl Account {
             false
         } else if forced {
             aggregator || self.provider.family(model)
+        } else if self.provider == Provider::Codex && !self.discovered.read().is_empty() {
+            // A Codex account that reported its models serves those, plus the image
+            // models its list never names; OpenAI refuses the rest.
+            CODEX_IMAGE_MODELS.iter().any(|m| m.eq_ignore_ascii_case(model))
         } else {
             !self.lists_own_models() && self.provider.serves(model)
         };
@@ -3707,6 +3711,10 @@ oauth-model-alias:
         let names = acct.public_models();
         assert!(!names.iter().any(|m| m == "gpt-5.5"), "the account no longer offers it: {names:?}");
         assert!(!acct.lists("gpt-5.5") && acct.lists("gpt-6-sol"));
+        // Nor does it take the name: another provider (Kiro) may still serve it.
+        assert!(acct.resolve("gpt-5.5").is_none());
+        assert!(acct.resolve("gpt-6-sol").is_some() && acct.resolve("gpt-image-2").is_some());
+        assert!(acct.resolve_with("gpt-5.5", true).is_some(), "named with its provider, it still goes");
         // Its list never names the image models; they stay.
         assert!(names.iter().any(|m| m == "gpt-image-2"), "{names:?}");
     }
