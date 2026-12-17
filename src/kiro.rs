@@ -203,7 +203,7 @@ pub fn model_id(model: &str) -> String {
     let digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
     let mut out = match parts.as_slice() {
         ["claude", kind, major, minor, rest @ ..]
-            if ["opus", "sonnet", "haiku"].contains(kind) && digits(major) && digits(minor) =>
+            if !kind.is_empty() && kind.chars().all(|c| c.is_ascii_alphabetic()) && digits(major) && digits(minor) =>
         {
             // A date suffix (`claude-haiku-4-5-20251001`) names Anthropic's snapshot, not Kiro's.
             let rest: Vec<&str> = rest.iter().copied().filter(|r| !(r.len() == 8 && digits(r))).collect();
@@ -1650,6 +1650,9 @@ mod tests {
         assert_eq!(model_id("claude-sonnet-5"), "claude-sonnet-5");
         assert_eq!(model_id("claude-haiku-4-5-20251001"), "claude-haiku-4.5");
         assert_eq!(model_id("claude-opus-4-8-thinking"), "claude-opus-4.8-thinking");
+        // Every family Kiro lists goes back to Kiro's own name, not only Opus, Sonnet and Haiku.
+        assert_eq!(model_id("claude-fable-5-1"), "claude-fable-5.1");
+        assert_eq!(model_id(&public_name("claude-fable-5.2")), "claude-fable-5.2");
         assert_eq!(model_id("gpt-5-6-sol"), "gpt-5.6-sol");
         assert_eq!(model_id("gpt-5.6-terra"), "gpt-5.6-terra");
         assert_eq!(model_id("auto"), "auto");
