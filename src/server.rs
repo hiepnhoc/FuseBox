@@ -974,8 +974,18 @@ async fn gemini(
 
 /// Model ids clients can ask for: every account's, plus model groups (as `fusebox`'s).
 pub(crate) fn listed_models(app: &App) -> Vec<(String, &'static str)> {
+    with_groups(app, app.pool.models())
+}
+
+/// What `/v1/models` and the other model lists show clients: [`listed_models`] without
+/// models whose every account waits on its owner, since asking for those only fails.
+pub(crate) fn client_models(app: &App) -> Vec<(String, &'static str)> {
+    with_groups(app, app.pool.serving_models())
+}
+
+fn with_groups(app: &App, models: Vec<(String, crate::accounts::Provider)>) -> Vec<(String, &'static str)> {
     let mut list: Vec<(String, &'static str)> =
-        app.pool.models().into_iter().map(|(id, provider)| (id, provider.as_str())).collect();
+        models.into_iter().map(|(id, provider)| (id, provider.as_str())).collect();
     for name in app.cfg().model_groups.keys() {
         if !list.iter().any(|(id, _)| id == name) {
             list.push((name.clone(), "fusebox"));
@@ -995,7 +1005,7 @@ async fn models(
     }
     let created = app.started.timestamp();
     let cfg = app.cfg();
-    let data: Vec<Value> = listed_models(&app)
+    let data: Vec<Value> = client_models(&app)
         .into_iter()
         .filter(|(id, _)| auth.named(&cfg).is_none_or(|client| crate::policy::model_allowed(client, id)))
         .map(|(id, provider)| {
@@ -1024,7 +1034,7 @@ async fn models(
 
 async fn gemini_models(State(app): State<Arc<App>>, Extension(auth): Extension<ClientAuth>) -> Response {
     let cfg = app.cfg();
-    let models: Vec<Value> = listed_models(&app)
+    let models: Vec<Value> = client_models(&app)
         .into_iter()
         .filter(|(id, _)| auth.named(&cfg).is_none_or(|client| crate::policy::model_allowed(client, id)))
         .map(|(id, _)| {
@@ -1086,7 +1096,7 @@ fn codex_catalog(
     let requested_version = query.get("client_version").and_then(|s| version(s));
     let snapshot = crate::model_catalog::CatalogSnapshot::new(app);
     let mut seen_slugs = std::collections::HashSet::new();
-    let mut models: Vec<Value> = listed_models(app)
+    let mut models: Vec<Value> = client_models(app)
         .into_iter()
         .filter(|(id, _)| query.get("model").is_none_or(|selected| selected == id))
         .filter(|(id, _)| auth.named(&cfg).is_none_or(|client| crate::policy::model_allowed(client, id)))

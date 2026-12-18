@@ -1258,6 +1258,7 @@ async fn models(State(app): State<Arc<App>>) -> Json<Value> {
 pub fn model_list(app: &App) -> Value {
     let catalog = crate::model_catalog::CatalogSnapshot::new(app);
     let pool_models = app.pool.models();
+    let serving: std::collections::HashSet<String> = app.pool.serving_models().into_iter().map(|(m, _)| m).collect();
     let mut seen = std::collections::HashSet::with_capacity(pool_models.len());
     let mut models: Vec<Value> = Vec::with_capacity(pool_models.len() + catalog.cfg().model_groups.len());
     for (m, p) in pool_models {
@@ -1273,6 +1274,10 @@ pub fn model_list(app: &App) -> Value {
             Some(Only::Prefix(prefix)) => v["prefix"] = prefix.into(),
             _ if crate::discovery::added_in(app, catalog.cfg(), p, &base) => v["added"] = true.into(),
             _ => {}
+        }
+        // Clients aren't offered it: every account for it waits on its owner.
+        if !serving.contains(&m) {
+            v["serving"] = false.into();
         }
         seen.insert(m);
         models.push(v);
