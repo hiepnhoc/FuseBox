@@ -3689,10 +3689,11 @@ function routeStepText(step, a) {
 function modelsHTML() {
   const search = `<div class="searchbox"${mob() ? ' style="flex:none;height:44px;padding:0 12px"' : ' style="flex:0 1 280px"'}>${ICON.search}<label class="sr-only" for="model-filter">Find a model</label><input id="model-filter" type="text" placeholder="Find a model" value="${esc(S.modelFilter)}" autocomplete="off" spellcheck="false"${mob() ? ' style="font-size:14px"' : ''}>${S.modelFilter && !mob() ? '<button class="clear" type="button" data-act="clear-model-filter" aria-label="Clear">×</button>' : ''}</div>`;
   const play = `<button class="btn" type="button" data-act="open-play" aria-expanded="${!!S.play}">Try a model</button>`;
+  const refresh = listsModels() ? `<button class="btn" type="button" data-act="check-models" title="Ask Claude, Codex, Antigravity and Kiro accounts for their model lists now">${S.checkingModels ? 'Refreshing…' : 'Refresh model lists'}</button>` : '';
   const panels = `<div id="models-panel" style="display:contents">${modelsPanelHTML()}</div><div id="models-play" style="display:contents">${playHTML()}</div>`;
-  if (mob()) return `${search}<div id="models-head">${modelsHeadHTML()}</div>${panels}<div id="models-root" style="display:contents">${modelsBodyHTML()}</div><div id="models-groups" style="display:contents">${groupsCardHTML()}</div><div class="acct-actions">${play}</div>`;
+  if (mob()) return `${search}<div id="models-head">${modelsHeadHTML()}</div>${panels}<div id="models-root" style="display:contents">${modelsBodyHTML()}</div><div id="models-groups" style="display:contents">${groupsCardHTML()}</div><div class="acct-actions">${refresh}${play}</div>`;
   const add = `<button class="btn" type="button" id="add-model-btn" data-act="add-model" aria-expanded="${!!S.addModel}">Add model</button>`;
-  return `<div class="page-head"><div><h1 class="h-page">Models</h1><p class="meta" id="models-count">${modelsCountText()}</p></div><span class="grow"></span>${play}${add}${search}</div>
+  return `<div class="page-head"><div><h1 class="h-page">Models</h1><p class="meta" id="models-count">${modelsCountText()}</p></div><span class="grow"></span>${refresh}${play}${add}${search}</div>
     <div id="models-head">${modelsHeadHTML()}</div>${panels}<div id="models-root">${modelsBodyHTML()}</div><div id="models-groups">${groupsCardHTML()}</div>`;
 }
 
@@ -3745,14 +3746,12 @@ function addModelHTML() {
   if (!m) return mob() ? '<button class="btn" type="button" data-act="add-model">Add model</button>' : '';
   const provs = addModelProviders();
   const p = provs.includes(m.provider) ? m.provider : provs[0];
-  const lists = (S.accounts || []).some((a) => ['claude', 'codex'].includes(a.provider) && a.kind !== 'api-key');
   return `<form class="panel models-add" data-form="add-model" aria-label="Add a model">
     <h3>Add a model</h3>
     <p>For a model released after this version of Fusebox. It is listed and served right away, and taken off this list once Fusebox or the provider's own model list knows it.</p>
     ${provs.length ? `<div class="seg" role="group" aria-label="Provider">${provs.map((id) => `<button type="button" data-act="add-model-provider" data-id="${id}" aria-pressed="${p === id}">${logo(id, null, null, 14)}${esc(PROVIDER[id])}</button>`).join('')}</div>` : '<p class="msg err">Connect an account first.</p>'}
     <div class="grid"><label class="field wide"><span>Model id</span><input type="text" name="model" value="${esc(m.model || '')}" placeholder="${esc(MODEL_EXAMPLE[p] || '')}" autocomplete="off" spellcheck="false" required><small>Exactly as the provider writes it; clients ask for this name.</small></label></div>
-    <div class="actions"><button class="btn primary" type="submit"${provs.length ? '' : ' disabled'}>Add model</button><button class="btn ghost" type="button" data-act="close-add-model">Cancel</button>
-      ${lists ? '<span class="grow"></span><button class="btn" type="button" data-act="check-models">Check Claude and Codex for new models</button>' : ''}</div>
+    <div class="actions"><button class="btn primary" type="submit"${provs.length ? '' : ' disabled'}>Add model</button><button class="btn ghost" type="button" data-act="close-add-model">Cancel</button></div>
     <p class="msg${m.err ? ' err' : ''}" id="add-model-msg" aria-live="polite">${esc(m.msg || '')}</p>
   </form>`;
 }
@@ -3789,24 +3788,43 @@ async function submitAddModel(form) {
   }
 }
 
+// Accounts whose provider gives each account its own model list.
+function listsModels() {
+  return (S.accounts || []).some((a) => ['claude', 'codex', 'antigravity', 'kiro'].includes(a.provider) && a.kind !== 'api-key');
+}
+
 async function checkModels(btn) {
+  if (S.checkingModels) return;
+  S.checkingModels = true;
   btn.disabled = true;
-  btn.textContent = 'Checking…';
+  btn.textContent = 'Refreshing…';
   const m = S.addModel;
+  let msg; let bad = false;
   try {
     const r = await api('/models/check', { method: 'POST' });
-    let msg = r.new.length ? `New: ${r.new.join(', ')}.`
+    const parts = [];
+    if (r.new.length) parts.push(`New: ${r.new.join(', ')}.`);
+    if (r.gone?.length) parts.push(`No longer listed: ${r.gone.join(', ')}.`);
+    msg = parts.length ? parts.join(' ')
       : r.asked ? `Asked ${plural(r.asked, 'account')}; nothing new.` : 'Every account was checked in the last 10 minutes.';
     if (r.in_progress) {
       const pending = 'Some accounts are still being checked; results will appear automatically.';
-      msg = r.asked || r.new.length ? `${msg} ${pending}` : pending;
+      msg = r.asked || parts.length ? `${msg} ${pending}` : pending;
     }
-    if (m) Object.assign(m, { msg, err: false, model: $('#models-panel input[name="model"]')?.value || m.model });
     refreshAccounts();
   } catch (e) {
-    if (m) Object.assign(m, { msg: e.message, err: true });
+    msg = e.message;
+    bad = true;
   }
-  patchModelsPanel();
+  S.checkingModels = false;
+  btn.disabled = false;
+  btn.textContent = 'Refresh model lists';
+  if (m) {
+    Object.assign(m, { msg, err: bad, model: $('#models-panel input[name="model"]')?.value || m.model });
+    patchModelsPanel();
+  } else {
+    toast(msg);
+  }
 }
 
 async function removeModel(id, provider) {
@@ -3822,7 +3840,9 @@ async function removeModel(id, provider) {
 function modelsCountText() {
   if (!S.routes) return '';
   const accounts = new Set(Object.values(S.routes?.models || {}).flatMap((steps) => steps.map((s) => s.account)));
-  return `${plural(S.models.length, 'model id')} from ${plural(accounts.size, 'account')}. Clients ask for a model by name; Fusebox picks the account. Click an id to copy it, or with Try a model open, to try it.`;
+  const hidden = S.models.filter((m) => m.serving === false).length;
+  const note = hidden ? ` ${plural(hidden, 'id')} crossed out ${hidden === 1 ? 'is' : 'are'} not offered to clients: every account for ${hidden === 1 ? 'it' : 'them'} waits on you.` : '';
+  return `${plural(S.models.length, 'model id')} from ${plural(accounts.size, 'account')}. Clients ask for a model by name; Fusebox picks the account. Click an id to copy it, or with Try a model open, to try it.${note}`;
 }
 
 function modelsHeadHTML() {
@@ -3868,7 +3888,8 @@ function famView(f, fails, q) {
     const target = routeSteps(id).map((s) => s.upstream).find((u) => u && u.toLowerCase() !== base.toLowerCase() && !(f.key === 'kimi' && !f.compat));
     const only = prefix ? routeSteps(id).map((s) => accountById(s.account)).filter(Boolean) : [];
     const bad = (fails[id] || []).length >= 3;
-    return { id, prefix, added, provider, base, only, target, bad, match: !q || `${id} ${target || ''}`.toLowerCase().includes(q) };
+    const hidden = modelInfo(id).serving === false;
+    return { id, prefix, added, provider, base, only, target, bad, hidden, match: !q || `${id} ${target || ''}`.toLowerCase().includes(q) };
   }).filter((c) => c.match);
   let note = null;
   const worst = Object.entries(fails).filter(([m, l]) => f.ids.includes(m) && l.length >= 3).sort((x, y) => y[1].length - x[1].length)[0];
@@ -3879,7 +3900,9 @@ function famView(f, fails, q) {
   } else if (!usable && route.rows.length) {
     const signin = route.rows.map((r) => accountById(r.account)).find((a) => acctState(a).signin);
     const cooling = route.rows.filter((r) => r.state === 'cooling' && r.until).sort((x, y) => Date.parse(x.until) - Date.parse(y.until))[0];
+    const held = route.rows.map((r) => accountById(r.account)).find((a) => a?.google_hold);
     if (signin) note = { cls: 'err', text: 'Unavailable until the account signs in again.', act: 'Sign in', data: `data-act="signin-again" data-id="${esc(signin.id)}"` };
+    else if (held) note = { cls: 'err', text: `${holdTitle(held.google_hold)}, so clients aren't offered these models.`, act: 'View account', data: `data-act="open-acc" data-id="${esc(held.id)}"` };
     else if (cooling) note = { cls: 'warn', text: `Every account for these models is cooling down. Back at ${when(cooling.until)}.` };
     else note = { cls: '', text: 'Every account that serves these models is turned off.' };
   }
@@ -3893,9 +3916,10 @@ function famHTML(f, q) {
     c.target ? `${c.prefix ? c.base : c.id} is an alias for ${c.target}` : '',
     modelCapabilitiesText(modelInfo(c.id)),
     c.bad ? `${c.id} is failing` : '',
+    c.hidden ? 'Not offered to clients: every account for it waits on you (see Accounts)' : '',
     c.added ? 'You added this model; it goes once Fusebox knows it' : '',
   ].filter(Boolean).join('. ') || `Copy ${c.id}`;
-  const idChipHTML = (c) => `<button class="idchip${c.target ? ' alias' : ''}${c.added ? ' added' : ''}${c.bad ? ' bad' : ''}${f.off ? ' off' : ''}${q ? ' hit' : ''}" type="button" data-act="copy-model" data-id="${esc(c.id)}" title="${esc(chipTitle(c))}">${c.prefix ? `<span><span class="pfx">${esc(c.prefix)}/</span>${esc(c.base)}</span>` : esc(c.id)}${c.target ? `<span class="to">→ ${esc(c.target)}</span>` : ''}${c.prefix && c.only.length ? `<span class="to">only ${esc(onlyText(c))}</span>` : ''}${c.added ? '<span class="tag">added</span>' : ''}${c.bad ? '<span class="dot s6 err"></span>' : ''}</button>`;
+  const idChipHTML = (c) => `<button class="idchip${c.target ? ' alias' : ''}${c.added ? ' added' : ''}${c.bad ? ' bad' : ''}${f.off || c.hidden ? ' off' : ''}${q ? ' hit' : ''}" type="button" data-act="copy-model" data-id="${esc(c.id)}" title="${esc(chipTitle(c))}">${c.prefix ? `<span><span class="pfx">${esc(c.prefix)}/</span>${esc(c.base)}</span>` : esc(c.id)}${c.target ? `<span class="to">→ ${esc(c.target)}</span>` : ''}${c.prefix && c.only.length ? `<span class="to">only ${esc(onlyText(c))}</span>` : ''}${c.added ? '<span class="tag">added</span>' : ''}${c.bad ? '<span class="dot s6 err"></span>' : ''}</button>`;
   const chipHTML = (c) => (c.added ? `<span class="idchip-pair">${idChipHTML(c)}<button class="idchip-x" type="button" data-act="remove-model" data-id="${esc(c.id)}" data-provider="${esc(c.provider)}" aria-label="Remove ${esc(c.id)}" title="Remove ${esc(c.id)}">×</button></span>` : idChipHTML(c));
   // Families of a provider that takes added models end with a "+ Add" chip.
   const addChip = !q && !f.compat && addModelProviders().includes(f.logoKey[0]) ? `<button class="idchip add" type="button" data-act="add-model" data-provider="${f.logoKey[0]}" title="Add a ${esc(f.name)} model Fusebox doesn't list yet">+ Add</button>` : '';
