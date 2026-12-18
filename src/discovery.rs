@@ -588,19 +588,30 @@ pub struct CheckResult {
     /// Checks still running for eligible accounts when this response was built.
     pub in_progress: usize,
     pub new: Vec<String>,
+    /// Models no account lists any more, so clients are no longer offered them.
+    pub gone: Vec<String>,
 }
 
-/// Schedule eligible Claude/Codex checks, sharing four slots with the poller.
-/// Recently checked accounts are skipped; overlapping checks are reported separately.
+/// Schedule eligible Claude/Codex/Antigravity checks, sharing four slots with the poller,
+/// and read every Kiro account's list. Recently checked accounts are skipped; overlapping
+/// checks are reported separately.
 pub async fn check_now(app: &Arc<App>) -> CheckResult {
     let before: HashSet<String> = app.pool.models().into_iter().map(|(m, _)| m).collect();
-    let (asked, _) = refresh_accounts(app, true).await;
+    let kiro = stream::iter(app.pool.all().into_iter().filter(|a| a.provider == Provider::Kiro))
+        .map(|acct| async move { crate::kiro::refresh_models(app, &acct, true).await })
+        .buffer_unordered(REFRESH_CONCURRENCY)
+        .fold(0, |asked, result| async move { asked + usize::from(result.is_some()) });
+    let ((asked, _), kiro_asked) = tokio::join!(refresh_accounts(app, true), kiro);
     prune(app);
-    let new = app.pool.models().into_iter().map(|(m, _)| m).filter(|m| !before.contains(m)).collect();
+    let after: HashSet<String> = app.pool.models().into_iter().map(|(m, _)| m).collect();
+    let mut new: Vec<String> = after.difference(&before).cloned().collect();
+    let mut gone: Vec<String> = before.difference(&after).cloned().collect();
+    new.sort();
+    gone.sort();
     let accounts = app.pool.all();
     let refreshing = app.models.refreshing.lock();
     let in_progress = accounts.iter().filter(|a| eligible(a) && refreshing.contains(&a.id)).count();
-    CheckResult { asked, in_progress, new }
+    CheckResult { asked: asked + kiro_asked, in_progress, new, gone }
 }
 
 async fn fetch_claude(http: &reqwest::Client, token: &str) -> Result<Vec<Listed>> {
@@ -960,7 +971,7 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(2), router.clone().oneshot(request())).await.unwrap().unwrap();
         assert_eq!(response.status(), 200);
         let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
-        assert_eq!(body, json!({"asked":0,"in_progress":REFRESH_CONCURRENCY,"new":[]}));
+        assert_eq!(body, json!({"asked":0,"in_progress":REFRESH_CONCURRENCY,"new":[],"gone":[]}));
 
         for acct in &accounts[..REFRESH_CONCURRENCY] {
             assert!(app.models.record(acct, Utc::now(), Err(anyhow::anyhow!("finished"))).is_err());
@@ -970,7 +981,7 @@ mod tests {
         let response = tokio::time::timeout(Duration::from_secs(2), router.oneshot(request())).await.unwrap().unwrap();
         assert_eq!(response.status(), 200);
         let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
-        assert_eq!(body, json!({"asked":0,"in_progress":0,"new":[]}));
+        assert_eq!(body, json!({"asked":0,"in_progress":0,"new":[],"gone":[]}));
     }
 
     #[tokio::test]

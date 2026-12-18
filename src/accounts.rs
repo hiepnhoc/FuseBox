@@ -2408,10 +2408,23 @@ impl Pool {
 
     /// Public models served by at least one enabled account (prefixed ones as `prefix/model`).
     pub fn models(&self) -> Vec<(String, Provider)> {
+        self.models_of(false)
+    }
+
+    /// The models clients are offered: as [`Pool::models`], without accounts that wait on
+    /// their owner (a sign-in to renew, or the provider holding them out). A tool that picks
+    /// from `/v1/models` then never picks a model no account can serve until someone acts.
+    pub fn serving_models(&self) -> Vec<(String, Provider)> {
+        self.models_of(true)
+    }
+
+    fn models_of(&self, serving: bool) -> Vec<(String, Provider)> {
         let force = self.force_prefix.load(std::sync::atomic::Ordering::Relaxed);
         let mut seen = std::collections::BTreeMap::new();
         for a in self.accounts.read().iter() {
-            if a.state.lock().disabled {
+            // Two statements: `held_out` takes the state lock too.
+            let off = a.state.lock().disabled;
+            if off || (serving && a.held_out()) {
                 continue;
             }
             for m in a.public_models() {
@@ -3538,6 +3551,44 @@ mod tests {
         assert!(!Provider::Antigravity.first_party("claude-sonnet-4-6"));
         assert!(Provider::Antigravity.first_party("gemini-3.8-flash-high"));
         assert!(Provider::Kimi.serves("kimi-k3") && !Provider::Devin.first_party("kimi-k3"));
+    }
+
+    #[test]
+    fn clients_are_not_offered_models_whose_accounts_wait_on_their_owner() {
+        let dir = std::env::temp_dir().join(format!("fusebox-serving-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cred =
+            serde_json::json!({"type":"antigravity","access_token":"t","email":"a@example.invalid","project_id":"p"});
+        std::fs::write(dir.join("antigravity-a.json"), cred.to_string()).unwrap();
+        let cfg = Config {
+            auth_dir: dir.to_string_lossy().into(),
+            codex_api_key: vec![crate::config::KeyEntry { api_key: "codex".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let pool = Pool::default();
+        pool.reload(&cfg);
+        let _ = std::fs::remove_dir_all(&dir);
+        let names = |list: Vec<(String, Provider)>| list.into_iter().map(|(m, _)| m).collect::<Vec<_>>();
+        let only_antigravity = "claude-opus-5-5-high";
+        assert_eq!(names(pool.serving_models()), names(pool.models()), "nobody waits yet");
+        assert!(names(pool.serving_models()).iter().any(|m| m == only_antigravity));
+
+        let antigravity = pool.all().into_iter().find(|a| a.provider == Provider::Antigravity).unwrap();
+        antigravity.hold_for_google(crate::antigravity::Hold {
+            kind: crate::antigravity::HoldKind::Suspended,
+            message: "This service has been disabled in this account.".into(),
+            link: None,
+            link_text: None,
+            since: Utc::now(),
+            error_id: None,
+        });
+        let serving = names(pool.serving_models());
+        assert!(!serving.iter().any(|m| m == only_antigravity), "{serving:?}");
+        assert!(names(pool.models()).iter().any(|m| m == only_antigravity), "the dashboard still shows it");
+        assert!(serving.iter().any(|m| m.starts_with("gpt-")), "other accounts' models stay");
+
+        antigravity.release_google_hold();
+        assert!(names(pool.serving_models()).iter().any(|m| m == only_antigravity), "back once the owner acts");
     }
 
     #[test]

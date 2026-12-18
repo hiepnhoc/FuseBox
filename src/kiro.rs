@@ -1544,6 +1544,64 @@ pub fn limits(v: &Value) -> Vec<Limit> {
     out
 }
 
+/// Between two reads of one account's model list, so a model Kiro adds or switches off
+/// reaches `/v1/models` the same day.
+const LIST_EVERY: i64 = 6 * 3600;
+/// The least time between two reads, whatever asked for them.
+const LIST_GAP: i64 = 60;
+
+/// When each account last asked for its model list. Kept in memory only: after a restart
+/// every list is empty and read again.
+static LISTS_READ: std::sync::LazyLock<parking_lot::Mutex<HashMap<String, DateTime<Utc>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Whether an account's list is to be read now: it has none, it is `LIST_EVERY` old, or
+/// someone asked (`manual`); never within `LIST_GAP` of the last attempt.
+fn list_due(last: Option<DateTime<Utc>>, empty: bool, manual: bool, now: DateTime<Utc>) -> bool {
+    let Some(last) = last else { return true };
+    let age = (now - last).num_seconds();
+    age >= LIST_GAP && (empty || manual || age >= LIST_EVERY)
+}
+
+/// Reads a signed-in Kiro account's model list when it is due (see [`list_due`]).
+/// `None` when it wasn't asked; otherwise whether the list changed.
+pub async fn refresh_models(app: &App, acct: &Arc<crate::accounts::Account>, manual: bool) -> Option<bool> {
+    if acct.provider != crate::accounts::Provider::Kiro || !acct.is_oauth() || acct.state.lock().disabled {
+        return None;
+    }
+    let now = Utc::now();
+    {
+        let mut read = LISTS_READ.lock();
+        if !list_due(read.get(&acct.id).copied(), acct.discovered.read().is_empty(), manual, now) {
+            return None;
+        }
+        read.insert(acct.id.clone(), now);
+    }
+    if let Err(e) = crate::oauth::ensure_fresh(app, acct, chrono::Duration::minutes(5), false).await {
+        tracing::debug!(account = %acct.label, "kiro model list skipped: {e:#}");
+        return Some(false);
+    }
+    let (token, profile, region, machine) = account_creds(acct)?;
+    let http = app.http.control(acct.proxy_url.as_deref());
+    match fetch_models(&http, &token, profile.as_deref(), &region, &machine).await {
+        // An empty answer keeps the list it has: a profile without models serves nothing anyway.
+        Ok(models) if !models.is_empty() => {
+            let mut discovered = acct.discovered.write();
+            let changed = *discovered != models;
+            if changed {
+                tracing::info!(account = %acct.label, "kiro model list updated");
+                *discovered = models;
+            }
+            Some(changed)
+        }
+        Ok(_) => Some(false),
+        Err(e) => {
+            tracing::debug!(account = %acct.label, "kiro model list failed: {e:#}");
+            Some(false)
+        }
+    }
+}
+
 /// `ListAvailableModels`, as Fusebox names them.
 pub async fn fetch_models(
     http: &reqwest::Client,
@@ -1588,6 +1646,18 @@ pub fn account_creds(acct: &crate::accounts::Account) -> Option<(String, Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_lists_are_read_again_every_few_hours_and_when_asked() {
+        let now = Utc::now();
+        let ago = |s: i64| Some(now - chrono::Duration::seconds(s));
+        assert!(list_due(None, false, false, now), "never read");
+        assert!(!list_due(ago(30), true, true, now), "not twice within a minute, whatever asks");
+        assert!(list_due(ago(LIST_GAP), true, false, now), "an empty list is retried each poll");
+        assert!(!list_due(ago(3600), false, false, now), "a list an hour old is kept");
+        assert!(list_due(ago(3600), false, true, now), "unless someone asks");
+        assert!(list_due(ago(LIST_EVERY), false, false, now), "and is read again after six hours");
+    }
 
     #[test]
     fn the_ide_release_comes_from_the_manifest_and_falls_back_when_it_is_odd() {

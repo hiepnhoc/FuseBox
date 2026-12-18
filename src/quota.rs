@@ -1087,25 +1087,12 @@ async fn poll_account(app: &Arc<App>, acct: Arc<Account>) -> bool {
             Err(e) => tracing::debug!(account = %acct.label, "antigravity setup failed: {e:#}"),
         }
     }
-    // Kiro accounts learn their profile's models once, then follow their monthly credits.
+    // Kiro accounts read their profile's models every few hours and follow their monthly credits.
     if acct.provider == Provider::Kiro {
         if !acct.is_oauth() || acct.state.lock().disabled {
             return changed;
         }
-        if acct.discovered.read().is_empty()
-            && crate::oauth::ensure_fresh(app, &acct, chrono::Duration::minutes(5), false).await.is_ok()
-            && let Some((token, profile, region, machine)) = crate::kiro::account_creds(&acct)
-        {
-            let http = app.http.control(acct.proxy_url.as_deref());
-            match crate::kiro::fetch_models(&http, &token, profile.as_deref(), &region, &machine).await {
-                Ok(models) if !models.is_empty() => {
-                    *acct.discovered.write() = models;
-                    changed = true;
-                }
-                Ok(_) => {}
-                Err(e) => tracing::debug!(account = %acct.label, "kiro model list failed: {e:#}"),
-            }
-        }
+        changed |= crate::kiro::refresh_models(app, &acct, false).await.unwrap_or(false);
         return changed | poll_usage(app, &acct).await;
     }
     if !matches!(acct.provider, Provider::Claude | Provider::Codex | Provider::Antigravity | Provider::Meta)
