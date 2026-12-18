@@ -75,6 +75,14 @@ curl <host>/v1/models -H "authorization: Bearer <key>"
 The **Models** page shows the same list by provider, with context size and what each model
 takes in and gives out. `hibox_models` over MCP adds whether a model can be served right now.
 
+The list holds only models some account can serve: when every account for a model waits on
+you (a sign-in to renew, or the provider holding the account out), the model leaves
+`/v1/models` and is crossed out on the Models page until you deal with the account. A tool
+that reads the list then never picks a name that can only fail. **Refresh model lists** on
+the Models page asks Claude, Codex, Antigravity and Kiro accounts for their lists now; they
+also do so by themselves every 6 hours. Tools that cache the list (Cline, Roo, OpenCode,
+Continue) need their own refresh button pressed afterwards.
+
 One name for several models, each taking over when the one before it is out:
 
 ```yaml
