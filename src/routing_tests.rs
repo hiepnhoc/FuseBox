@@ -3972,6 +3972,41 @@ async fn model_groups_keep_a_requests_refusals() {
 
 /// The same refusal inside a successful stream is answered at once too.
 #[tokio::test]
+async fn policy_refusals_inside_a_stream_keep_their_code_and_try_no_other_account() {
+    for code in ["cyber_policy", "bio_policy"] {
+        for bare in [false, true] {
+            let fixture = Fixture::new(Routing::FillFirst, false).await;
+            let (provider, calls) = scripted(move |_| {
+                let error = json!({"code":code,"message":"flagged"});
+                let event = if bare {
+                    json!({"type":"error","error":error})
+                } else {
+                    json!({"type":"response.failed","response":{"error":error}})
+                };
+                ([("content-type", "text/event-stream")], format!("data: {event}\n\n")).into_response()
+            })
+            .await;
+            codex_keys_at(&fixture, &provider, 2);
+            let mut body = prompt();
+            body["stream"] = true.into();
+            let response = reqwest::Client::new()
+                .post(format!("{}/v1/responses", fixture.proxy.url))
+                .bearer_auth("client-one")
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            let text = response.text().await.unwrap();
+            assert!(text.contains(&format!("\"code\":\"{code}\"")), "{text}");
+            assert_eq!(calls.lock().len(), 1, "the refused request is not sent again");
+            for account in fixture.app.pool.all() {
+                assert_eq!(account.snapshot()["cooldowns"], json!({}));
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn codex_response_protection_refusals_inside_a_stream_are_answered_at_once() {
     let fixture = Fixture::new(Routing::FillFirst, false).await;
     let (provider, calls) = scripted(|_| {

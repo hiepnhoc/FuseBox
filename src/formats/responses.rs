@@ -535,6 +535,8 @@ fn status_of_code(code: &str) -> u16 {
         | "quota_exhausted"
         | "turn_rate_limit_exceeded" => 429,
         "invalid_prompt" | "invalid_request_error" | "context_length_exceeded" => 400,
+        // OpenAI refused the content: another account must not be sent the same request.
+        "cyber_policy" | "bio_policy" => 400,
         "server_is_overloaded" | "slow_down" => 503,
         _ => 500,
     }
