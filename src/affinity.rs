@@ -20,6 +20,8 @@ mod persistence;
 use persistence::Persistence;
 
 const MAX_SESSIONS: usize = 10_000;
+/// The most Responses history kept, on a machine with memory to spare. A smaller
+/// machine keeps less: see [`history_budget`].
 const MAX_HISTORY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_RESPONSES: usize = 1_000;
@@ -30,6 +32,49 @@ const LOAD_IDLE_SECONDS: i64 = 5 * 60;
 const ONGOING_IDLE_SECONDS: i64 = 30 * 60;
 /// Session source for a client that sent no session id: the conversation's first user message.
 pub const INFERRED_SOURCE: &str = "conversation_start";
+
+/// How much Responses history a machine with `memory` bytes keeps: a sixteenth of
+/// it, never less than one response may take and never more than 64 MiB. Coding
+/// agents send inputs of a megabyte a turn, so the full 64 MiB fills in minutes and
+/// stays for a day; on a 256 MB machine that left no room for anything else.
+fn history_budget_for(memory: Option<u64>) -> usize {
+    memory.map_or(MAX_HISTORY_BYTES, |bytes| {
+        usize::try_from(bytes / 16).unwrap_or(MAX_HISTORY_BYTES).clamp(MAX_RESPONSE_BYTES, MAX_HISTORY_BYTES)
+    })
+}
+
+/// The history budget of this machine, read once.
+fn history_budget() -> usize {
+    static BUDGET: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| history_budget_for(machine_memory()));
+    *BUDGET
+}
+
+/// The memory this process may use: the machine's, or its container's limit when
+/// that is smaller. `None` where it isn't known, which keeps the full budget.
+fn machine_memory() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let total = std::fs::read_to_string("/proc/meminfo").ok().and_then(|text| meminfo_total(&text));
+        let limit = ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"]
+            .iter()
+            .find_map(|path| std::fs::read_to_string(path).ok()?.trim().parse::<u64>().ok());
+        match (total, limit) {
+            (Some(total), Some(limit)) => Some(total.min(limit)),
+            (total, limit) => total.or(limit),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// `MemTotal` of `/proc/meminfo`, in bytes.
+#[cfg(any(target_os = "linux", test))]
+fn meminfo_total(text: &str) -> Option<u64> {
+    let kib = text.lines().find_map(|line| line.strip_prefix("MemTotal:"))?.split_whitespace().next()?;
+    kib.parse::<u64>().ok()?.checked_mul(1024)
+}
 
 fn digest(parts: &[&str]) -> String {
     let mut h = Sha256::new();
@@ -1181,6 +1226,12 @@ impl Sessions {
     }
 
     fn remember_history(&self, headers: &HeaderMap, session: &str, id: &str, input: History) {
+        self.remember_history_within(headers, session, id, input, history_budget());
+    }
+
+    /// Stores a response's history, forgetting the longest-unused ones until all of
+    /// them fit in `budget` bytes.
+    fn remember_history_within(&self, headers: &HeaderMap, session: &str, id: &str, input: History, budget: usize) {
         let bytes = input.bytes;
         if bytes > MAX_RESPONSE_BYTES {
             return;
@@ -1190,7 +1241,7 @@ impl Sessions {
         if let Some(old) = registry.responses.remove(&key) {
             registry.history_bytes -= old.bytes;
         }
-        while registry.responses.len() >= MAX_RESPONSES || registry.history_bytes + bytes > MAX_HISTORY_BYTES {
+        while registry.responses.len() >= MAX_RESPONSES || registry.history_bytes + bytes > budget {
             let Some(oldest) = registry.responses.iter().min_by_key(|(_, c)| c.last_seen).map(|(k, _)| k.clone())
             else {
                 break;
@@ -2112,6 +2163,42 @@ mod tests {
         sessions.remember(&HeaderMap::new(), "session", &json!({"id":"large", "output":[]}), large);
         assert!(sessions.previous(&HeaderMap::new(), "large", None).is_none());
         assert_eq!(sessions.registry.lock().history_bytes, 0);
+    }
+
+    #[test]
+    fn history_budget_follows_the_machines_memory() {
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(history_budget_for(None), MAX_HISTORY_BYTES, "unknown memory keeps the full budget");
+        assert_eq!(history_budget_for(Some(4096 * MIB)), MAX_HISTORY_BYTES);
+        assert_eq!(history_budget_for(Some(1024 * MIB)), MAX_HISTORY_BYTES);
+        assert_eq!(history_budget_for(Some(512 * MIB)), 32 * MIB as usize);
+        // Fly's 256MB machine reports about 210 MiB.
+        assert_eq!(history_budget_for(Some(210 * MIB)), (210 * MIB / 16) as usize);
+        assert_eq!(history_budget_for(Some(64 * MIB)), MAX_RESPONSE_BYTES, "one full response always fits");
+        assert_eq!(history_budget_for(Some(0)), MAX_RESPONSE_BYTES);
+        assert_eq!(meminfo_total("MemTotal:         215040 kB\nMemFree:           89000 kB\n"), Some(215_040 * 1024));
+        assert_eq!(meminfo_total("MemFree: 1 kB\n"), None);
+    }
+
+    #[test]
+    fn history_over_the_budget_forgets_the_longest_unused_responses() {
+        let sessions = Sessions::memory();
+        let headers = HeaderMap::new();
+        let turn = |text: &str| History::from(vec![json!({"text": text.repeat(100)})]);
+        let size = turn("a").bytes;
+        let budget = size * 2 + 1;
+        for (age, id) in ["first", "second", "third"].into_iter().enumerate() {
+            sessions.remember_history_within(&headers, "session", id, turn("a"), budget);
+            sessions.registry.lock().responses.values_mut().for_each(|c| c.last_seen -= 10 - age as i64);
+        }
+        assert!(sessions.previous(&headers, "first", None).is_none(), "the oldest made room");
+        assert!(sessions.previous(&headers, "second", None).is_some());
+        assert!(sessions.previous(&headers, "third", None).is_some());
+        assert_eq!(sessions.registry.lock().history_bytes, size * 2);
+        // One response larger than the whole budget is still kept, alone.
+        sessions.remember_history_within(&headers, "session", "big", turn("a"), size - 1);
+        assert_eq!(sessions.registry.lock().responses.len(), 1);
+        assert!(sessions.previous(&headers, "big", None).is_some());
     }
 
     #[test]
