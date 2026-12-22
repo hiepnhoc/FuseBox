@@ -10,7 +10,7 @@ database usage nằm trên một volume nên redeploy không mất.
 | `deploy.sh` | Tạo app, volume, sinh key, deploy. Chạy lại là update. |
 | `Dockerfile` | Lấy binary từ release của `hiepnhoc/FuseBox`, kiểm SHA256. |
 | `entrypoint.sh` | Lần boot đầu ghi `config.yaml` từ secrets; các lần sau giữ nguyên. |
-| `fly.toml` | Một máy `shared-cpu-1x` 256MB, volume `/data`, health check `/healthz`. |
+| `fly.toml` | Một máy `shared-cpu-1x` 256MB với 512MB swap, volume `/data`, health check `/healthz`. |
 
 ## Chi phí
 
