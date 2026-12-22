@@ -7,6 +7,12 @@
 
 primary_region = "sin"
 
+# Swap on the machine's own disk, at no extra charge. Without it a full 256MB
+# leaves the machine re-reading its own program from disk: on 2026-12-22 it
+# answered nothing for four hours and never restarted. A top-level setting:
+# Fly ignores it under [[vm]].
+swap_size_mb = 512
+
 [build]
   dockerfile = "Dockerfile"
 
@@ -43,7 +49,3 @@ primary_region = "sin"
 [[vm]]
   size = "shared-cpu-1x"
   memory = "256mb"
-  # Swap on the machine's own disk, at no extra charge. Without it a full 256MB
-  # leaves the machine re-reading its own program from disk: on 2026-12-22 it
-  # answered nothing for four hours and never restarted.
-  swap_size_mb = 512
