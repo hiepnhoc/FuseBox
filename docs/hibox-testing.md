@@ -4,6 +4,11 @@ HiBox is this fork of Fusebox. `docs/testing-procedure.md` describes how upstrea
 its own machines; this page is what the fork adds, and how to run everything on a Windows
 or macOS machine of your own.
 
+GitHub's CI workflow runs on every push to `kiro` (Linux, macOS and Windows, about 15
+minutes). The fork has no `fast-test` machines, so that run is the check that counts; the
+repository variable `BEAST_RUNNERS` is `off` there, which keeps the Linux job on GitHub's own
+runners. Look at it with `gh run list -R hiepnhoc/FuseBox --workflow ci.yml`.
+
 ## Run the tests
 
 | What | Command | About |

@@ -8,7 +8,11 @@ name: CI
 # - on pull requests;
 # - by hand, for a change that Windows or macOS may take differently:
 #   gh workflow run ci.yml --ref <branch>
+# - in the HiBox fork, on every push to kiro: the fork has no fast-test machines, so this
+#   is its only test run. The fork sets the BEAST_RUNNERS variable to "off".
 on:
+  push:
+    branches: [kiro]
   pull_request:
   workflow_dispatch:
   workflow_call:
