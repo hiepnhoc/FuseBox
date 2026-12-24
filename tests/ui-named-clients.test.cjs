@@ -581,3 +581,42 @@ test('review sheet hides diff content in privacy mode when opting into codex-usa
   assert.ok(html.includes('Hidden while emails and keys are hidden.'));
   assert.ok(!html.includes(whombat.key) && !html.includes(whombat.label));
 });
+
+test('each line of a limits list shows its use; spent is red with its reset, near is amber', () => {
+  const bao = {
+    ...laptop,
+    limits: [{ usd: 2, every: '5h' }, { usd: 20, every: 'week' }, { tokens: 5000000, every: 'day' }, { usd: 5, every: 'day', models: ['claude-opus-*'] }],
+    'max-parallel': 2,
+    boost: { usd: 10, until: '2026-12-31' },
+  };
+  const windows = [
+    { unit: 'usd', every: '5h', limit: 2, used: 2.31, percent: 115, reached: true, warn: 80, resets_at: '2026-12-24T08:30:00Z' },
+    { unit: 'usd', every: 'week', limit: 30, used: 12.5, percent: 41, reached: false, boost: 10, unpriced: 2, resets_at: '2026-12-27T17:00:00Z' },
+    { unit: 'tokens', every: 'day', limit: 5000000, used: 4200000, percent: 84, reached: false, warn: 80, resets_at: '2026-12-24T17:00:00Z' },
+    { unit: 'usd', every: 'day', models: ['claude-opus-*'], limit: 5, used: 0, percent: 0, reached: false, resets_at: '2026-12-24T17:00:00Z' },
+  ];
+  const usage = (state) => ({ limits: { strict: false, windows: state }, clients: {}, windows: { laptop: windows, 'whombat-cybex': [{ unit: 'requests', every: '1h', limit: 100, used: 3, percent: 3, reached: false, default: true }] }, running: { laptop: 1 } });
+  let page = clients({ 'named-clients': [bao, whombat] }, { usage: usage('ready') });
+  const seen = page.visible();
+  assert.ok(seen.includes('$2.31 of $2.00 in 5 hours (spent, resets '), seen);
+  assert.ok(seen.includes('$12.50 of $30.00 this week (boosted by $10.00, 2 requests without a price)'), seen);
+  assert.ok(seen.includes('4200000 of 5000000 tokens today'), seen);
+  assert.ok(seen.includes('$0.00 of $5.00 today on claude-opus-*'), seen);
+  assert.ok(seen.includes('3 of 100 requests in 1 hour (default)'), seen);
+  assert.ok(seen.includes('1 of 2 at once'), seen);
+  const html = page.html();
+  assert.equal(html.match(/named-window err/g).length, 1);
+  assert.equal(html.match(/named-window warn/g).length, 1);
+
+  // While the use can't be read the figures would mislead: say why instead.
+  page = clients({ 'named-clients': [bao] }, { usage: usage('refreshing') });
+  assert.ok(page.visible().includes('4 limits not checked: usage totals are refreshing'), page.visible());
+  assert.ok(!page.visible().includes('in 5 hours'));
+
+  // A client without a list has no such line, and an older server sends none.
+  page = clients({ 'named-clients': [laptop] }, { usage: { clients: {} } });
+  assert.ok(!page.html().includes('named-windows'));
+
+  // Saving the older limits keeps the list, the cap and the boost.
+  assert.deepEqual(JSON.parse(JSON.stringify(page.run(`configClone(${JSON.stringify(bao)})`))), bao);
+});

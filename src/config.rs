@@ -346,6 +346,17 @@ pub struct ClientLimits {
     /// repaired. Off, such requests count as nothing and the key stays open.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub strict: bool,
+    /// The `limits` and `max-parallel` of a named client that names none of its own.
+    #[serde(skip_serializing_if = "crate::policy::limits::Defaults::is_empty")]
+    pub defaults: crate::policy::limits::Defaults,
+    /// Percentages of a `limits` line past which its use is marked and logged (`[50, 80]`).
+    /// Unset: 80.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warn_at: Vec<u8>,
+    /// What a USD line of `limits` counts for a request without a price: this many
+    /// dollars for a million of its tokens. Unset: such a request counts as nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unpriced_usd_per_million: Option<f64>,
 }
 
 impl ClientLimits {
@@ -393,6 +404,16 @@ pub struct NamedClient {
     /// The last day the key works (`2026-12-31`), in the server's time zone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires: Option<chrono::NaiveDate>,
+    /// Limits that all apply at once, each over its own window (`{ usd: 2, every: 5h }`).
+    /// Unset: `client-limits.defaults` apply; an empty list: none do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<Vec<crate::policy::limits::Limit>>,
+    /// Requests of this client that may run at once. Unset: the default; 0: no cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_parallel: Option<u32>,
+    /// More of a unit until a day: `{ usd: 10, until: 2026-12-31 }`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boost: Option<crate::policy::limits::Boost>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -744,17 +765,31 @@ named-clients: []
 #    key: choose-a-distinct-random-key
 #    models: [claude-*, gpt-*]           # optional limits, each on its own
 #    requests-per-minute: 60
-
-# Rules all named clients' limits share.
-# client-limits:
-#   timezone: Asia/Ho_Chi_Minh   # where a day and a month start; unset = this machine's zone
-#   strict: false                # true: a request without a price or token count closes a budget key
-# allow-query-key: true          # false: refuse client keys in the URL (?key=); headers only
 #    tokens-per-day: 5000000             # input + output; cache reads don't count
 #    usd-per-month: 100                  # estimated at API list prices
 #    codex-usage: true                   # opt in to GET /v1/usage/me for Codex /status
 #    expires: 2026-12-31
 #    addresses: [10.10.0.0/24]           # only from these addresses or ranges
+#    limits:                             # all apply at once; 5h rolls, day/week/month follow the calendar
+#      - { usd: 2, every: 5h }
+#      - { usd: 20, every: week }
+#      - { tokens: 5000000, every: day }
+#      - { requests: 500, every: day }
+#      - { usd: 5, every: day, models: [claude-opus-*] }
+#    max-parallel: 2                     # requests running at once
+#    boost: { usd: 10, until: 2026-12-31 }   # on top of the longest usd limit, through that day
+
+# Rules all named clients' limits share.
+# client-limits:
+#   timezone: Asia/Ho_Chi_Minh   # where a day, week and month start; unset = this machine's zone
+#   strict: false                # true: a request without a price or token count closes a budget key
+#   defaults:                    # for a client that names no limits (limits: [] opts it out)
+#     limits:
+#       - { usd: 20, every: week }
+#     max-parallel: 4
+#   warn-at: [50, 80]            # mark and log a limit past these percentages
+#   unpriced-usd-per-million: 5  # what a usd limit counts for a request without a price
+# allow-query-key: true          # false: refuse client keys in the URL (?key=); headers only
 
 # API keys (optional). Accounts (Claude, Codex, Antigravity, Kimi, xAI, Meta, Devin, Vertex)
 # are added with `fusebox login <provider>` or from the dashboard.
@@ -1012,6 +1047,16 @@ impl Config {
                 "client-limits: \"{zone}\" is not an IANA time zone (Asia/Ho_Chi_Minh, Europe/Amsterdam, UTC)"
             );
         }
+        crate::policy::limits::validate(&cfg.client_limits.defaults.limits, None)
+            .map_err(|e| anyhow::anyhow!("client-limits: defaults: {e}"))?;
+        anyhow::ensure!(
+            cfg.client_limits.warn_at.iter().all(|mark| (1..=99).contains(mark)),
+            "client-limits: warn-at takes percentages from 1 to 99"
+        );
+        anyhow::ensure!(
+            cfg.client_limits.unpriced_usd_per_million.is_none_or(|usd| usd.is_finite() && usd > 0.0),
+            "client-limits: unpriced-usd-per-million must be more than 0"
+        );
         let mut ids = std::collections::HashSet::new();
         for client in &cfg.named_clients {
             let id = &client.id;
@@ -1044,6 +1089,8 @@ impl Config {
                 client.usd_per_month.is_none_or(|usd| usd.is_finite() && usd > 0.0),
                 "named-clients: {id}: usd-per-month must be more than 0"
             );
+            crate::policy::limits::validate(client.limits.as_deref().unwrap_or_default(), client.boost.as_ref())
+                .map_err(|e| anyhow::anyhow!("named-clients: {id}: {e}"))?;
         }
         let proxies = std::iter::once(("proxy-url", Some(cfg.proxy_url.as_str())))
             .chain(

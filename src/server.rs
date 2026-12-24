@@ -242,24 +242,15 @@ async fn client_auth(State(app): State<Arc<App>>, mut req: Request, next: Next) 
                 {
                     address_refused(&app, client, source);
                 }
-                let format = format_for_path(req.uri().path());
-                let status = StatusCode::from_u16(denied.status).unwrap_or(StatusCode::FORBIDDEN);
-                let body = match denied.resets_at {
-                    Some(at) => crate::policy::budget_body(format, &denied.message, at),
-                    None => formats::error_body(format, denied.status, &denied.message),
-                };
-                let mut resp = (status, axum::Json(body)).into_response();
-                if let Some(wait) = denied.retry_after {
-                    resp.headers_mut().insert(header::RETRY_AFTER, wait.into());
-                }
-                // A spent budget is no rate limit: trying again gets the same answer until it
-                // resets, and the SDKs of both OpenAI and Anthropic heed this header.
-                if denied.resets_at.is_some() {
-                    resp.headers_mut().insert("x-should-retry", HeaderValue::from_static("false"));
-                }
-                return resp;
+                return denied_response(format_for_path(req.uri().path()), &denied);
             }
         }
+        // A WebSocket stays open across turns; `max-parallel` is about requests.
+        let slot = match named.filter(|_| !websocket).map(|client| app.clients.enter(client)) {
+            Some(Err(denied)) => return denied_response(format_for_path(req.uri().path()), &denied),
+            Some(Ok(slot)) => slot,
+            None => None,
+        };
         // Never trust an incoming internal scope header. Query-string credentials
         // and header credentials get the same namespace without forwarding keys.
         let scope = crate::affinity::scope_for_key(provided.as_deref());
@@ -289,11 +280,45 @@ async fn client_auth(State(app): State<Arc<App>>, mut req: Request, next: Next) 
             None => ClientAuth::Shared(provided.unwrap()),
         };
         req.extensions_mut().insert(auth);
-        return next.run(req).await;
+        return hold(next.run(req).await, slot);
     }
     let format = format_for_path(req.uri().path());
     (StatusCode::UNAUTHORIZED, axum::Json(formats::error_body(format, 401, "invalid or missing API key")))
         .into_response()
+}
+
+/// A named client's limits refusing a request, in the dialect of the path it came on.
+fn denied_response(format: Format, denied: &crate::policy::Denied) -> Response {
+    let status = StatusCode::from_u16(denied.status).unwrap_or(StatusCode::FORBIDDEN);
+    let body = match denied.resets_at {
+        Some(at) => crate::policy::budget_body(format, &denied.message, at),
+        None => formats::error_body(format, denied.status, &denied.message),
+    };
+    let mut resp = (status, axum::Json(body)).into_response();
+    if let Some(wait) = denied.retry_after {
+        resp.headers_mut().insert(header::RETRY_AFTER, wait.into());
+    }
+    // A spent budget is no rate limit: trying again gets the same answer until it
+    // resets, and the SDKs of both OpenAI and Anthropic heed this header.
+    if denied.resets_at.is_some() {
+        resp.headers_mut().insert("x-should-retry", HeaderValue::from_static("false"));
+    }
+    resp
+}
+
+/// Keeps a client's place under `max-parallel` until its response has been sent whole,
+/// or dropped: a stream counts for as long as it runs.
+fn hold(resp: Response, slot: Option<crate::policy::limits::Slot>) -> Response {
+    use http_body_util::BodyExt;
+    let Some(slot) = slot else { return resp };
+    // `map_err` passes the body through as it is, length included, and keeps what its
+    // closure owns for as long as the body lives.
+    resp.map(|body| {
+        Body::new(body.map_err(move |error| {
+            let _held = &slot;
+            error
+        }))
+    })
 }
 
 /// Status reads accept any client key (never a collector key, which is

@@ -1595,6 +1595,9 @@ button.u-sp-row:hover { background: var(--row-hover); }
 .hook-add .btn { height: 34px; }
 .named-btns { display: flex; gap: 6px; justify-content: flex-end; }
 .named-limits { font-size: 12px; white-space: normal; }
+.named-windows { font-size: 12px; white-space: normal; }
+.named-window.warn { color: var(--warn); }
+.named-window.err { color: var(--err); }
 .named-budget { grid-column: 1 / -1; display: flex; flex-direction: column; gap: 2px; padding-top: 2px; min-width: 0; }
 .named-budget-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; font-size: 12.5px; }
 .named-budget-head .dot { align-self: center; }

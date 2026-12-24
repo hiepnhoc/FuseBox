@@ -603,6 +603,37 @@ async fn a_key_sees_its_own_requests_and_no_other_keys() {
 }
 
 #[tokio::test]
+async fn a_key_reads_each_line_of_its_limits_with_what_is_used() {
+    let app = app_with(|cfg| {
+        let laptop = cfg.named_clients.iter_mut().find(|c| c.id == "laptop").unwrap();
+        let line = |usd: f64, every: &str| crate::policy::limits::Limit {
+            usd: Some(usd),
+            tokens: None,
+            requests: None,
+            every: every.parse().unwrap(),
+            models: Vec::new(),
+        };
+        laptop.limits = Some(vec![line(2.0, "5h"), line(20.0, "week")]);
+        laptop.max_parallel = Some(2);
+    });
+    app.clients.seed_window_for_test("laptop", "gpt-6-astra", Utc::now().timestamp_millis(), (0, 500_000_000, 1));
+    let data = tool(&app, "fbx_laptop_key", "hibox_my_usage", json!({})).await["structuredContent"].clone();
+    assert_eq!(data["limits"], json!({ "max_parallel": 2 }));
+    let windows = data["windows"].as_array().unwrap();
+    assert_eq!(windows.len(), 2, "{data}");
+    let first = &windows[0];
+    assert_eq!(
+        (&first["unit"], &first["every"], &first["limit"], &first["used"], &first["percent"], &first["reached"]),
+        (&json!("usd"), &json!("5h"), &json!(2.0), &json!(0.5), &json!(25), &json!(false))
+    );
+    assert!(first["resets_at"].is_string() && windows[1]["resets_at"].is_string(), "{data}");
+    assert_eq!((&windows[1]["every"], &windows[1]["limit"]), (&json!("week"), &json!(20.0)));
+    // A key without a list has none to read, and another key's use is not in it.
+    let other = tool(&app, "fbx_desktop_key", "hibox_my_usage", json!({})).await["structuredContent"].clone();
+    assert_eq!(other["windows"], json!([]));
+}
+
+#[tokio::test]
 async fn accounts_and_problems_are_named_for_clients_listed_for_them() {
     let app = app();
     let key = "fbx_desktop_key";

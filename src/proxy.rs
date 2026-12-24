@@ -1152,6 +1152,15 @@ fn error_reply(format: Format, status: u16, msg: &str) -> Reply {
     Reply::Error(status, formats::error_body(format, status, msg))
 }
 
+/// A named client's limits refusing a model. A spent limit says when it resets and,
+/// as `server::denied_response` does, that trying again won't help.
+fn denied_reply(format: Format, denied: &crate::policy::Denied) -> Reply {
+    let Some(at) = denied.resets_at else { return error_reply(format, denied.status, &denied.message) };
+    let mut body = crate::policy::budget_body(format, &denied.message, at);
+    body[LIMIT_HEADERS_KEY] = json!({ "x-should-retry": "false" });
+    Reply::Error(denied.status, body)
+}
+
 /// Pulls a human readable message out of an upstream error body.
 pub fn error_message(body: &str) -> String {
     let mut stripped = None;
@@ -2609,7 +2618,7 @@ pub(crate) async fn execute_with_recovery(app: Arc<App>, mut call: Call, recover
     // then applies to the mapped model. Without a map nothing changes here.
     let admitted = match crate::policy::admit_model(&app, &call.headers, &raw) {
         Ok(admitted) => admitted,
-        Err(d) => return error_reply(call.format, d.status, &d.message),
+        Err(d) => return denied_reply(call.format, &d),
     };
     if let Some((client, from)) = &admitted.mapped {
         tracing::info!(client, from, to = %admitted.model, "model mapped by client");

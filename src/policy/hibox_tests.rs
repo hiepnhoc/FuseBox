@@ -73,7 +73,7 @@ async fn an_app_reads_the_rule_from_its_config_and_defaults_to_an_open_key() {
 #[test]
 fn a_spent_budget_names_its_reset_and_is_not_a_rate_limit() {
     let clients = Clients::default();
-    clients.configure(&ClientLimits { timezone: Some("Asia/Ho_Chi_Minh".into()), strict: false });
+    clients.configure(&ClientLimits { timezone: Some("Asia/Ho_Chi_Minh".into()), strict: false, ..Default::default() });
     let zone = Clock(Some(Zone::parse("Asia/Ho_Chi_Minh").unwrap()));
     let today = zone.today();
     let now = Utc::now();
@@ -183,7 +183,11 @@ fn a_new_zone_waits_for_totals_counted_from_its_own_midnight() {
     // The same rules again change nothing.
     clients.configure(&lenient());
     assert_eq!(clients.usage("alice").accounting, AccountingState::Ready);
-    clients.configure(&ClientLimits { timezone: Some("Pacific/Kiritimati".into()), strict: false });
+    clients.configure(&ClientLimits {
+        timezone: Some("Pacific/Kiritimati".into()),
+        strict: false,
+        ..Default::default()
+    });
     assert_eq!(clients.usage("alice").accounting, AccountingState::Refreshing);
     assert_eq!(clients.today(), Clock(Some(Zone::parse("Pacific/Kiritimati").unwrap())).today());
     // A key's last day ends in that zone too.
@@ -197,7 +201,10 @@ fn a_new_zone_waits_for_totals_counted_from_its_own_midnight() {
 fn the_config_takes_the_rules_and_refuses_a_zone_it_does_not_know() {
     let cfg = Config::parse("client-limits:\n  timezone: Asia/Ho_Chi_Minh\n  strict: true\nallow-query-key: false\n")
         .unwrap();
-    assert_eq!(cfg.client_limits, ClientLimits { timezone: Some("Asia/Ho_Chi_Minh".into()), strict: true });
+    assert_eq!(
+        cfg.client_limits,
+        ClientLimits { timezone: Some("Asia/Ho_Chi_Minh".into()), strict: true, ..Default::default() }
+    );
     assert!(!cfg.allow_query_key);
     let plain = Config::parse("port: 8317\n").unwrap();
     assert_eq!(plain.client_limits, ClientLimits::default());
