@@ -311,6 +311,45 @@ test('learned identity inspection escapes values and respects privacy mode', () 
   assert.ok(!page.run('clientIdentitiesHTML()').includes('private-client'));
 });
 
+test('without strict limits, missing prices and token counts warn and leave the key open', () => {
+  const monthly = { ...laptop, 'usd-per-month': 100 };
+  const daily = { ...whombat, 'tokens-per-day': 5000000 };
+  const limits = { strict: false, timezone: 'Asia/Ho_Chi_Minh' };
+
+  // Gaps alone: a warning that the total is a lower bound, never "blocked".
+  let page = clients({ 'named-clients': [monthly, daily] }, {
+    usage: { limits, clients: {
+      laptop: { tokens_today: 0, usd_month: 12.5, unpriced_month: 2, unknown_tokens_today: 0, accounting: 'ready' },
+      'whombat-cybex': { tokens_today: 200, usd_month: 0, unpriced_month: 0, unknown_tokens_today: 3, accounting: 'ready' },
+    } },
+  });
+  assert.ok(!page.visible().includes('Budget blocked'), page.visible());
+  assert.ok(page.visible().includes('Budget not exact · 2 unpriced requests this month'));
+  assert.ok(page.visible().includes('Budget not exact · 3 requests with unknown tokens today'));
+  assert.ok(page.visible().includes('Counted as nothing'));
+  assert.ok(page.html().includes('named-budget warn'));
+  assert.ok(page.html().includes('data-config-act="named-usage" data-id="laptop" data-scope="month"'));
+
+  // A cap reached is still a block, gaps or not, and names the zone it resets in.
+  page = clients({ 'named-clients': [monthly, daily] }, {
+    usage: { limits, clients: {
+      laptop: { tokens_today: 0, usd_month: 100, unpriced_month: 2, unknown_tokens_today: 0, accounting: 'ready' },
+      'whombat-cybex': { tokens_today: 5000000, usd_month: 0, unpriced_month: 0, unknown_tokens_today: 3, accounting: 'ready' },
+    } },
+  });
+  assert.ok(page.visible().includes('Budget blocked · Monthly budget reached'));
+  assert.ok(page.visible().includes('Resets next month, Asia/Ho_Chi_Minh.'));
+  assert.ok(page.visible().includes('Budget blocked · Daily token limit reached'));
+  assert.ok(page.visible().includes('Resets at midnight, Asia/Ho_Chi_Minh.'));
+  assert.ok(!page.visible().includes('unpriced request'), page.visible());
+
+  // A server that says nothing about its rules is read as strict, as before.
+  page = clients({ 'named-clients': [monthly] }, {
+    usage: { clients: { laptop: { tokens_today: 0, usd_month: 12.5, unpriced_month: 2, unknown_tokens_today: 0, accounting: 'ready' } } },
+  });
+  assert.ok(page.visible().includes('Budget blocked · 2 unpriced requests this month'));
+});
+
 test('blocked budgets explain unpriced monthly requests, unknown daily tokens, accounting states and caps', () => {
   const monthly = { ...laptop, 'usd-per-month': 100 };
   const daily = { ...whombat, 'tokens-per-day': 5000000 };
