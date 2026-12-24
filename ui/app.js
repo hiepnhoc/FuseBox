@@ -2902,7 +2902,7 @@ function acctModelPickerHTML(M) {
   if (M.status === 'error') return `<span class="msg err">${esc(M.message)}</span> <button class="linkbtn" type="button" data-act="acct-cancel-models">Close</button>`;
   const all = acctModelUniverse(M);
   return `<div class="model-pick">
-    <div class="model-pick-head"><span><span class="mono">${esc(M.host)}</span> · ${M.list.length} models · ${M.picked.length} picked</span>${all.length > 12 ? `<input type="search" name="acct-model-filter" placeholder="Filter" value="${esc(M.filter || '')}" autocomplete="off">` : ''}</div>
+    <div class="model-pick-head"><span><span class="mono">${esc(M.host)}</span> · ${M.list.length} models · ${M.picked.length} picked</span><span class="model-pick-tools"><button class="linkbtn" type="button" data-act="acct-pick-all-models" title="${PICK_ALL_TITLE}">Add all</button><button class="linkbtn" type="button" data-act="acct-pick-no-models" title="${PICK_ALL_TITLE}">Remove all</button>${all.length > 12 ? `<input type="search" name="acct-model-filter" placeholder="Filter" value="${esc(M.filter || '')}" autocomplete="off">` : ''}</span></div>
     <div class="chips" id="acct-model-chips">${acctModelChipsHTML(M)}</div>
     <div class="actions" style="margin:0"><button class="btn primary sm" type="button" data-act="acct-save-models" data-id="${esc(M.id)}" ${M.picked.length ? '' : 'disabled'}>Save models</button><button class="btn ghost sm" type="button" data-act="acct-cancel-models">Cancel</button></div>
   </div>`;
@@ -2910,10 +2910,17 @@ function acctModelPickerHTML(M) {
 
 // Every model worth a chip: what the server lists, plus configured ones it no longer lists.
 const acctModelUniverse = (M) => [...M.list, ...M.picked.filter((n) => !M.list.includes(n))];
+// What "Add all" and "Remove all" say they act on, in both model pickers.
+const PICK_ALL_TITLE = 'With a filter, only the models it shows';
+
+// The models the filter leaves: all of them without one.
+function acctModelsShown(M) {
+  const q = (M.filter || '').trim().toLowerCase();
+  return acctModelUniverse(M).filter((n) => !q || n.toLowerCase().includes(q) || (M.aliases[n] || '').toLowerCase().includes(q));
+}
 
 function acctModelChipsHTML(M) {
-  const q = (M.filter || '').trim().toLowerCase();
-  const shown = acctModelUniverse(M).filter((n) => !q || n.toLowerCase().includes(q) || (M.aliases[n] || '').toLowerCase().includes(q));
+  const shown = acctModelsShown(M);
   if (!shown.length) return '<span class="msg">No model matches.</span>';
   return shown.map((n) => {
     const alias = M.aliases[n];
@@ -2947,6 +2954,15 @@ function pickAccountModel(name) {
   const M = S.modelEdit;
   if (!M || M.status !== 'done') return;
   M.picked = M.picked.includes(name) ? M.picked.filter((n) => n !== name) : [...M.picked, name];
+  patch('det-root', detailBodyHTML);
+}
+
+// Picks every model shown, or none of them; models the filter hides stay as they are.
+function pickAllAccountModels(on) {
+  const M = S.modelEdit;
+  if (!M || M.status !== 'done') return;
+  const shown = acctModelsShown(M);
+  M.picked = on ? [...M.picked, ...shown.filter((n) => !M.picked.includes(n))] : M.picked.filter((n) => !shown.includes(n));
   patch('det-root', detailBodyHTML);
 }
 
@@ -3201,15 +3217,20 @@ function keyModelsHTML() {
   if (!M) return '';
   if (M.status === 'loading') return '<span class="wait"><span class="pulse"></span>Asking the server for its models…</span>';
   return `<div class="model-pick">
-    <div class="model-pick-head"><span><span class="mono">${esc(M.host)}</span> · ${M.list.length} models</span>${M.list.length > 12 ? `<input type="search" name="key-model-filter" placeholder="Filter" value="${esc(M.filter || '')}" autocomplete="off">` : ''}</div>
+    <div class="model-pick-head"><span><span class="mono">${esc(M.host)}</span> · ${M.list.length} models</span><span class="model-pick-tools"><button class="linkbtn" type="button" data-act="pick-all-models" title="${PICK_ALL_TITLE}">Add all</button><button class="linkbtn" type="button" data-act="pick-no-models" title="${PICK_ALL_TITLE}">Remove all</button>${M.list.length > 12 ? `<input type="search" name="key-model-filter" placeholder="Filter" value="${esc(M.filter || '')}" autocomplete="off">` : ''}</span></div>
     <div class="chips" id="key-model-chips">${keyModelChipsHTML()}</div>
   </div>`;
 }
 
-function keyModelChipsHTML() {
+// The listed models the filter leaves: all of them without one.
+function keyModelsShown() {
   const M = S.keyModels;
   const q = (M.filter || '').trim().toLowerCase();
-  const shown = M.list.filter((id) => !q || id.toLowerCase().includes(q));
+  return M.list.filter((id) => !q || id.toLowerCase().includes(q));
+}
+
+function keyModelChipsHTML() {
+  const shown = keyModelsShown();
   if (!shown.length) return '<span class="msg">No model matches.</span>';
   const picked = pickedKeyModels();
   return shown.map((id) => `<button class="idchip" type="button" data-act="pick-model" data-id="${esc(id)}" aria-pressed="${picked.has(id)}">${esc(id)}</button>`).join('');
@@ -3226,6 +3247,19 @@ function pickKeyModel(id) {
   const entries = keyModelEntries();
   const has = entries.some((e) => upstreamOf(e) === id);
   input.value = (has ? entries.filter((e) => upstreamOf(e) !== id) : [...entries, id]).join(', ');
+  syncKeyModelChips();
+}
+
+// Adds every model shown to the Models field, or takes them out. Entries written by
+// hand, aliases, and models the filter hides stay as they are.
+function pickAllKeyModels(on) {
+  const M = S.keyModels;
+  const input = $('#acct-panel input[name="models"]');
+  if (!M || M.status !== 'done' || !input) return;
+  const shown = keyModelsShown();
+  const entries = keyModelEntries();
+  const have = pickedKeyModels();
+  input.value = (on ? [...entries, ...shown.filter((id) => !have.has(id))] : entries.filter((e) => !shown.includes(upstreamOf(e)))).join(', ');
   syncKeyModelChips();
 }
 
@@ -4622,6 +4656,10 @@ document.addEventListener('click', (e) => {
     case 'acct-save-models': return saveAccountModels(id);
     case 'acct-cancel-models': S.modelEdit = null; return patch('det-root', detailBodyHTML);
     case 'pick-model': return pickKeyModel(id);
+    case 'pick-all-models': return pickAllKeyModels(true);
+    case 'pick-no-models': return pickAllKeyModels(false);
+    case 'acct-pick-all-models': return pickAllAccountModels(true);
+    case 'acct-pick-no-models': return pickAllAccountModels(false);
     case 'key-provider':
       S.keyProvider = id;
       S.keyModels = null;
