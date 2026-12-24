@@ -265,6 +265,8 @@ async fn usage_me_current_over_limit_freshness_and_isolation() {
             },
             NamedClient { codex_usage: true, usd_per_month: Some(50.0), ..client("bob") },
         ],
+        // The strict rule is what this test is about; HiBox leaves it off by default.
+        client_limits: crate::config::ClientLimits { strict: true, ..Default::default() },
         ..Default::default()
     };
     let app = App::new(cfg, "/nonexistent/c.yaml".into());
@@ -390,6 +392,8 @@ async fn usage_me_and_admission_recover_end_to_end_after_reprice_with_real_db() 
             NamedClient { codex_usage: true, usd_per_month: Some(100.0), ..client("alice") },
             NamedClient { codex_usage: true, usd_per_month: Some(100.0), ..client("bob") },
         ],
+        // The strict rule is what this test is about; HiBox leaves it off by default.
+        client_limits: crate::config::ClientLimits { strict: true, ..Default::default() },
         ..Default::default()
     };
     let app = App::new(cfg, dir.join("config.yaml"));

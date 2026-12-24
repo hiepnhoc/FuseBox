@@ -17,6 +17,13 @@ pub struct Config {
     /// Empty means no client authentication.
     pub api_keys: Vec<String>,
     pub named_clients: Vec<NamedClient>,
+    /// How every named client's limits are counted.
+    #[serde(skip_serializing_if = "ClientLimits::is_default")]
+    pub client_limits: ClientLimits,
+    /// Take a client key from the URL (`?key=`), as Gemini's older clients send it.
+    /// Off, a key must come in a header, where proxies and logs don't keep it.
+    #[serde(skip_serializing_if = "is_true")]
+    pub allow_query_key: bool,
     pub usage: crate::usage::types::UsageConfig,
     /// Protects the dashboard and management API. Empty means localhost-only access.
     /// A bcrypt hash (as CLIProxyAPI stores it) works too.
@@ -322,6 +329,31 @@ fn percentage<'de, D: Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
     Ok(n)
 }
 
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+/// `client-limits`: rules every named client's limits share.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case", default)]
+pub struct ClientLimits {
+    /// IANA zone (`Asia/Ho_Chi_Minh`) in which a day and a month start, and a key's
+    /// last day ends. Unset: the server's own zone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    /// Refuse a key with a budget once one of its requests has no price (monthly
+    /// budget) or no token count (daily tokens), until the period ends or the gap is
+    /// repaired. Off, such requests count as nothing and the key stays open.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub strict: bool,
+}
+
+impl ClientLimits {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct NamedClient {
@@ -529,6 +561,8 @@ impl Default for Config {
             auth_dir: DEFAULT_AUTH_DIR.into(),
             api_keys: vec![],
             named_clients: vec![],
+            client_limits: Default::default(),
+            allow_query_key: true,
             usage: Default::default(),
             management_key: String::new(),
             management_allow_remote: None,
@@ -710,6 +744,12 @@ named-clients: []
 #    key: choose-a-distinct-random-key
 #    models: [claude-*, gpt-*]           # optional limits, each on its own
 #    requests-per-minute: 60
+
+# Rules all named clients' limits share.
+# client-limits:
+#   timezone: Asia/Ho_Chi_Minh   # where a day and a month start; unset = this machine's zone
+#   strict: false                # true: a request without a price or token count closes a budget key
+# allow-query-key: true          # false: refuse client keys in the URL (?key=); headers only
 #    tokens-per-day: 5000000             # input + output; cache reads don't count
 #    usd-per-month: 100                  # estimated at API list prices
 #    codex-usage: true                   # opt in to GET /v1/usage/me for Codex /status
@@ -966,6 +1006,12 @@ impl Config {
                 || (cfg.usage.retention_days..=36500).contains(&cfg.usage.totals_retention_days),
             "usage.totals-retention-days must be 0 (keep totals for good) or from retention-days to 36500"
         );
+        if let Some(zone) = &cfg.client_limits.timezone {
+            anyhow::ensure!(
+                crate::zone::Zone::parse(zone).is_ok(),
+                "client-limits: \"{zone}\" is not an IANA time zone (Asia/Ho_Chi_Minh, Europe/Amsterdam, UTC)"
+            );
+        }
         let mut ids = std::collections::HashSet::new();
         for client in &cfg.named_clients {
             let id = &client.id;

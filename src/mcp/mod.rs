@@ -188,7 +188,8 @@ fn foreign_origin(headers: &HeaderMap) -> bool {
 fn sign_in(app: &App, req: &Request) -> Result<Caller, (u16, String)> {
     let no = |status: u16, message: &str| Err((status, message.to_string()));
     let cfg = app.cfg();
-    let provided = crate::server::provided_key(req);
+    // Headers only: an MCP client's key never belongs in a URL, whatever `allow-query-key` says.
+    let provided = crate::server::provided_header_key(req);
     if provided.as_deref().is_some_and(|k| k.starts_with("fbxc_")) {
         return no(401, "invalid or missing API key");
     }

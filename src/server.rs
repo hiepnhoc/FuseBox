@@ -159,6 +159,20 @@ pub(crate) fn provided_key(req: &Request) -> Option<String> {
     Some(key.strip_prefix(GATEWAY_KEY_PREFIX).map(String::from).unwrap_or(key))
 }
 
+/// The credential in the request's headers alone: where a key in the URL is not taken.
+pub(crate) fn provided_header_key(req: &Request) -> Option<String> {
+    let key = header_key(req.headers())?;
+    Some(key.strip_prefix(GATEWAY_KEY_PREFIX).map(String::from).unwrap_or(key))
+}
+
+/// Whether the request's only key is in its URL while `allow-query-key` is off.
+fn query_key_refused(cfg: &crate::config::Config, req: &Request) -> bool {
+    !cfg.allow_query_key && header_key(req.headers()).is_none() && has_query_token(req.uri())
+}
+
+const QUERY_KEY_REFUSED: &str =
+    "this proxy takes a key in a header only (Authorization: Bearer, x-api-key or x-goog-api-key), not in the URL";
+
 /// Whether the request's key came in the form Claude Code reads as a gateway's.
 pub(crate) fn key_in_gateway_form(headers: &HeaderMap) -> bool {
     header_key(headers).is_some_and(|key| key.starts_with(GATEWAY_KEY_PREFIX))
@@ -182,6 +196,11 @@ async fn ending_at_shutdown(State(app): State<Arc<App>>, req: Request, next: Nex
 
 async fn client_auth(State(app): State<Arc<App>>, mut req: Request, next: Next) -> Response {
     let cfg = app.cfg();
+    if query_key_refused(&cfg, &req) {
+        let format = format_for_path(req.uri().path());
+        return (StatusCode::UNAUTHORIZED, axum::Json(formats::error_body(format, 401, QUERY_KEY_REFUSED)))
+            .into_response();
+    }
     let provided = provided_key(&req);
     // Collector credentials are ingestion-only even on an otherwise open proxy.
     let collector_key = provided.as_deref().is_some_and(|k| k.starts_with("fbxc_"));
@@ -225,10 +244,18 @@ async fn client_auth(State(app): State<Arc<App>>, mut req: Request, next: Next) 
                 }
                 let format = format_for_path(req.uri().path());
                 let status = StatusCode::from_u16(denied.status).unwrap_or(StatusCode::FORBIDDEN);
-                let mut resp =
-                    (status, axum::Json(formats::error_body(format, denied.status, &denied.message))).into_response();
+                let body = match denied.resets_at {
+                    Some(at) => crate::policy::budget_body(format, &denied.message, at),
+                    None => formats::error_body(format, denied.status, &denied.message),
+                };
+                let mut resp = (status, axum::Json(body)).into_response();
                 if let Some(wait) = denied.retry_after {
                     resp.headers_mut().insert(header::RETRY_AFTER, wait.into());
+                }
+                // A spent budget is no rate limit: trying again gets the same answer until it
+                // resets, and the SDKs of both OpenAI and Anthropic heed this header.
+                if denied.resets_at.is_some() {
+                    resp.headers_mut().insert("x-should-retry", HeaderValue::from_static("false"));
                 }
                 return resp;
             }
@@ -282,6 +309,9 @@ async fn status_auth(State(app): State<Arc<App>>, req: Request, next: Next) -> R
         )
             .into_response()
     };
+    if query_key_refused(&cfg, &req) {
+        return refused(401, QUERY_KEY_REFUSED);
+    }
     if provided.as_deref().is_some_and(|k| k.starts_with("fbxc_")) {
         return refused(401, "invalid or missing API key");
     }
@@ -1500,6 +1530,10 @@ async fn favicon() -> Response {
 #[cfg(test)]
 #[path = "server/usage_me_tests.rs"]
 mod usage_me_tests;
+
+#[cfg(test)]
+#[path = "server/hibox_quota_tests.rs"]
+mod hibox_quota_tests;
 
 #[cfg(test)]
 mod tests {

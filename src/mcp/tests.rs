@@ -200,6 +200,19 @@ async fn the_endpoint_is_off_until_the_config_turns_it_on() {
 }
 
 #[tokio::test]
+async fn a_key_in_the_url_never_signs_in() {
+    let app = app();
+    assert!(app.cfg().allow_query_key, "even where the proxy itself still takes one");
+    let request = Request::post("/mcp?key=fbx_desktop_key")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::HOST, "hibox.test")
+        .body(Body::from(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }).to_string()))
+        .unwrap();
+    let response = crate::server::router(app.clone()).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
 async fn a_client_key_signs_in_and_no_other_key_does() {
     let app = app_with(|cfg| cfg.named_clients[1].expires = Some(Utc::now().date_naive() - Duration::days(2)));
     let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }).to_string();

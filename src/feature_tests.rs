@@ -1147,6 +1147,8 @@ async fn completed_spend_is_enforced_before_refresh_and_survives_reconciliation(
 #[tokio::test]
 async fn failed_refresh_and_unpriced_usage_do_not_reset_a_budget_to_zero() {
     let s = setup(|cfg, _| {
+        // The strict rule is what this test is about; HiBox leaves it off by default.
+        cfg.client_limits.strict = true;
         cfg.usage.database = Some(format!("{}/usage.sqlite3", cfg.auth_dir));
         cfg.named_clients = vec![NamedClient {
             id: "budget".into(),
