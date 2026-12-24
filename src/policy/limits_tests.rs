@@ -394,6 +394,11 @@ async fn use_is_read_from_the_database_once_and_kept_until_it_is_stored() {
     clients.ledger.lock().full_at = None;
     assert_eq!(read().await.unwrap(), 2);
     assert_eq!(used(), [300.0, 1.0]);
+    // A new price list may have priced older rows: everything is read again, once.
+    store.replace_catalogue((*store.catalogue()).clone()).await.unwrap();
+    assert_eq!(read().await.unwrap(), 2);
+    assert_eq!(read().await.unwrap(), 0);
+    assert_eq!(used(), [300.0, 1.0]);
     // A restart starts from the database alone.
     let restarted = Clients::new(Some(store.clone()));
     restarted.configure(&ClientLimits::default());

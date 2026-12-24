@@ -136,8 +136,8 @@ request handler. On the embeddings and media paths its answer is a plain `429` w
 HiBox keeps each client's use per model and quarter hour for the last 32 days. It reads it from the
 usage database when it starts, adds new rows every 30 seconds, and counts a finished request at
 once. So the limits survive a restart, and a burst can't run far past one. A rolling limit therefore
-looks at up to 15 minutes more than its hours. Every 15 minutes everything is read again, which is
-when a price added later starts to count.
+looks at up to 15 minutes more than its hours. When the price list changes everything is read
+again, which is when a price added later starts to count.
 
 This needs `usage.enabled` (the default) and `usage.retention-days` of 32 or more. While the usage
 database is off, unavailable or more than 90 seconds behind, a key with a `limits` list is refused

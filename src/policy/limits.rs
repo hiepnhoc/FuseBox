@@ -31,8 +31,9 @@ const HOUR_MS: i64 = 3_600_000;
 const KEEP_MS: i64 = 32 * 86_400_000;
 /// The longest rolling window: a week.
 const MAX_HOURS: u32 = 168;
-/// Everything is read again this often, for rows whose price changed since.
-const FULL_EVERY: Duration = Duration::from_secs(15 * 60);
+/// Everything is read again this often, should a row ever have changed unseen. A month
+/// of rows is a lot to read, so the price list changing is what normally asks for it.
+const FULL_EVERY: Duration = Duration::from_secs(6 * 3600);
 /// The mark a limit's use is reported past when `warn-at` names none.
 const WARN_AT: u8 = 80;
 
@@ -298,6 +299,8 @@ pub(super) struct Ledger {
     watermark: i64,
     refreshed: Option<Instant>,
     full_at: Option<Instant>,
+    /// The price list `base` was read under: a new one may have priced older rows.
+    priced_by: Option<Arc<crate::usage::pricing::Catalogue>>,
     failed: bool,
     models: HashSet<Arc<str>>,
     /// The highest mark each client's limit was last seen past, to log a crossing once.
@@ -738,9 +741,14 @@ impl Clients {
     fn read_ledger(&self, conn: &mut rusqlite::Connection, deadline: Instant) -> anyhow::Result<usize> {
         let started = Instant::now();
         let floor = Utc::now().timestamp_millis() - KEEP_MS;
+        let prices = self.store.as_ref().map(Store::catalogue);
         let (full, after, pending) = {
             let ledger = self.ledger.lock();
-            let full = ledger.full_at.is_none_or(|at| at.elapsed() >= FULL_EVERY);
+            let repriced = match (&ledger.priced_by, &prices) {
+                (Some(before), Some(now)) => !Arc::ptr_eq(before, now),
+                _ => false,
+            };
+            let full = repriced || ledger.full_at.is_none_or(|at| at.elapsed() >= FULL_EVERY);
             let pending: Vec<_> = ledger.pending.iter().map(|(event, p)| (event.clone(), p.origin.clone())).collect();
             (full, ledger.watermark, pending)
         };
@@ -786,6 +794,7 @@ impl Clients {
             ledger.base.clear();
             ledger.models.clear();
             ledger.full_at = Some(started);
+            ledger.priced_by = prices;
         } else {
             anyhow::ensure!(ledger.watermark == after, "client use changed during the refresh");
         }
@@ -844,7 +853,7 @@ pub(super) async fn refresh(app: &App, store: &Store) {
     if !clients.activate(cfg.named_clients.iter().any(|c| clients.has_windows(c))) {
         return;
     }
-    // The first read, and every fifteen minutes after, takes a month of rows.
+    // The first read, and one after the price list changes, takes a month of rows.
     let wait = Duration::from_secs(30);
     let deadline = Instant::now() + wait;
     let job = {
