@@ -512,7 +512,7 @@ async fn codex_gateway_models_endpoint_serves_codex_catalog_without_breaking_ope
             "minimal_client_version": "0.175.0",
             "supported_reasoning_levels": [
                 {"effort": "low", "description": "Fast"},
-                {"effort": "high", "description": "Deep"}
+                {"effort": "high", "description": "Deep"}, {"effort":"persistent"}
             ],
             "model_messages": {"instructions_template": "You are Codex."}
         })),
@@ -533,9 +533,11 @@ async fn codex_gateway_models_endpoint_serves_codex_catalog_without_breaking_ope
             "visibility": "list",
             "context_window": 500_000,
             "input_modalities": ["text", "image"],
-            "minimal_client_version": "0.166.0",
-            "supported_reasoning_levels": [{"effort": "medium", "description": "Balanced"}],
-            "model_messages": {"instructions_template": "You are Codex."}
+            "minimal_client_version": "0.140.0",
+            "supported_reasoning_levels": [{"effort":"medium"}, {"effort":"max"}, {"effort":"ultra"}, {"effort":"persistent"}],
+            "default_reasoning_level": "persistent",
+            "model_messages": {"instructions_template":"You are Codex.", "persistent_instructions":"Continue",
+                "persistent_turn_budget":{"budget_seconds":60}}
         })),
         ..Default::default()
     };
@@ -577,6 +579,41 @@ async fn codex_gateway_models_endpoint_serves_codex_catalog_without_breaking_ope
     assert_eq!(models[0]["context_window"], 272_000);
     assert_eq!(models[0]["model_messages"]["instructions_template"], "You are Codex.");
     assert_eq!(models[1]["slug"], "gpt-6.2-sol");
+
+    assert_eq!(
+        models[0]["supported_reasoning_levels"].as_array().unwrap().len(),
+        2,
+        "Persistent needs instructions and a turn budget"
+    );
+    for path in ["/v1/models", "/backend-api/codex/models"] {
+        for (version, expected, default) in [
+            ("0.143.0", vec!["medium"], "medium"),
+            ("0.144.0", vec!["medium", "max", "ultra"], "medium"),
+            ("0.176.0", vec!["medium", "max", "ultra"], "medium"),
+            ("0.177.0", vec!["medium", "max", "ultra", "persistent"], "persistent"),
+        ] {
+            let catalog: Value = http
+                .get(format!("{}{path}?model=gpt-6.2-sol&client_version={version}", s.proxy.url))
+                .bearer_auth("all-key")
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let sol = &catalog["models"][0];
+            let levels: Vec<_> = sol["supported_reasoning_levels"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|l| l["effort"].as_str().unwrap())
+                .collect();
+            assert_eq!(levels, expected, "{path} {version}");
+            assert_eq!(sol["default_reasoning_level"], default);
+        }
+    }
 
     // 3. Older client_version filters out models requiring a newer client.
     let older: Value = http
@@ -1431,7 +1468,9 @@ async fn readiness_needs_an_account() {
     let s = setup(|cfg, _| cfg.codex_api_key.clear()).await;
     let ready = reqwest::get(format!("{}/readyz", s.proxy.url)).await.unwrap();
     assert_eq!(ready.status(), 503);
-    assert_eq!(ready.json::<Value>().await.unwrap()["status"], "unavailable");
+    let body: Value = ready.json().await.unwrap();
+    assert_eq!(body["status"], "unavailable");
+    assert_eq!(body["reason"], "no accounts configured");
 }
 
 #[test]
@@ -1579,7 +1618,9 @@ async fn an_account_held_out_until_a_sign_in_is_not_ready() {
     assert!(held.held_out());
     let ready = client.get(format!("{}/readyz", proxy.url)).send().await.unwrap();
     assert_eq!(ready.status(), 503);
-    assert_eq!(ready.json::<Value>().await.unwrap()["accounts"]["ready"], 0);
+    let body = ready.json::<Value>().await.unwrap();
+    assert_eq!(body["accounts"]["ready"], 0);
+    assert_eq!(body["not_ready"]["sign_in"], 1);
     let metrics = client.get(format!("{}/metrics", proxy.url)).send().await.unwrap().text().await.unwrap();
     let line = metrics.lines().find(|l| l.starts_with("fusebox_account_ready{")).unwrap();
     assert!(line.ends_with(" 0"), "{line}");
@@ -1722,6 +1763,7 @@ fn fusebox_headers_never_reach_a_provider() {
         cache_key: None,
         provider_session: None,
         cache_defaults: true,
+        siwc: None,
     };
     let p = crate::upstream::prepare(&t, json!({"model":"claude-sonnet-5-5","messages":[]}));
     let names: Vec<&str> = p.headers.iter().map(|(k, _)| k.as_str()).collect();
@@ -1829,6 +1871,7 @@ fn readings_past_the_limit_count_as_a_full_window() {
     let windows = acct.state.lock().quota.windows.clone();
     assert_eq!(windows.len(), 1, "{windows:?}");
     assert_eq!(windows[0].used, 100.0);
+    assert!(windows[0].resets_at.is_some(), "resets_in_seconds should populate resets_at");
 }
 
 #[tokio::test]
@@ -2803,4 +2846,527 @@ async fn antigravity_accounts_learn_their_own_models_for_their_project() {
     assert_eq!(*a.discovered.read(), ["gemini-3-flash"]);
     let b = s.account("b");
     assert_eq!(*b.discovered.read(), ["gemini-3-flash", "gemini-4-neon-high"]);
+}
+
+#[tokio::test]
+async fn antigravity_tos_pause_breaker_halts_sibling_failover_without_affecting_other_providers() {
+    let mut tos = crate::antigravity::tests::tos_violation();
+    tos["error"]["details"][0]["reason"] = "TOS_VIOLATION_CONTACT_SUPPORT".into();
+    let s = antigravity_pair((StatusCode::FORBIDDEN, tos)).await;
+
+    // Add a watch-only Antigravity file and a Gemini API-key provider serving gemini-3.8-flash.
+    std::fs::write(
+        s.dir.join("antigravity-watch.json"),
+        json!({
+            "type": "antigravity",
+            "email": "watch@example.invalid",
+            "watch": {"collector": "mac"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let gemini_calls: Arc<Mutex<usize>> = Arc::default();
+    let gemini_calls2 = gemini_calls.clone();
+    let gemini_mock = serve(axum::Router::new().fallback(post(move || {
+        let calls = gemini_calls2.clone();
+        async move {
+            *calls.lock() += 1;
+            let chunk = json!({
+                "candidates": [{"content": {"role": "model", "parts": [{"text": "from gemini key"}]}, "finishReason": "STOP"}],
+                "usageMetadata": {"promptTokenCount": 2, "candidatesTokenCount": 2, "totalTokenCount": 4}
+            });
+            ([("content-type", "text/event-stream")], format!("data: {chunk}\n\n")).into_response()
+        }
+    })))
+    .await;
+    let mut cfg = (*s.app.cfg()).clone();
+    cfg.antigravity_tos_pause_seconds = 3600;
+    cfg.gemini_api_key = vec![crate::config::KeyEntry {
+        api_key: "gem-k".into(),
+        base_url: Some(gemini_mock.url.clone()),
+        ..Default::default()
+    }];
+    s.app.set_config(cfg);
+
+    // 1. First Antigravity-only request hits `ag-a` -> TOS_VIOLATION_CONTACT_SUPPORT arms the
+    // pool-wide breaker, immediately returns 503, and NEVER calls sibling `ag-b`.
+    let (status, body) = s.chat("gemini-4-neon-high").await;
+    assert_eq!(status, 503, "{body}");
+    assert!(body.contains("Antigravity direct-proxy accounts are paused"), "{body}");
+    assert_eq!(s.calls(), ["ag-a"], "sibling ag-b must never be retried during TOS pause");
+    assert!(s.app.antigravity_tos_paused_until().is_some());
+
+    // 2. Subsequent Antigravity request during the pause window returns 503 with zero upstream calls.
+    let (status, body) = s.chat("antigravity/gemini-3-flash").await;
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(s.calls(), ["ag-a"]);
+
+    // 3. Watch-only account is untouched, and another provider (Gemini API key) still serves cleanly.
+    let watch = s.app.pool.get("file:antigravity-watch.json").unwrap();
+    assert!(watch.google_hold().is_none());
+    let (status, body) = s.chat("gemini-3.8-flash").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("from gemini key"), "{body}");
+    assert_eq!(*gemini_calls.lock(), 1);
+}
+
+#[tokio::test]
+async fn antigravity_observes_and_scrubs_foreign_thought_signatures_on_cross_account_failover() {
+    let seen_bodies: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
+    let seen2 = seen_bodies.clone();
+    let upstream = serve(axum::Router::new().fallback(post(move |headers: HeaderMap, body: String| {
+        let seen = seen2.clone();
+        async move {
+            let token = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .trim_start_matches("Bearer ")
+                .to_string();
+            let parsed: Value = serde_json::from_str(&body).unwrap_or_default();
+            seen.lock().push((token.clone(), parsed));
+            let chunk = json!({
+                "response": {
+                    "candidates": [{
+                        "content": {
+                            "role": "model",
+                            "parts": [
+                                {"thought": true, "text": "chain", "thoughtSignature": format!("sig-of-{token}")},
+                                {"text": format!("reply from {token}")}
+                            ]
+                        },
+                        "finishReason": "STOP"
+                    }],
+                    "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 2, "totalTokenCount": 5}
+                }
+            });
+            ([("content-type", "text/event-stream")], format!("data: {chunk}\n\n")).into_response()
+        }
+    })))
+    .await;
+
+    let dir = std::env::temp_dir().join(format!("fusebox-ag-sig-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, priority) in [("a", 10), ("b", 0)] {
+        let file = json!({
+            "type": "antigravity",
+            "access_token": format!("ag-{name}"),
+            "refresh_token": "r",
+            "expired": "2099-01-01T00:00:00Z",
+            "email": format!("{name}@example.invalid"),
+            "project_id": "p",
+            "base_url": upstream.url,
+            "priority": priority
+        });
+        std::fs::write(dir.join(format!("antigravity-{name}.json")), file.to_string()).unwrap();
+    }
+    let cfg = Config { auth_dir: dir.to_string_lossy().into(), api_keys: vec!["client".into()], ..Default::default() };
+    let app = App::new(cfg, dir.join("config.yaml"));
+    let proxy = serve(crate::server::router(app.clone())).await;
+
+    // 1. First Gemini call lands on `ag-a` and records `sig-of-ag-a` as owned by `file:antigravity-a.json`.
+    let resp = reqwest::Client::new()
+        .post(format!("{}/v1beta/models/gemini-4-neon-high:generateContent", proxy.url))
+        .header("x-goog-api-key", "client")
+        .json(&json!({"contents": [{"role": "user", "parts": [{"text": "turn 1"}]}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    assert_eq!(app.ag_signatures.lookup("sig-of-ag-a").as_deref(), Some("file:antigravity-a.json"));
+
+    // 2. Disable `ag-a` to force failover to `ag-b`, replaying `sig-of-ag-a` plus an unknown signature.
+    app.pool.get("file:antigravity-a.json").unwrap().state.lock().disabled = true;
+    let replay = json!({
+        "contents": [
+            {"role": "user", "parts": [{"text": "turn 1"}]},
+            {
+                "role": "model",
+                "parts": [
+                    {"thought": true, "text": "chain", "thoughtSignature": "sig-of-ag-a"},
+                    {"functionCall": {"name": "lookup", "args": {}}, "thoughtSignature": "sig-of-ag-a"},
+                    {"functionCall": {"name": "other", "args": {}}, "thoughtSignature": "untracked-client-sig"}
+                ]
+            },
+            {"role": "user", "parts": [{"text": "turn 2"}]}
+        ]
+    });
+    let resp = reqwest::Client::new()
+        .post(format!("{}/v1beta/models/gemini-4-neon-high:generateContent", proxy.url))
+        .header("x-goog-api-key", "client")
+        .json(&replay)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let sent = seen_bodies.lock().clone();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[1].0, "ag-b");
+    let parts = sent[1].1["request"]["contents"][1]["parts"].as_array().unwrap();
+    assert_eq!(parts.len(), 2, "foreign thought dropped, two functionCalls kept: {parts:?}");
+    assert_eq!(parts[0]["thoughtSignature"], crate::antigravity::SKIP_THOUGHT_SIGNATURE);
+    assert_eq!(parts[1]["thoughtSignature"], "untracked-client-sig");
+    // And two accounts sent distinct account-salted sessionIds.
+    assert_ne!(sent[0].1["request"]["sessionId"], sent[1].1["request"]["sessionId"]);
+
+    // 3. Claude-on-Antigravity failover scrubs foreign signature WITHOUT injecting Gemini sentinel.
+    let resp = reqwest::Client::new()
+        .post(format!("{}/v1beta/models/claude-opus-5-5:generateContent", proxy.url))
+        .header("x-goog-api-key", "client")
+        .json(&replay)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let sent_claude = seen_bodies.lock().last().unwrap().1.clone();
+    let cparts = sent_claude["request"]["contents"][1]["parts"].as_array().unwrap();
+    assert!(cparts[0].get("thoughtSignature").is_none());
+    assert!(!sent_claude.to_string().contains(crate::antigravity::SKIP_THOUGHT_SIGNATURE));
+    assert_eq!(cparts[1]["thoughtSignature"], "untracked-client-sig");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn readiness_and_metrics_follow_model_pauses_and_recovery() {
+    let dir = std::env::temp_dir().join(format!("fusebox-ready-models-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = Config {
+        auth_dir: dir.to_string_lossy().into(),
+        openai_compatibility: vec![
+            CompatEntry {
+                name: "pair".into(),
+                base_url: "http://127.0.0.1:9/v1".into(),
+                models: vec![
+                    crate::config::ModelAlias { name: "demo-a".into(), alias: None },
+                    crate::config::ModelAlias { name: "demo-b".into(), alias: None },
+                ],
+                ..Default::default()
+            },
+            CompatEntry { name: "empty".into(), base_url: "http://127.0.0.1:9/v1".into(), ..Default::default() },
+        ],
+        ..Default::default()
+    };
+    let app = App::new(cfg, dir.join("config.yaml"));
+    let proxy = serve(crate::server::router(app.clone())).await;
+    let client = reqwest::Client::new();
+    let pair = app.pool.all().into_iter().find(|a| a.group.as_deref() == Some("pair")).unwrap();
+    let empty = app.pool.all().into_iter().find(|a| a.group.as_deref() == Some("empty")).unwrap();
+
+    let gauge = |text: &str, id: &str| {
+        let needle = format!("fusebox_account_ready{{account=\"{id}\",");
+        text.lines().find(|l| l.starts_with(&needle)).unwrap().to_string()
+    };
+
+    let status = async || {
+        client.get(format!("{}/v1/fusebox/status", proxy.url)).send().await.unwrap().json::<Value>().await.unwrap()
+    };
+    // Initially: `pair` is ready (serves two models), `empty` is not (serves no models).
+    let ready = client.get(format!("{}/readyz", proxy.url)).send().await.unwrap();
+    assert_eq!(ready.status(), 200);
+    let body: Value = ready.json().await.unwrap();
+    assert_eq!(body["status"], "ready", "{body}");
+    assert_eq!(body["accounts"], json!({"ready": 1, "total": 2}), "{body}");
+    assert!(body.get("reason").is_none(), "200 readyz omits reason: {body}");
+    let metrics = client.get(format!("{}/metrics", proxy.url)).send().await.unwrap().text().await.unwrap();
+    assert!(gauge(&metrics, &pair.id).ends_with(" 1"), "{metrics}");
+    assert!(gauge(&metrics, &empty.id).ends_with(" 0"), "{metrics}");
+
+    // Pausing one model leaves the other routable: still ready.
+    let until = chrono::Utc::now() + chrono::Duration::minutes(10);
+    pair.rate_limit("demo-a", until, "429");
+    let ready = client.get(format!("{}/readyz", proxy.url)).send().await.unwrap();
+    assert_eq!(ready.status(), 200);
+    let metrics = client.get(format!("{}/metrics", proxy.url)).send().await.unwrap().text().await.unwrap();
+    assert!(gauge(&metrics, &pair.id).ends_with(" 1"), "{metrics}");
+
+    // Pausing every model (without an account-wide "*" pause) flips `/readyz` to 503
+    // with a short fixed reason containing no account/model identifiers, sets the
+    // Prometheus gauge to 0, and keeps `/healthz` 200.
+    pair.rate_limit("demo-b", until, "429");
+    let ready = client.get(format!("{}/readyz", proxy.url)).send().await.unwrap();
+    assert_eq!(ready.status(), 503);
+    let text = ready.text().await.unwrap();
+    let body: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(body["status"], "unavailable", "{body}");
+    assert_eq!(body["accounts"], json!({"ready": 0, "total": 2}), "{body}");
+    assert_eq!(body["usage"], "off", "{body}");
+    assert_eq!(body["reason"], "no ready accounts", "{body}");
+    assert_eq!(body["not_ready"], json!({"paused": 1, "no_models": 1}));
+    assert_eq!(status().await["accounts"]["ready"], 0);
+    for forbidden in [&pair.id, &pair.label, &empty.id, &empty.label, "demo-a", "demo-b"] {
+        assert!(!text.contains(forbidden), "readyz must not leak {forbidden}: {text}");
+    }
+    let metrics = client.get(format!("{}/metrics", proxy.url)).send().await.unwrap().text().await.unwrap();
+    assert!(gauge(&metrics, &pair.id).ends_with(" 0"), "{metrics}");
+    assert!(gauge(&metrics, &empty.id).ends_with(" 0"), "{metrics}");
+    let live = client.get(format!("{}/healthz", proxy.url)).send().await.unwrap();
+    assert_eq!(live.status(), 200);
+    assert_eq!(live.text().await.unwrap(), "ok");
+
+    // Unpausing one model restores both `/readyz` and `/metrics`.
+    pair.state.lock().cooldowns.remove("demo-a");
+    let ready = client.get(format!("{}/readyz", proxy.url)).send().await.unwrap();
+    assert_eq!(ready.status(), 200);
+    let body: Value = ready.json().await.unwrap();
+    assert_eq!(body["status"], "ready", "{body}");
+    assert_eq!(body["accounts"]["ready"], 1, "{body}");
+    assert!(body.get("reason").is_none(), "{body}");
+    assert_eq!(status().await["accounts"]["ready"], 1);
+    let metrics = client.get(format!("{}/metrics", proxy.url)).send().await.unwrap().text().await.unwrap();
+    assert!(gauge(&metrics, &pair.id).ends_with(" 1"), "{metrics}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn readiness_and_metrics_track_model_scoped_quota_and_antigravity_global_pause() {
+    let dir = std::env::temp_dir().join(format!("fusebox-ready-quota-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let until = chrono::Utc::now() + chrono::Duration::minutes(15);
+
+    // 1. Model-scoped quota window exhausting the only configured Claude model.
+    let app = App::new(
+        Config {
+            auth_dir: dir.to_string_lossy().into(),
+            claude_api_key: vec![KeyEntry {
+                api_key: "claude-opus-only".into(),
+                models: vec![crate::config::ModelAlias { name: "claude-opus-5-5".into(), alias: None }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        dir.join("config.yaml"),
+    );
+    let claude = app.pool.all().pop().unwrap();
+    let proxy = serve(crate::server::router(app.clone())).await;
+    let client = reqwest::Client::new();
+
+    assert_eq!(client.get(format!("{}/readyz", proxy.url)).send().await.unwrap().status(), 200);
+    claude.state.lock().set_quota(
+        vec![crate::quota::Window {
+            name: "week".into(),
+            used: 100.0,
+            resets_at: Some(until),
+            model: Some("opus".into()),
+        }],
+        None,
+    );
+    let ready = client.get(format!("{}/readyz", proxy.url)).send().await.unwrap();
+    assert_eq!(ready.status(), 503);
+    let body: Value = ready.json().await.unwrap();
+    assert_eq!(body["accounts"]["ready"], 0, "{body}");
+    assert_eq!(body["reason"], "no ready accounts", "{body}");
+    let status =
+        client.get(format!("{}/v1/fusebox/status", proxy.url)).send().await.unwrap().json::<Value>().await.unwrap();
+    assert_eq!(status["accounts"]["ready"], 0);
+    assert_eq!(status["accounts"]["cooling"], 1);
+    let metrics = client.get(format!("{}/metrics", proxy.url)).send().await.unwrap().text().await.unwrap();
+    let line = metrics.lines().find(|l| l.starts_with("fusebox_account_ready{")).unwrap();
+    assert!(line.ends_with(" 0"), "{line}");
+
+    claude.state.lock().set_quota(
+        vec![crate::quota::Window {
+            name: "week".into(),
+            used: 40.0,
+            resets_at: Some(until),
+            model: Some("opus".into()),
+        }],
+        None,
+    );
+    assert_eq!(client.get(format!("{}/readyz", proxy.url)).send().await.unwrap().status(), 200);
+
+    // 2. Antigravity scoped Limit buckets and global TOS pause breaker.
+    let ag_dir = std::env::temp_dir().join(format!("fusebox-ready-ag-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&ag_dir).unwrap();
+    std::fs::write(
+        ag_dir.join("antigravity-a.json"),
+        json!({"type":"antigravity","access_token":"tok","refresh_token":"ref","project_id":"p"}).to_string(),
+    )
+    .unwrap();
+    let ag_app = App::new(
+        Config { auth_dir: ag_dir.to_string_lossy().into(), ..Default::default() },
+        ag_dir.join("config.yaml"),
+    );
+    let ag = ag_app.pool.get("file:antigravity-a.json").unwrap();
+    *ag.discovered.write() = vec!["gemini-4-neon-high".into(), "claude-opus-5-5-high".into()];
+    let ag_proxy = serve(crate::server::router(ag_app.clone())).await;
+
+    let make_limit = |id: &str, prefix: &str| crate::quota::Limit {
+        id: id.into(),
+        name: format!("{id} · week"),
+        scope: crate::quota::Scope::ModelFamilies(vec![prefix.into()]),
+        used_percent: Some(100.0),
+        used: None,
+        limit: None,
+        remaining: None,
+        unit: None,
+        unlimited: None,
+        enabled: Some(true),
+        resets_at: Some(until),
+    };
+    ag.state.lock().quota.limits.push(make_limit("antigravity:gemini", "gemini-"));
+    assert_eq!(
+        client.get(format!("{}/readyz", ag_proxy.url)).send().await.unwrap().status(),
+        200,
+        "claude-opus-5-5-high is still available"
+    );
+    ag.state.lock().quota.limits.push(make_limit("antigravity:3p", "claude-"));
+    let ready = client.get(format!("{}/readyz", ag_proxy.url)).send().await.unwrap();
+    assert_eq!(ready.status(), 503);
+    assert_eq!(ready.json::<Value>().await.unwrap()["reason"], "no ready accounts");
+
+    // Clear limits, then arm the global Antigravity TOS pause breaker.
+    ag.state.lock().quota.limits.clear();
+    assert_eq!(client.get(format!("{}/readyz", ag_proxy.url)).send().await.unwrap().status(), 200);
+    ag_app.arm_antigravity_tos_pause(3600);
+    let ready = client.get(format!("{}/readyz", ag_proxy.url)).send().await.unwrap();
+    assert_eq!(ready.status(), 503);
+    let body: Value = ready.json().await.unwrap();
+    assert_eq!(body["accounts"]["ready"], 0, "{body}");
+    assert_eq!(body["reason"], "no ready accounts", "{body}");
+    let metrics = client.get(format!("{}/metrics", ag_proxy.url)).send().await.unwrap().text().await.unwrap();
+    let line = metrics.lines().find(|l| l.starts_with("fusebox_account_ready{")).unwrap();
+    assert!(line.ends_with(" 0"), "{line}");
+    assert_eq!(client.get(format!("{}/healthz", ag_proxy.url)).send().await.unwrap().status(), 200);
+
+    *ag_app.antigravity_tos_pause_until.lock() = None;
+    assert_eq!(client.get(format!("{}/readyz", ag_proxy.url)).send().await.unwrap().status(), 200);
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&ag_dir);
+}
+
+#[tokio::test]
+async fn readiness_reports_usage_database_failure_independently_of_liveness() {
+    let dir = std::env::temp_dir().join(format!("fusebox-ready-db-{}", uuid::Uuid::new_v4()));
+    let bad_db = dir.join("directory-not-a-db");
+    std::fs::create_dir_all(&bad_db).unwrap();
+
+    // 1. Startup usage DB open failure (directory where DB file goes, works as root too).
+    let mut cfg = Config {
+        auth_dir: dir.to_string_lossy().into(),
+        codex_api_key: vec![KeyEntry { api_key: "codex-k".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    cfg.usage.enabled = true;
+    cfg.usage.database = Some(bad_db.to_string_lossy().into_owned());
+    let app = App::new(cfg, dir.join("config.yaml"));
+    let proxy = serve(crate::server::router(app.clone())).await;
+    let client = reqwest::Client::new();
+
+    let ready = client.get(format!("{}/readyz", proxy.url)).send().await.unwrap();
+    assert_eq!(ready.status(), 503);
+    let body: Value = ready.json().await.unwrap();
+    assert_eq!(body["status"], "unavailable", "{body}");
+    assert_eq!(body["accounts"], json!({"ready": 1, "total": 1}), "{body}");
+    assert_eq!(body["usage"], "error", "{body}");
+    assert_eq!(body["reason"], "usage database unavailable", "{body}");
+    assert_eq!(client.get(format!("{}/healthz", proxy.url)).send().await.unwrap().status(), 200);
+
+    // When accounts also become unavailable, the reason reflects both conditions.
+    let acct = app.pool.all().pop().unwrap();
+    acct.state.lock().disabled = true;
+    let ready = client.get(format!("{}/readyz", proxy.url)).send().await.unwrap();
+    assert_eq!(ready.status(), 503);
+    let body: Value = ready.json().await.unwrap();
+    assert_eq!(body["accounts"]["ready"], 0, "{body}");
+    assert_eq!(body["usage"], "error", "{body}");
+    assert_eq!(body["reason"], "no ready accounts and usage database unavailable", "{body}");
+    assert_eq!(client.get(format!("{}/healthz", proxy.url)).send().await.unwrap().status(), 200);
+
+    // 2. Runtime usage DB writer shutdown transitions `/readyz` from 200 to 503 while `/healthz` stays 200.
+    let ok_db = dir.join("usage.sqlite3");
+    let mut cfg2 = Config {
+        auth_dir: dir.to_string_lossy().into(),
+        codex_api_key: vec![KeyEntry { api_key: "codex-k".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    cfg2.usage.enabled = true;
+    cfg2.usage.database = Some(ok_db.to_string_lossy().into_owned());
+    let app2 = App::new(cfg2, dir.join("config.yaml"));
+    let proxy2 = serve(crate::server::router(app2.clone())).await;
+
+    let ready = client.get(format!("{}/readyz", proxy2.url)).send().await.unwrap();
+    assert_eq!(ready.status(), 200);
+    let body: Value = ready.json().await.unwrap();
+    assert_eq!(body["usage"], "healthy", "{body}");
+    assert!(body.get("reason").is_none(), "{body}");
+
+    app2.usage.as_ref().unwrap().shutdown().await.unwrap();
+    let ready = client.get(format!("{}/readyz", proxy2.url)).send().await.unwrap();
+    assert_eq!(ready.status(), 503);
+    let body: Value = ready.json().await.unwrap();
+    assert_eq!(body["status"], "unavailable", "{body}");
+    assert_eq!(body["accounts"]["ready"], 1, "{body}");
+    assert_eq!(body["usage"], "error", "{body}");
+    assert_eq!(body["reason"], "usage database unavailable", "{body}");
+    assert_eq!(client.get(format!("{}/healthz", proxy2.url)).send().await.unwrap().status(), 200);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn client_keys_auth_agrees_with_client_keys_open_across_modes() {
+    let dir = std::env::temp_dir().join(format!("fusebox-client-keys-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let base = Config {
+        host: "127.0.0.1".into(),
+        auth_dir: dir.to_string_lossy().into(),
+        codex_api_key: vec![KeyEntry { api_key: "codex-k".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    let app = App::new(base.clone(), dir.join("config.yaml"));
+    let proxy = serve(crate::server::router(app.clone())).await;
+    let client = reqwest::Client::new();
+    let models = |key: Option<&str>| {
+        let mut req = client.get(format!("{}/v1/models", proxy.url));
+        if let Some(k) = key {
+            req = req.bearer_auth(k);
+        }
+        req.send()
+    };
+
+    // 1. Empty (keyless local): open and valid without a key.
+    assert!(crate::client_keys_open(&app.cfg()));
+    assert_eq!(models(None).await.unwrap().status(), 200);
+
+    // 2. Named-only: not open; requires the named key.
+    let mut cfg = base.clone();
+    cfg.named_clients = vec![NamedClient {
+        id: "laptop".into(),
+        label: "Laptop".into(),
+        key: "fbx_laptop".into(),
+        ..Default::default()
+    }];
+    assert!(!crate::client_keys_open(&cfg));
+    app.set_config(cfg);
+    assert_eq!(models(None).await.unwrap().status(), 401);
+    assert_eq!(models(Some("fbx_laptop")).await.unwrap().status(), 200);
+
+    // 3. Shared-only: not open; requires a shared key.
+    let mut cfg = base.clone();
+    cfg.api_keys = vec!["shared-key".into()];
+    assert!(!crate::client_keys_open(&cfg));
+    app.set_config(cfg);
+    assert_eq!(models(None).await.unwrap().status(), 401);
+    assert_eq!(models(Some("fbx_laptop")).await.unwrap().status(), 401);
+    assert_eq!(models(Some("shared-key")).await.unwrap().status(), 200);
+
+    // 4. Mixed: not open; accepts both named and shared keys.
+    let mut cfg = base;
+    cfg.api_keys = vec!["shared-key".into()];
+    cfg.named_clients = vec![NamedClient {
+        id: "laptop".into(),
+        label: "Laptop".into(),
+        key: "fbx_laptop".into(),
+        ..Default::default()
+    }];
+    assert!(!crate::client_keys_open(&cfg));
+    app.set_config(cfg);
+    assert_eq!(models(None).await.unwrap().status(), 401);
+    assert_eq!(models(Some("fbx_laptop")).await.unwrap().status(), 200);
+    assert_eq!(models(Some("shared-key")).await.unwrap().status(), 200);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

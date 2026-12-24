@@ -50,6 +50,9 @@ mod schema;
 #[cfg(test)]
 mod schema_props;
 mod server;
+mod siwc;
+#[cfg(test)]
+mod siwc_tests;
 mod source;
 mod sse;
 #[cfg(test)]
@@ -109,12 +112,26 @@ enum Cmd {
     },
     /// Run the proxy server (default).
     Serve,
-    /// Sign in to an account: claude, codex, antigravity, kimi, xai, meta, devin, kiro or vertex.
+    /// Sign in to an account: claude, codex, antigravity, kimi, xai, meta, devin, kiro or vertex
+    /// (codex-device for Codex's device-code sign-in). `login siwc <account>` binds Sign in
+    /// with ChatGPT to a Codex sign-in.
     Login {
         provider: String,
+        /// siwc: the Codex sign-in to bind (account id, file name or email).
+        account: Option<String>,
+        /// Codex: bind Sign in with ChatGPT to this Codex sign-in (account id, file name or
+        /// email) instead of adding a sign-in.
+        #[arg(long, value_name = "ACCOUNT")]
+        siwc: Option<String>,
         /// Print the URL instead of opening a browser.
         #[arg(long)]
         no_browser: bool,
+        /// Codex: sign in with a code shown here instead of a browser redirect.
+        #[arg(long)]
+        device: bool,
+        /// Kimi: sign in on the international kimi.ai domain instead of kimi.com.
+        #[arg(long)]
+        global: bool,
         /// Vertex: path to a service account key (JSON).
         #[arg(long)]
         file: Option<PathBuf>,
@@ -131,28 +148,6 @@ enum Cmd {
     /// Show what the config and auth directory contain, without starting the server.
     /// Handy before switching from CLIProxyAPI.
     Check,
-    /// Run the push relay that gets notifications from any Fusebox to the iPhone and Android apps.
-    /// Needs APNs credentials, a Firebase service account JSON file, or both; a proxy in front adds HTTPS.
-    PushRelay {
-        #[arg(long, env = "FUSEBOX_RELAY_LISTEN", default_value = "127.0.0.1:4750")]
-        listen: std::net::SocketAddr,
-        /// Where it keeps its device list.
-        #[arg(long, env = "FUSEBOX_RELAY_STATE_DIR", default_value = "/var/lib/fusebox-push-relay")]
-        state_dir: PathBuf,
-        #[arg(long, env = "FUSEBOX_RELAY_TEAM_ID")]
-        team_id: Option<String>,
-        #[arg(long, env = "FUSEBOX_RELAY_KEY_ID")]
-        key_id: Option<String>,
-        /// The `AuthKey_<key-id>.p8` file.
-        #[arg(long, env = "FUSEBOX_RELAY_KEY_FILE")]
-        key_file: Option<PathBuf>,
-        /// The iPhone app's bundle ID.
-        #[arg(long, env = "FUSEBOX_RELAY_TOPIC", default_value = "com.digitalpals.fusebox")]
-        topic: String,
-        /// Firebase Admin SDK service account JSON file for Android (FCM).
-        #[arg(long, env = "FUSEBOX_RELAY_FCM_SERVICE_ACCOUNT_FILE")]
-        fcm_service_account_file: Option<PathBuf>,
-    },
 }
 
 fn main() -> Result<()> {
@@ -236,19 +231,6 @@ async fn run() -> Result<()> {
         }
         Some(Cmd::Usage { command }) => return usage::imports::run_command(command).await,
         Some(Cmd::Collector { command }) => return usage::collector::run_command(command).await,
-        Some(Cmd::PushRelay { listen, state_dir, team_id, key_id, key_file, topic, fcm_service_account_file }) => {
-            init_logging(false, config::LogFormat::Text);
-            let apns = match (team_id, key_id, key_file) {
-                (Some(team_id), Some(key_id), Some(key_file)) => {
-                    Some(config::Apns { team_id, key_id, key_file: key_file.to_string_lossy().into_owned(), topic })
-                }
-                (None, None, None) => None,
-                _ => anyhow::bail!("APNs on push-relay needs all of --team-id, --key-id and --key-file"),
-            };
-            let fcm = fcm_service_account_file
-                .map(|p| config::Fcm { service_account_file: p.to_string_lossy().into_owned() });
-            return push::relay::serve(push::relay::Settings { listen, state_dir, apns, fcm }).await;
-        }
         other => other,
     };
     let path = config_path(cli.config, |n| std::env::var(n).ok());
@@ -268,9 +250,26 @@ async fn run() -> Result<()> {
 
     let app = tokio::task::spawn_blocking(move || App::new(cfg, path)).await?;
     match command {
-        Some(Cmd::Login { provider, no_browser, file, location, start_url, region }) => {
+        Some(Cmd::Login { provider, account, siwc, no_browser, device, global, file, location, start_url, region }) => {
             let opts = mgmt::LoginOpts { start_url, region };
-            login(app, &provider, no_browser, file, &location, opts).await
+            let siwc = match (provider.as_str(), siwc, account) {
+                ("siwc", None, Some(account)) | ("siwc" | "codex", Some(account), None) => Some(account),
+                ("siwc", _, _) => anyhow::bail!("name the Codex sign-in once: fusebox login siwc <account>"),
+                (_, Some(_), _) => {
+                    anyhow::bail!("`--siwc` binds to a Codex sign-in: fusebox login codex --siwc <account>")
+                }
+                (_, None, Some(extra)) => anyhow::bail!("unexpected argument `{extra}`"),
+                (_, None, None) => None,
+            };
+            match siwc {
+                Some(account) => {
+                    if global {
+                        anyhow::bail!("`--global` is for kimi; Sign in with ChatGPT has no regional sign-in");
+                    }
+                    login_siwc(app, &account, no_browser, device).await
+                }
+                None => login(app, &provider, no_browser, device, global, file, &location, opts).await,
+            }
         }
         _ => serve(app).await,
     }
@@ -323,13 +322,32 @@ fn config_path(flag: Option<PathBuf>, get: impl Fn(&str) -> Option<String>) -> P
         .unwrap_or_else(|| PathBuf::from("config.yaml"))
 }
 
+/// Whether client requests require no API key: true only when neither shared
+/// `api-keys` nor `named-clients` are configured.
+pub(crate) fn client_keys_open(cfg: &Config) -> bool {
+    cfg.api_keys.is_empty() && cfg.named_clients.is_empty()
+}
+
+fn client_keys_summary(cfg: &Config) -> String {
+    if client_keys_open(cfg) {
+        "none (open)".to_string()
+    } else {
+        format!("{} named, {} shared", cfg.named_clients.len(), cfg.api_keys.len())
+    }
+}
+
+fn open_listener_warning(cfg: &Config) -> Option<String> {
+    if cfg.is_loopback() || !client_keys_open(cfg) {
+        return None;
+    }
+    let bind = if cfg.host.is_empty() { "0.0.0.0" } else { &cfg.host };
+    Some(format!("listening on {bind} without client keys: anyone who can reach this port can use your accounts"))
+}
+
 async fn serve(app: Arc<App>) -> Result<()> {
     let cfg = app.cfg();
-    if !cfg.is_loopback() && cfg.api_keys.is_empty() && cfg.named_clients.is_empty() {
-        tracing::warn!(
-            "listening on {} without api-keys: anyone who can reach this port can use your accounts",
-            cfg.host
-        );
+    if let Some(warning) = open_listener_warning(&cfg) {
+        tracing::warn!("{warning}");
     }
     let addr: SocketAddr = format!("{}:{}", if cfg.host.is_empty() { "0.0.0.0" } else { &cfg.host }, cfg.port)
         .parse()
@@ -685,19 +703,31 @@ async fn watch(app: Arc<App>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn login(
     app: Arc<App>,
     provider: &str,
     no_browser: bool,
+    device: bool,
+    global: bool,
     file: Option<PathBuf>,
     location: &str,
     opts: mgmt::LoginOpts,
 ) -> Result<()> {
-    let Some(provider) = Provider::parse(provider) else {
+    let Some(target) = mgmt::login_target(provider) else {
         anyhow::bail!(
-            "unknown provider `{provider}` (claude, codex, antigravity, kimi, xai, meta, devin, kiro, vertex)"
+            "unknown provider `{provider}` (claude, codex, codex-device, antigravity, kimi, kimi-global, xai, meta, devin, kiro, vertex)"
         )
     };
+    let provider = target.provider;
+    // Kimi, xAI and Meta always sign in with a device code.
+    let codex_device = provider == Provider::Codex && (device || target.codex_device);
+    if device && !matches!(provider, Provider::Codex | Provider::Kimi | Provider::Xai | Provider::Meta) {
+        anyhow::bail!("`--device` is for codex; {} signs in through the browser", provider.as_str());
+    }
+    if global && provider != Provider::Kimi {
+        anyhow::bail!("`--global` is for kimi; {} has no regional sign-in", provider.as_str());
+    }
     if provider == Provider::Vertex {
         let Some(path) = file else { anyhow::bail!("pass the service account key with --file key.json") };
         let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
@@ -705,7 +735,36 @@ async fn login(
         println!("\n✓ Added Vertex service account {label}");
         return Ok(());
     }
-    let (state, login) = mgmt::start_login_with(&app, provider, opts).await?;
+    let kimi_domain = if provider == Provider::Kimi {
+        Some(if global { device::kimi::DOMAIN_AI } else { target.kimi_domain.unwrap_or(device::kimi::DOMAIN_COM) })
+    } else {
+        None
+    };
+    let (state, login) = if codex_device {
+        mgmt::start_codex_device_login(&app).await?
+    } else {
+        mgmt::start_login_full(&app, provider, kimi_domain, opts).await?
+    };
+    finish_login(app, state, login, no_browser).await
+}
+
+/// Binds Sign in with ChatGPT to a Codex sign-in: OpenAI's authorization page, with the
+/// redirect on the loopback callback (port 1455) or pasted here.
+async fn login_siwc(app: Arc<App>, account: &str, no_browser: bool, device: bool) -> Result<()> {
+    if device {
+        anyhow::bail!("Sign in with ChatGPT has no device-code sign-in; use the browser redirect");
+    }
+    let acct = siwc::find_account(&app, account)?;
+    let (state, login) = mgmt::start_siwc_login(&app, &acct).await?;
+    println!(
+        "
+Binding Sign in with ChatGPT to {}",
+        acct.label
+    );
+    finish_login(app, state, login, no_browser).await
+}
+
+async fn finish_login(app: Arc<App>, state: String, login: mgmt::Login, no_browser: bool) -> Result<()> {
     if login.kind == "device" {
         println!(
             "\nOpen this URL and enter the code:\n\n  {}\n\n  code: \x1b[1m{}\x1b[0m\n",
@@ -740,7 +799,7 @@ async fn login(
         tokio::select! {
             Some(input) = rx.recv(), if login.kind != "device" => {
                 let (code, _) = mgmt::parse_pasted(&input);
-                match mgmt::complete_login(&app, &state, &code).await {
+                match mgmt::complete_login_with(&app, &state, &code, mgmt::pasted_client_id(&input).as_deref()).await {
                     Ok(label) => { println!("\n✓ Signed in as {label}"); return Ok(()); }
                     Err(e) => { println!("\n✗ {e:#}"); return Err(e); }
                 }
@@ -760,16 +819,23 @@ async fn login(
 fn check(path: &Path) -> Result<()> {
     let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let cfg = Config::parse(&text)?;
+    crate::clients::configure(&cfg.client_identities);
+    print!("{}", format_check(path, &cfg));
+    Ok(())
+}
+
+fn format_check(path: &Path, cfg: &Config) -> String {
+    use std::fmt::Write as _;
+
     let bind = if cfg.host.is_empty() { "0.0.0.0" } else { &cfg.host };
     let key = &cfg.management_key;
     let hashed = ["$2a$", "$2b$", "$2y$"].iter().any(|p| key.starts_with(p));
-    println!("\n  \x1b[1mFusebox\x1b[0m {} · {}\n", env!("CARGO_PKG_VERSION"), path.display());
-    println!("  listen       {bind}:{}{}", cfg.port, if cfg.tls.enable { " (https)" } else { "" });
-    println!(
-        "  client keys  {}",
-        if cfg.api_keys.is_empty() { "none (open)".to_string() } else { cfg.api_keys.len().to_string() }
-    );
-    println!(
+    let mut out = String::new();
+    let _ = writeln!(out, "\n  \x1b[1mFusebox\x1b[0m {} · {}\n", env!("CARGO_PKG_VERSION"), path.display());
+    let _ = writeln!(out, "  listen       {bind}:{}{}", cfg.port, if cfg.tls.enable { " (https)" } else { "" });
+    let _ = writeln!(out, "  client keys  {}", client_keys_summary(cfg));
+    let _ = writeln!(
+        out,
         "  dashboard    {}",
         match (key.is_empty(), hashed, cfg.management_allow_remote) {
             (true, _, _) => "localhost only, no key".to_string(),
@@ -780,26 +846,26 @@ fn check(path: &Path) -> Result<()> {
             ),
         }
     );
-    println!("  routing      {:?}, {} accounts per request", cfg.routing, cfg.request_retry.max(1));
-    println!(
+    let _ = writeln!(out, "  routing      {:?}, {} accounts per request", cfg.routing, cfg.request_retry.max(1));
+    let _ = writeln!(
+        out,
         "  affinity     {}, idle expiry {}s",
         if cfg.session_affinity { "on" } else { "off" },
         cfg.session_affinity_idle_seconds
     );
     if !cfg.proxy_url.is_empty() {
-        println!("  proxy        {}", cfg.proxy_url);
+        let _ = writeln!(out, "  proxy        {}", cfg.proxy_url);
     }
-    crate::clients::configure(&cfg.client_identities);
     let identities: Vec<String> =
         clients::CONFIGURABLE.iter().map(|c| format!("{c} {}", clients::version(c))).collect();
-    println!("  speaks as    {}", identities.join(", "));
+    let _ = writeln!(out, "  speaks as    {}", identities.join(", "));
     let dir = cfg.auth_dir();
-    println!("  auth dir     {}", dir.display());
+    let _ = writeln!(out, "  auth dir     {}", dir.display());
 
     let pool = accounts::Pool::default();
-    pool.reload(&cfg);
+    pool.reload(cfg);
     let all = pool.all();
-    println!("\n  accounts     {}", all.len());
+    let _ = writeln!(out, "\n  accounts     {}", all.len());
     let mut by: std::collections::BTreeMap<&str, (usize, usize)> = Default::default();
     for a in &all {
         let e = by.entry(a.provider.as_str()).or_default();
@@ -813,9 +879,9 @@ fn check(path: &Path) -> Result<()> {
         if keys > 0 {
             parts.push(format!("{keys} API key{}", if keys == 1 { "" } else { "s" }));
         }
-        println!("    {p:<14}{}", parts.join(", "));
+        let _ = writeln!(out, "    {p:<14}{}", parts.join(", "));
     }
-    println!("  models       {}", pool.models().len());
+    let _ = writeln!(out, "  models       {}", pool.models().len());
 
     let mut skipped = vec![];
     for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
@@ -829,14 +895,20 @@ fn check(path: &Path) -> Result<()> {
             skipped.push(format!("{} (type {kind})", p.file_name().unwrap_or_default().to_string_lossy()));
         }
     }
+    let mut trailing = false;
+    if let Some(warning) = open_listener_warning(cfg) {
+        let _ = writeln!(out, "\n  warning: {warning}");
+        trailing = true;
+    }
     if !cfg.ignored.is_empty() {
-        println!("\n  not used here: {}", cfg.ignored.join(", "));
+        let _ = writeln!(out, "{}  not used here: {}", if trailing { "" } else { "\n" }, cfg.ignored.join(", "));
+        trailing = true;
     }
     if !skipped.is_empty() {
-        println!("  skipped credential files: {}", skipped.join(", "));
+        let _ = writeln!(out, "{}  skipped credential files: {}", if trailing { "" } else { "\n" }, skipped.join(", "));
     }
-    println!();
-    Ok(())
+    let _ = writeln!(out);
+    out
 }
 
 #[cfg(test)]
@@ -885,6 +957,120 @@ mod tests {
         assert_eq!(config_path(None, env(&[("CLIPROXYAPI_RUST_CONFIG", "/old.yaml")])), PathBuf::from("/old.yaml"));
         assert_eq!(config_path(None, env(&[("FUSEBOX_CONFIG", "")])), PathBuf::from("config.yaml"));
         assert_eq!(config_path(None, env(&[])), PathBuf::from("config.yaml"));
+    }
+
+    #[test]
+    fn client_keys_open_and_summary_cover_empty_named_shared_and_mixed() {
+        let named = |id: &str| config::NamedClient {
+            id: id.into(),
+            label: id.into(),
+            key: format!("fbx_{id}"),
+            ..Default::default()
+        };
+
+        let empty = Config::default();
+        assert!(client_keys_open(&empty));
+        assert_eq!(client_keys_summary(&empty), "none (open)");
+
+        let named_only = Config { named_clients: vec![named("laptop")], ..Default::default() };
+        assert!(!client_keys_open(&named_only));
+        assert_eq!(client_keys_summary(&named_only), "1 named, 0 shared");
+
+        let shared_only = Config { api_keys: vec!["k1".into(), "k2".into()], ..Default::default() };
+        assert!(!client_keys_open(&shared_only));
+        assert_eq!(client_keys_summary(&shared_only), "0 named, 2 shared");
+
+        let mixed = Config {
+            api_keys: vec!["k1".into()],
+            named_clients: vec![named("laptop"), named("ci")],
+            ..Default::default()
+        };
+        assert!(!client_keys_open(&mixed));
+        assert_eq!(client_keys_summary(&mixed), "2 named, 1 shared");
+    }
+
+    #[test]
+    fn open_listener_warning_flags_only_non_loopback_without_client_keys() {
+        let named = config::NamedClient {
+            id: "laptop".into(),
+            label: "Laptop".into(),
+            key: "fbx_laptop".into(),
+            ..Default::default()
+        };
+
+        // Keyless local listeners remain valid without a warning.
+        for host in ["127.0.0.1", "localhost", "::1"] {
+            let cfg = Config { host: host.into(), ..Default::default() };
+            assert!(client_keys_open(&cfg));
+            assert_eq!(open_listener_warning(&cfg), None, "loopback {host} should not warn");
+        }
+
+        // Non-loopback listeners with no keys warn (including empty host, which binds 0.0.0.0).
+        for (host, shown) in [("0.0.0.0", "0.0.0.0"), ("", "0.0.0.0"), ("10.10.0.6", "10.10.0.6"), ("::", "::")] {
+            let cfg = Config { host: host.into(), ..Default::default() };
+            let warning = open_listener_warning(&cfg).expect("non-loopback open listener must warn");
+            assert!(warning.contains(shown) && warning.contains("without client keys"), "{warning}");
+        }
+
+        // Any configured key (named, shared or both) clears the non-loopback warning.
+        for cfg in [
+            Config { host: "0.0.0.0".into(), named_clients: vec![named.clone()], ..Default::default() },
+            Config { host: "0.0.0.0".into(), api_keys: vec!["shared".into()], ..Default::default() },
+            Config {
+                host: "0.0.0.0".into(),
+                api_keys: vec!["shared".into()],
+                named_clients: vec![named],
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(open_listener_warning(&cfg), None);
+        }
+    }
+
+    #[test]
+    fn format_check_reports_client_key_counts_and_non_loopback_warning() {
+        let dir = std::env::temp_dir().join(format!("fusebox-check-report-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.yaml");
+        let auth_dir = dir.join("auth");
+        std::fs::create_dir_all(&auth_dir).unwrap();
+
+        let auth_dir_yaml = serde_json::to_string(&auth_dir.to_string_lossy()).unwrap();
+        let render = |extra: &str| {
+            let yaml = format!("auth-dir: {auth_dir_yaml}\n{extra}");
+            let cfg = Config::parse(&yaml).unwrap();
+            format_check(&cfg_path, &cfg)
+        };
+
+        // Empty on loopback: open, no warning.
+        let local_open = render("host: 127.0.0.1\n");
+        assert!(local_open.contains("  client keys  none (open)\n"), "{local_open}");
+        assert!(!local_open.contains("warning:"), "{local_open}");
+
+        // Empty on non-loopback: open + warning.
+        let remote_open = render("host: 0.0.0.0\n");
+        assert!(remote_open.contains("  client keys  none (open)\n"), "{remote_open}");
+        assert!(remote_open.contains("  warning: listening on 0.0.0.0 without client keys"), "{remote_open}");
+
+        // Named-only on non-loopback: shows named + shared counts, no warning.
+        let named_only =
+            render("host: 0.0.0.0\nnamed-clients:\n  - id: laptop\n    label: Laptop\n    key: fbx_laptop\n");
+        assert!(named_only.contains("  client keys  1 named, 0 shared\n"), "{named_only}");
+        assert!(!named_only.contains("none (open)") && !named_only.contains("warning:"), "{named_only}");
+
+        // Shared-only on non-loopback: shows counts, no warning.
+        let shared_only = render("host: 0.0.0.0\napi-keys:\n  - k1\n  - k2\n");
+        assert!(shared_only.contains("  client keys  0 named, 2 shared\n"), "{shared_only}");
+        assert!(!shared_only.contains("warning:"), "{shared_only}");
+
+        // Mixed on non-loopback: shows both counts, no warning.
+        let mixed = render(
+            "host: 0.0.0.0\napi-keys:\n  - k1\nnamed-clients:\n  - id: laptop\n    label: Laptop\n    key: fbx_laptop\n  - id: ci\n    label: CI\n    key: fbx_ci\n",
+        );
+        assert!(mixed.contains("  client keys  2 named, 1 shared\n"), "{mixed}");
+        assert!(!mixed.contains("warning:"), "{mixed}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

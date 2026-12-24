@@ -633,7 +633,13 @@ pub fn prepare(t: &Target, mut body: Value) -> Prepared {
         ("amz-sdk-invocation-id".into(), uuid::Uuid::new_v4().to_string()),
         ("amz-sdk-request".into(), "attempt=1; max=2".into()),
     ];
-    Prepared { url: format!("{}/generateAssistantResponse", data_plane(&c.region)), headers, body, raw: None }
+    Prepared {
+        url: format!("{}/generateAssistantResponse", data_plane(&c.region)),
+        headers,
+        body,
+        raw: None,
+        tool_restore: None,
+    }
 }
 
 // --------------------------------------------------------------------- stream

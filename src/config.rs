@@ -53,6 +53,20 @@ pub struct Config {
     pub session_affinity: bool,
     /// Forget inactive sessions after this many seconds (default one day).
     pub session_affinity_idle_seconds: u64,
+    /// A subagent's first request goes to the account its parent session is on, so the
+    /// two share a prompt cache (CLIProxyAPI's `routing.session-affinity-subagents`).
+    pub session_affinity_subagents: bool,
+    /// Which failures move an established session to another account: `quota` (default),
+    /// `any` or `never` (CLIProxyAPI's `routing.session-affinity-rebind-on`).
+    pub session_affinity_rebind_on: RebindOn,
+    /// Models whose sessions never leave their account, whatever `session-affinity-rebind-on`
+    /// says. Matched without case or a reasoning suffix (`claude-fable-5-2(high)`); `*` works.
+    pub session_affinity_rebind_on_models: Vec<String>,
+    /// Requests one account may have in flight at once; 0 is unlimited. A credential file's
+    /// `max_concurrent` or an API key's `max-concurrent` overrides it for that account.
+    pub max_concurrent_per_account: usize,
+    /// How long a request waits for a slot on a full account before a 429.
+    pub account_concurrency_wait_seconds: u64,
     /// Rotate generated provider sessions after inactivity, independently of routing.
     pub provider_session_idle_seconds: u64,
     /// Derived cache-key scope and handling of incompatible explicit cache hints.
@@ -63,12 +77,28 @@ pub struct Config {
     pub stream_limits: crate::stream_limits::Limits,
     /// Keep an upstream websocket open to Codex when clients connect over websocket.
     pub codex_websockets: bool,
+    /// Compress ChatGPT Codex OAuth HTTP `/responses` request bodies with zstd.
+    pub codex_request_compression: bool,
+    /// How Fusebox names itself to OpenAI for Sign in with ChatGPT: the agent name a first
+    /// bind asks for, and the start of its requests' User-Agent (CLIProxyAPI's
+    /// `oauth.providers.codex.signin-with-chatgpt-identifier`).
+    pub signin_with_chatgpt_identifier: String,
     /// Rewrite non-Claude-Code requests on Claude OAuth accounts so they look like Claude Code.
     pub claude_cloak: bool,
     /// Send Claude fast mode (`speed: "fast"`) to subscription accounts as asked. Off by
     /// default: subscriptions bill fast mode to usage credits only, and without credits
     /// Anthropic refuses it with a 429, so Fusebox sends those requests at standard speed.
     pub claude_subscription_fast_mode: bool,
+    /// Gzip-compress large request bodies sent to Anthropic's own API for Claude accounts
+    /// (CLIProxyAPI's `upstream.claude.upstream-request-compression`). Off by default. An
+    /// endpoint that refuses a compressed body gets that request again uncompressed, and
+    /// only uncompressed ones from then on.
+    pub claude_request_compression: bool,
+    /// Seconds to pause all direct-proxy Antigravity accounts after any one receives a
+    /// `TOS_VIOLATION*` 403 (`0` = disabled; CLIProxyAPI's
+    /// `oauth.providers.antigravity.tos-pause-window`). Never affects watch-only accounts
+    /// or other providers.
+    pub antigravity_tos_pause_seconds: u64,
     /// Check Claude and ChatGPT subscriptions for banked rate-limit resets and allow
     /// spending them from the dashboard. Off by default: it uses unofficial endpoints.
     pub banked_resets: bool,
@@ -85,16 +115,6 @@ pub struct Config {
     /// Which faults send a push notification to the devices that turned them on.
     #[serde(skip_serializing_if = "Notifications::is_default")]
     pub notifications: Notifications,
-    /// Native push for the Fusebox iPhone app, through Apple's push service.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub apns: Option<Apns>,
-    /// Native push for the Fusebox Android app, through Firebase Cloud Messaging.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub fcm: Option<Fcm>,
-    /// The push relay mobile apps without direct push keys get their notifications through;
-    /// empty turns it off.
-    #[serde(skip_serializing_if = "is_default_push_relay")]
-    pub push_relay: String,
     /// Only route unprefixed model names to accounts without a `prefix`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub force_model_prefix: bool,
@@ -227,6 +247,68 @@ impl<'de> Deserialize<'de> for Routing {
     }
 }
 
+/// When an established session may leave its account for another.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum RebindOn {
+    /// Every failure that sends a request to another account moves the session there.
+    Any,
+    /// Only spent quota, or an account that is switched off, gone or can't serve the model,
+    /// moves the session. A rate limit or failed attempt sends one request elsewhere.
+    #[default]
+    Quota,
+    /// The session stays on its account: its errors are the answer, and no request of it goes
+    /// to another account. Only an account removed from the config lets the session go.
+    Never,
+}
+
+/// `any`, `quota` or `never`, in any case; empty is the default.
+impl<'de> Deserialize<'de> for RebindOn {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = Option::<String>::deserialize(d)?.unwrap_or_default();
+        match s.trim().to_ascii_lowercase().as_str() {
+            "any" => Ok(RebindOn::Any),
+            "" | "quota" => Ok(RebindOn::Quota),
+            "never" => Ok(RebindOn::Never),
+            other => Err(serde::de::Error::custom(format!(
+                "session-affinity-rebind-on must be any, quota or never, not \"{other}\""
+            ))),
+        }
+    }
+}
+
+/// A model name as `session-affinity-rebind-on-models` compares it: no reasoning suffix, no case.
+fn rebind_model_key(model: &str) -> String {
+    crate::ir::split_model_suffix(model.trim()).0.to_ascii_lowercase()
+}
+
+impl Config {
+    /// The name Sign in with ChatGPT gives OpenAI: the configured identifier, or
+    /// "Fusebox" when it is blank.
+    pub fn siwc_identifier(&self) -> &str {
+        match self.signin_with_chatgpt_identifier.trim() {
+            "" => crate::siwc::DEFAULT_IDENTIFIER,
+            name => name,
+        }
+    }
+
+    /// The rebind policy for a session's request for `model`, served on its account as
+    /// `upstream` when that is known.
+    pub fn rebind_on(&self, model: &str, upstream: Option<&str>) -> RebindOn {
+        if !self.session_affinity_rebind_on_models.is_empty() {
+            let names: Vec<String> = std::iter::once(model).chain(upstream).map(rebind_model_key).collect();
+            let listed = self.session_affinity_rebind_on_models.iter().any(|pattern| {
+                let pattern = rebind_model_key(pattern);
+                names.iter().any(|name| crate::accounts::wildcard(&pattern, name))
+            });
+            if listed {
+                return RebindOn::Never;
+            }
+        }
+        self.session_affinity_rebind_on
+    }
+}
+
 fn lenient_u32<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
     let v = Yaml::deserialize(d)?;
     Ok(v.as_i64().map(|n| n.clamp(0, u32::MAX as i64) as u32).unwrap_or(3))
@@ -272,6 +354,10 @@ pub struct NamedClient {
     /// Estimated spend per month at API list prices.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usd_per_month: Option<f64>,
+    /// Allow this client to read its own monthly USD budget from `GET /v1/usage/me`
+    /// (for Codex's `usage_url` integration). Off by default and omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub codex_usage: bool,
     /// The last day the key works (`2026-12-31`), in the server's time zone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires: Option<chrono::NaiveDate>,
@@ -340,35 +426,6 @@ impl Notifications {
     }
 }
 
-/// The Apple Push Notification service key that sends to the iPhone app: a token
-/// signing key (`AuthKey_<key-id>.p8`) from the developer account the app is signed with.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct Apns {
-    pub team_id: String,
-    pub key_id: String,
-    pub key_file: String,
-    /// The app's bundle ID.
-    #[serde(default = "default_apns_topic")]
-    pub topic: String,
-}
-
-/// Direct Firebase Cloud Messaging push for the Android app, using a Firebase Admin SDK
-/// service account JSON key file.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct Fcm {
-    pub service_account_file: String,
-}
-
-fn is_default_push_relay(url: &String) -> bool {
-    url == crate::push::relay::DEFAULT_URL
-}
-
-fn default_apns_topic() -> String {
-    "com.digitalpals.fusebox".into()
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "kebab-case", default)]
 pub struct OAuthAlias {
@@ -405,6 +462,10 @@ pub struct KeyEntry {
     /// Higher goes first: accounts below the highest ready priority only take over.
     #[serde(skip_serializing_if = "is_zero")]
     pub priority: i32,
+    /// Requests this key may have in flight at once, instead of `max-concurrent-per-account`;
+    /// 0 is unlimited.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_concurrent: Option<usize>,
 }
 
 fn is_zero(n: &i32) -> bool {
@@ -438,6 +499,10 @@ pub struct CompatEntry {
     pub disabled: bool,
     #[serde(skip_serializing_if = "is_zero")]
     pub priority: i32,
+    /// Requests each of its keys may have in flight at once, instead of
+    /// `max-concurrent-per-account`; 0 is unlimited.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_concurrent: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -477,6 +542,11 @@ impl Default for Config {
             five_hour_reserve_percent: 30,
             session_affinity: true,
             session_affinity_idle_seconds: 86_400,
+            session_affinity_subagents: true,
+            session_affinity_rebind_on: RebindOn::Quota,
+            session_affinity_rebind_on_models: vec![],
+            max_concurrent_per_account: 0,
+            account_concurrency_wait_seconds: 30,
             provider_session_idle_seconds: 1800,
             prompt_cache: Default::default(),
             translation: Default::default(),
@@ -484,8 +554,12 @@ impl Default for Config {
             request_limits: Default::default(),
             stream_limits: Default::default(),
             codex_websockets: true,
+            codex_request_compression: true,
+            signin_with_chatgpt_identifier: crate::siwc::DEFAULT_IDENTIFIER.into(),
             claude_cloak: true,
             claude_subscription_fast_mode: false,
+            claude_request_compression: false,
+            antigravity_tos_pause_seconds: 0,
             banked_resets: false,
             banked_reset_policy: Default::default(),
             window_starter: Default::default(),
@@ -493,9 +567,6 @@ impl Default for Config {
             log_format: LogFormat::Text,
             tls: Tls::default(),
             notifications: Notifications::default(),
-            apns: None,
-            fcm: None,
-            push_relay: crate::push::relay::DEFAULT_URL.into(),
             force_model_prefix: false,
             oauth_model_alias: BTreeMap::new(),
             oauth_excluded_models: BTreeMap::new(),
@@ -552,6 +623,11 @@ latency-routing: false     # break exact smart-quota ties for new sessions using
 five-hour-reserve-percent: 30 # smart-quota: keep this 5-hour share for sessions already on an account
 session-affinity: true      # keep a session on its subscription until quota is exhausted
 session-affinity-idle-seconds: 86400 # expire assignments after a day without requests
+# session-affinity-subagents: true   # a subagent's first request joins its parent session's account
+# session-affinity-rebind-on: quota   # when a session leaves its account: quota | any | never
+# session-affinity-rebind-on-models: [] # models whose sessions never leave their account
+# max-concurrent-per-account: 0       # requests in flight per account; 0 is unlimited
+# account-concurrency-wait-seconds: 30 # how long a request waits for a free slot
 prompt-cache:
   scope: session           # session | client | workspace (x-fusebox-cache-workspace)
   namespace: ""            # optional shared prompt/tool version
@@ -573,8 +649,11 @@ stream-limits:
   bootstrap-bytes: 2097152 # after the first event, release buffered chunks at this threshold
   pre-output-timeout-seconds: 0 # optional combined headers/first-event deadline; expiry is terminal
 codex-websockets: true      # native upstream websocket for Codex websocket clients
+codex-request-compression: true # zstd-compress ChatGPT Codex OAuth HTTP request bodies
+# signin-with-chatgpt-identifier: Fusebox # how Sign in with ChatGPT names Fusebox to OpenAI
 claude-cloak: true          # make non-Claude-Code clients look like Claude Code on OAuth accounts
 claude-subscription-fast-mode: false # pass fast mode to Claude subscriptions (needs usage credits)
+claude-request-compression: false # gzip large request bodies to api.anthropic.com
 banked-resets: false        # show and spend banked Claude/ChatGPT limit resets (unofficial endpoints)
 window-starter:
   mode: off                # off | always | working-hours; sends small subscription requests
@@ -611,23 +690,6 @@ usage:
 #   webhooks:                  # the same notifications in chat: Discord, Slack, Teams, Telegram, ntfy or any URL
 #     - https://discord.com/api/webhooks/...
 
-# The same notifications for the Fusebox iPhone app, sent through Apple's push service
-# with a key from the Apple developer account the app is signed with.
-# apns:
-#   team-id: ABCDE12345
-#   key-id: KEY1234567
-#   key-file: /path/to/AuthKey_KEY1234567.p8
-#   topic: com.digitalpals.fusebox   # the app's bundle ID
-#
-# Direct notifications for the Fusebox Android app, sent through Firebase Cloud Messaging
-# with a Firebase service account JSON key.
-# fcm:
-#   service-account-file: /path/to/firebase-service-account.json
-#
-# Without apns or fcm, the apps get them through the Fusebox push relay, sealed so the relay
-# can't read them. Another relay, or "" to turn it off:
-# push-relay: https://push.whombat.com
-
 # Models released after this Fusebox version, served until it knows them. The dashboard's
 # "Add model" writes here; an entry is removed once Fusebox or the provider lists the model.
 # extra-models:
@@ -650,6 +712,7 @@ named-clients: []
 #    requests-per-minute: 60
 #    tokens-per-day: 5000000             # input + output; cache reads don't count
 #    usd-per-month: 100                  # estimated at API list prices
+#    codex-usage: true                   # opt in to GET /v1/usage/me for Codex /status
 #    expires: 2026-12-31
 #    addresses: [10.10.0.0/24]           # only from these addresses or ranges
 
@@ -691,6 +754,19 @@ openai-compatibility: []
 
 /// An upstream proxy URL with a scheme Fusebox can use. A proxy that can't be used must
 /// never quietly turn into a direct connection, so anything else is refused.
+/// Sign in with ChatGPT's identifier goes into a User-Agent header: printable ASCII
+/// only (no CR, LF or other control characters), at most 128 characters. Empty means the
+/// default.
+pub fn check_siwc_identifier(value: &str) -> Result<(), String> {
+    if value.len() > 128 {
+        return Err("use at most 128 characters".into());
+    }
+    if !value.bytes().all(|b| (b' '..=b'~').contains(&b)) {
+        return Err("use printable ASCII only, without line breaks or control characters".into());
+    }
+    Ok(())
+}
+
 pub fn check_proxy_url(value: &str) -> Result<(), String> {
     let value = value.trim();
     if value.is_empty() || value == "direct" || value == "none" {
@@ -827,9 +903,23 @@ impl Config {
         cfg.banked_reset_policy.validate().map_err(anyhow::Error::msg)?;
         cfg.window_starter.validate()?;
         anyhow::ensure!(
+            cfg.antigravity_tos_pause_seconds <= 30 * 86_400,
+            "antigravity-tos-pause-seconds must be between 0 and 2592000"
+        );
+        anyhow::ensure!(
             (1..=86_400).contains(&cfg.provider_session_idle_seconds),
             "provider-session-idle-seconds must be between 1 and 86400"
         );
+        anyhow::ensure!(
+            cfg.session_affinity_rebind_on_models.iter().all(|m| !m.trim().is_empty()),
+            "session-affinity-rebind-on-models has an empty model name"
+        );
+        anyhow::ensure!(
+            cfg.account_concurrency_wait_seconds <= 600,
+            "account-concurrency-wait-seconds must be between 0 and 600"
+        );
+        check_siwc_identifier(&cfg.signin_with_chatgpt_identifier)
+            .map_err(|e| anyhow::anyhow!("signin-with-chatgpt-identifier: {e}"))?;
         for (provider, names) in &cfg.upstream_header_allowlist {
             anyhow::ensure!(
                 matches!(provider.as_str(), "claude" | "codex"),
@@ -942,23 +1032,6 @@ impl Config {
         );
         for hook in &cfg.notifications.webhooks {
             check_webhook_url(hook).map_err(|e| anyhow::anyhow!("notifications.webhooks: {e}"))?;
-        }
-        if let Some(apns) = &cfg.apns {
-            let id = |s: &str| s.len() == 10 && s.chars().all(|c| c.is_ascii_alphanumeric());
-            anyhow::ensure!(id(&apns.team_id), "apns.team-id: use the 10-character team ID");
-            anyhow::ensure!(id(&apns.key_id), "apns.key-id: use the 10-character key ID");
-            anyhow::ensure!(!apns.key_file.trim().is_empty(), "apns.key-file: name the .p8 key file");
-            anyhow::ensure!(!apns.topic.trim().is_empty(), "apns.topic: name the app's bundle ID");
-        }
-        if let Some(fcm) = &cfg.fcm {
-            anyhow::ensure!(
-                !fcm.service_account_file.trim().is_empty(),
-                "fcm.service-account-file: name the Firebase service account JSON file"
-            );
-        }
-        if !cfg.push_relay.is_empty() {
-            let url = url::Url::parse(&cfg.push_relay).map_err(|_| anyhow::anyhow!("push-relay: not a URL"))?;
-            anyhow::ensure!(url.scheme() == "https" || url.host_str() == Some("127.0.0.1"), "push-relay: use https");
         }
         for (name, caps) in &cfg.model_capabilities {
             anyhow::ensure!(!name.trim().is_empty(), "model-capabilities: empty model name");
@@ -1096,6 +1169,41 @@ mod tests {
     }
 
     #[test]
+    fn session_and_concurrency_settings_default_parse_and_reject_bad_values() {
+        let cfg = Config::parse("port: 8317\n").unwrap();
+        assert!(cfg.session_affinity_subagents);
+        assert_eq!(cfg.session_affinity_rebind_on, RebindOn::Quota);
+        assert!(cfg.session_affinity_rebind_on_models.is_empty());
+        assert_eq!((cfg.max_concurrent_per_account, cfg.account_concurrency_wait_seconds), (0, 30));
+        assert_eq!(cfg.rebind_on("claude-opus-5-5", None), RebindOn::Quota);
+        for (text, expected) in [("ANY", RebindOn::Any), ("never", RebindOn::Never), ("\"\"", RebindOn::Quota)] {
+            let cfg = Config::parse(&format!("session-affinity-rebind-on: {text}\n")).unwrap();
+            assert_eq!(cfg.session_affinity_rebind_on, expected, "{text}");
+        }
+        let text = "claude-api-key:\n  - api-key: k\n    max-concurrent: 3\nopenai-compatibility:\n  - name: local\n    base-url: http://127.0.0.1:9/v1\n    api-keys: [k]\n    max-concurrent: 2\n";
+        let cfg = Config::parse(text).unwrap();
+        assert_eq!(
+            (cfg.claude_api_key[0].max_concurrent, cfg.openai_compatibility[0].max_concurrent),
+            (Some(3), Some(2))
+        );
+        for bad in [
+            "session-affinity-rebind-on: sometimes\n",
+            "session-affinity-rebind-on-models: [\"\"]\n",
+            "account-concurrency-wait-seconds: 601\n",
+        ] {
+            assert!(Config::parse(bad).is_err(), "{bad}");
+        }
+        // The settings round-trip through the saved form.
+        let cfg = Config::parse("session-affinity-rebind-on: any\nsession-affinity-rebind-on-models: [x]\n").unwrap();
+        let saved = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(saved["session-affinity-rebind-on"], "any");
+        assert_eq!(saved["session-affinity-rebind-on-models"], serde_json::json!(["x"]));
+        assert_eq!(saved["max-concurrent-per-account"], 0);
+        assert_eq!(saved["session-affinity-subagents"], true);
+        assert!(saved["claude-api-key"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
     fn the_template_names_fusebox() {
         let t = TEMPLATE;
         assert!(t.starts_with("# Fusebox configuration."));
@@ -1140,36 +1248,12 @@ mod tests {
     }
 
     #[test]
-    fn apns_settings_are_checked() {
+    fn settings_of_the_removed_phone_apps_still_load() {
         let cfg = Config::parse(
-            "apns:\n  team-id: ABCDE12345\n  key-id: KEY1234567\n  key-file: /etc/fusebox/AuthKey_KEY1234567.p8\n",
+            "port: 8400\napns:\n  team-id: ABCDE12345\n  key-id: KEY1234567\n  key-file: k.p8\nfcm:\n  service-account-file: f.json\npush-relay: ''\n",
         )
         .unwrap();
-        let apns = cfg.apns.as_ref().unwrap();
-        assert_eq!((apns.team_id.as_str(), apns.topic.as_str()), ("ABCDE12345", "com.digitalpals.fusebox"));
-        assert!(Config::parse("").unwrap().apns.is_none());
-        assert!(!crate::yaml::to_string(&Config::default()).unwrap().contains("apns"), "unset, it isn't written");
-        for (text, problem) in [
-            ("apns: {team-id: ABC, key-id: KEY1234567, key-file: k.p8}", "team-id"),
-            ("apns: {team-id: ABCDE12345, key-id: KEY1234567, key-file: ''}", "key-file"),
-            ("apns: {team-id: ABCDE12345, key-id: KEY1234567, key-file: k.p8, topic: ' '}", "topic"),
-        ] {
-            assert!(format!("{:#}", Config::parse(text).unwrap_err()).contains(problem), "{text}");
-        }
-        assert!(Config::parse("apns: {team-id: ABCDE12345, key-id: KEY1234567, key-file: k.p8, key: x}").is_err());
-    }
-
-    #[test]
-    fn fcm_settings_are_checked() {
-        let cfg = Config::parse("fcm:\n  service-account-file: /etc/fusebox/firebase.json\n").unwrap();
-        assert_eq!(cfg.fcm.as_ref().unwrap().service_account_file, "/etc/fusebox/firebase.json");
-        assert!(Config::parse("").unwrap().fcm.is_none());
-        assert!(!crate::yaml::to_string(&Config::default()).unwrap().contains("fcm"), "unset, it isn't written");
-        assert!(
-            format!("{:#}", Config::parse("fcm: {service-account-file: ' '}").unwrap_err())
-                .contains("service-account-file")
-        );
-        assert!(Config::parse("fcm: {service-account-file: f.json, extra: 1}").is_err());
+        assert_eq!(cfg.port, 8400, "an old config.yaml keeps working; the settings do nothing");
     }
 
     #[test]
@@ -1209,5 +1293,34 @@ mod tests {
         // Unset, they stay out of the settings the dashboard reads.
         let values = serde_json::to_value(&defaults).unwrap();
         assert!(values.get("trusted-proxies").is_none() && values.get("proxy-protocol-port").is_none());
+    }
+
+    #[test]
+    fn named_client_codex_usage_defaults_false_and_omits_when_false() {
+        let off = Config::parse("named-clients:\n  - id: laptop\n    label: Laptop\n    key: fbx_laptop\n").unwrap();
+        assert!(!off.named_clients[0].codex_usage);
+        let off_json = serde_json::to_value(&off.named_clients[0]).unwrap();
+        assert!(off_json.get("codex-usage").is_none(), "false must stay omitted: {off_json}");
+        let off_yaml = crate::yaml::to_string(&off.named_clients[0]).unwrap();
+        assert!(!off_yaml.contains("codex-usage"), "{off_yaml}");
+
+        let explicit_false = Config::parse(
+            "named-clients:\n  - id: laptop\n    label: Laptop\n    key: fbx_laptop\n    codex-usage: false\n",
+        )
+        .unwrap();
+        assert!(!explicit_false.named_clients[0].codex_usage);
+        assert!(serde_json::to_value(&explicit_false.named_clients[0]).unwrap().get("codex-usage").is_none());
+
+        let on = Config::parse(
+            "named-clients:\n  - id: laptop\n    label: Laptop\n    key: fbx_laptop\n    usd-per-month: 100\n    codex-usage: true\n",
+        )
+        .unwrap();
+        assert!(on.named_clients[0].codex_usage);
+        let on_json = serde_json::to_value(&on.named_clients[0]).unwrap();
+        assert_eq!(on_json["codex-usage"], true);
+        let on_yaml = crate::yaml::to_string(&on.named_clients[0]).unwrap();
+        assert!(on_yaml.contains("codex-usage: true"), "{on_yaml}");
+        let back: NamedClient = serde_json::from_value(crate::yaml::from_str(&on_yaml).unwrap()).unwrap();
+        assert_eq!(back, on.named_clients[0]);
     }
 }

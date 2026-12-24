@@ -127,6 +127,11 @@ struct Session {
     /// The access token the upstream handshake used, so a later 401 on that socket is
     /// told about that token rather than a newer one on file. Never logged.
     upstream_token: Option<String>,
+    /// The upstream socket is on the account's Sign in with ChatGPT grant.
+    upstream_siwc: bool,
+    /// The grant generation (`siwc_generation`) the socket was opened on: a renewed,
+    /// rebound, unbound or switched grant opens a new one.
+    upstream_siwc_generation: u64,
     key: Option<String>,
     source: Option<&'static str>,
     pending_selection: Option<crate::affinity::Selected>,
@@ -144,6 +149,8 @@ impl Default for Session {
             upstream_identity_epoch: 0,
             upstream_session: None,
             upstream_token: None,
+            upstream_siwc: false,
+            upstream_siwc_generation: 0,
             key: None,
             source: None,
             pending_selection: None,
@@ -160,6 +167,8 @@ impl Session {
         self.upstream_identity_epoch = 0;
         self.upstream_session = None;
         self.upstream_token = None;
+        self.upstream_siwc = false;
+        self.upstream_siwc_generation = 0;
         self.upstream.take()
     }
 
@@ -269,6 +278,74 @@ fn message_bytes(message: &Message) -> usize {
     }
 }
 
+/// Extracts bounded HTTP-like headers carried inside a Codex WebSocket `error` frame.
+fn ws_error_headers(v: &Value) -> reqwest::header::HeaderMap {
+    const MAX_HEADERS: usize = 64;
+    const MAX_VALUE_LEN: usize = 1024;
+    let mut out = reqwest::header::HeaderMap::new();
+    let candidates = [
+        v.get("response").and_then(|r| r.get("error")).and_then(|e| e.get("headers")),
+        v.get("error").and_then(|e| e.get("headers")),
+        v.get("body").and_then(|b| b.get("headers")),
+        v.get("headers"),
+    ];
+    for map in candidates.into_iter().flatten().filter_map(Value::as_object) {
+        for (key, value) in map {
+            if out.len() >= MAX_HEADERS {
+                return out;
+            }
+            let Ok(name) = reqwest::header::HeaderName::from_bytes(key.trim().as_bytes()) else {
+                continue;
+            };
+            if out.contains_key(&name) {
+                continue;
+            }
+            let raw = match value {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                Value::Bool(b) => b.to_string(),
+                _ => continue,
+            };
+            if raw.trim().is_empty() || raw.len() > MAX_VALUE_LEN {
+                continue;
+            }
+            if let Ok(val) = reqwest::header::HeaderValue::from_str(&raw) {
+                out.insert(name, val);
+            }
+        }
+    }
+    out
+}
+
+fn normalize_ws_error_frame(raw: Utf8Bytes, v: &mut Value, cf_1010: bool) -> Utf8Bytes {
+    let kind = v["type"].as_str().unwrap_or_default();
+    let mut changed = false;
+    let mut fix_code = |obj: &mut serde_json::Map<String, Value>| {
+        if cf_1010 {
+            obj.insert("code".into(), "unauthorized_client".into());
+            changed = true;
+        } else if let Some(code) = obj.get_mut("code")
+            && !code.is_string()
+            && !code.is_null()
+        {
+            *code = Value::String(code.to_string());
+            changed = true;
+        }
+    };
+    if kind == "error" {
+        if let Some(err) = v.get_mut("error").and_then(Value::as_object_mut) {
+            fix_code(err);
+        } else if let Some(root) = v.as_object_mut() {
+            fix_code(root);
+        }
+    } else if kind == "response.failed"
+        && let Some(err) = v.get_mut("response").and_then(|r| r.get_mut("error")).and_then(Value::as_object_mut)
+    {
+        fix_code(err);
+    }
+    if changed { v.to_string().into() } else { raw }
+}
+
 fn error_event(status: u16, body: &Value) -> String {
     let mut err = if body["error"].is_object() {
         body["error"].clone()
@@ -369,6 +446,8 @@ pub async fn handle(app: Arc<App>, headers: HeaderMap, auth: crate::server::Clie
         if let Some(o) = body.as_object_mut() {
             o.remove("type");
         }
+        // Drain stale interrupts before this turn starts accepting its own.
+        while let Some(Ok(_)) = sess.interrupts.as_mut().map(|rx| rx.try_recv()) {}
         // Continue reading the client during setup, upload, generation and writes.
         // Dropping this future cancels the HTTP body or native socket immediately.
         let downstream = crate::diagnostics::Downstream::default();
@@ -499,33 +578,44 @@ async fn turn(
             crate::server::address_used(app, client, source);
         }
     }
+    let mut recovery = proxy::Recovery::default();
     if cfg.codex_websockets {
-        match native_turn(app, headers, sess, &mut body, full.as_ref(), tx).await {
-            Native::Done => {
-                app.stats.performance.lock().websocket("native");
-                sess.pending_selection = None;
-                if crate::affinity::ends_session(headers) {
-                    app.sessions.end(sess.key.as_deref().unwrap());
-                    app.sessions.save_async().await;
+        loop {
+            let result = native_turn(app, headers, sess, &mut body, full.as_ref(), tx, &mut recovery).await;
+            if matches!(result, Native::Retry | Native::Fallback(_)) && body.is_null() {
+                body = serde_json::from_str(client_text).expect("validated response.create message");
+                body.as_object_mut().expect("response.create object").remove("type");
+            }
+            match result {
+                Native::Retry => continue,
+                Native::Done => {
+                    app.stats.performance.lock().websocket("native");
+                    sess.pending_selection = None;
+                    if crate::affinity::ends_session(headers) {
+                        app.sessions.end(sess.key.as_deref().unwrap());
+                        app.sessions.save_async().await;
+                    }
+                    return Ok(());
                 }
-                return Ok(());
-            }
-            Native::Gone => {
-                sess.pending_selection = None;
-                return Err(ClientGone);
-            }
-            Native::Fallback(reason) => {
-                app.stats.performance.lock().websocket(reason);
-                // Native submission consumes the parsed body. Rebuild it from the
-                // original client frame only if the submitted turn falls back.
-                if body.is_null() {
-                    body = serde_json::from_str(client_text).expect("validated response.create message");
-                    body.as_object_mut().expect("response.create object").remove("type");
+                Native::Gone => {
+                    sess.pending_selection = None;
+                    return Err(ClientGone);
+                }
+                Native::Fallback(reason) => {
+                    app.stats.performance.lock().websocket(reason);
+                    break;
                 }
             }
         }
     }
-
+    // HTTP drops `generate: false`, so a warmup sent there would run as a real,
+    // paid turn. Only a native socket warms up; without one, nothing runs.
+    if warmup(&body) {
+        sess.pending_selection = None;
+        let message = "this warmup (generate: false) needs a native Codex websocket, which this turn can't use; nothing was generated";
+        let err = json!({"error":{"message":message,"type":"server_error","code":"websocket_warmup_unavailable"}});
+        return send(tx, error_event(503, &err)).await;
+    }
     if prev.is_some() {
         if full.is_none() {
             let err = json!({ "error": {
@@ -551,10 +641,36 @@ async fn turn(
         routing_selection: sess.pending_selection.take(),
         pinned_account: None,
     };
-    match proxy::execute(app.clone(), call).await {
+    match proxy::execute_with_recovery(app.clone(), call, recovery).await {
         Reply::Stream { mut frames, .. } => {
             while let Some(f) = frames.next().await {
-                send(tx, Utf8Bytes::try_from(f.data).expect("frame contains UTF-8")).await?;
+                let raw = Utf8Bytes::try_from(f.data).expect("frame contains UTF-8");
+                let frame = if raw.contains("\"error\"") || raw.contains("response.failed") {
+                    match serde_json::from_str::<Value>(&raw) {
+                        Ok(mut v) => {
+                            let status = v["status"]
+                                .as_u64()
+                                .or_else(|| v["error"]["status"].as_u64())
+                                .or_else(|| v["response"]["error"]["status"].as_u64())
+                                .or_else(|| v["error"]["code"].as_u64())
+                                .or_else(|| v["response"]["error"]["code"].as_u64())
+                                .or_else(|| v["code"].as_u64())
+                                .and_then(|n| u16::try_from(n).ok())
+                                .unwrap_or(0);
+                            let msg = v["error"]["message"]
+                                .as_str()
+                                .or_else(|| v["response"]["error"]["message"].as_str())
+                                .or_else(|| v["message"].as_str())
+                                .unwrap_or_default();
+                            let cf_1010 = proxy::cloudflare_signature_block(status, msg);
+                            normalize_ws_error_frame(raw, &mut v, cf_1010)
+                        }
+                        Err(_) => raw,
+                    }
+                } else {
+                    raw
+                };
+                send(tx, frame).await?;
             }
             Ok(())
         }
@@ -564,6 +680,11 @@ async fn turn(
         }
         Reply::Error(status, body) => send(tx, error_event(status, &body)).await,
     }
+}
+
+/// A turn that asks the provider only to prepare, not to generate (`generate: false`).
+fn warmup(body: &Value) -> bool {
+    body.get("generate") == Some(&Value::Bool(false))
 }
 
 fn capture(
@@ -587,6 +708,7 @@ fn capture(
 }
 
 enum Native {
+    Retry,
     Done,
     Gone,
     Fallback(&'static str),
@@ -597,9 +719,21 @@ async fn connect(
     acct: &Arc<Account>,
     client_headers: &HeaderMap,
     session: &str,
+    model: &str,
+    service_tier: Option<&str>,
+    siwc: bool,
 ) -> Result<Upstream, UpstreamFailure> {
-    let (url, mut headers) = crate::upstream::codex_ws_url(acct, &app.cfg(), client_headers);
-    crate::upstream::bind_codex_session(&mut headers, session);
+    let (url, mut headers) = crate::upstream::codex_ws_url_for(
+        acct,
+        &app.cfg(),
+        client_headers,
+        model,
+        service_tier,
+        siwc.then_some(session),
+    );
+    if !siwc {
+        crate::upstream::bind_codex_session(&mut headers, session);
+    }
     let mut req = tungstenite::client::IntoClientRequest::into_client_request(url.as_str())
         .map_err(|e| UpstreamFailure::socket("handshake", &e))?;
     for (k, v) in headers {
@@ -620,6 +754,69 @@ async fn connect(
     Ok(ws)
 }
 
+/// A server-side tool may already be running when its item is announced.
+/// Only known, empty, model-produced items can safely precede a replay.
+fn bufferable(v: &Value, text: &str) -> bool {
+    use responses::{empty_part, empty_parts, empty_text};
+    match v["type"].as_str() {
+        Some("response.created" | "response.in_progress") => {
+            let response = &v["response"];
+            !matches!(response["status"].as_str(), Some("completed" | "failed" | "incomplete"))
+                && (response["output"].is_null() || response["output"].as_array().is_some_and(Vec::is_empty))
+        }
+        Some("response.metadata" | "codex.response.metadata" | "codex.rate_limits" | "keepalive") => true,
+        Some("response.content_part.added" | "response.reasoning_summary_part.added") => empty_part(&v["part"]),
+        Some("response.output_item.added") => {
+            let item = &v["item"];
+            match item["type"].as_str() {
+                Some("message") => empty_parts(&item["content"]),
+                Some("reasoning") => {
+                    empty_text(&item["encrypted_content"])
+                        && empty_parts(&item["summary"])
+                        && empty_parts(&item["content"])
+                }
+                Some("function_call") => empty_text(&item["arguments"]),
+                Some("custom_tool_call") => empty_text(&item["input"]),
+                _ => false,
+            }
+        }
+        _ => text.trim().is_empty(),
+    }
+}
+
+#[derive(Default)]
+struct Handshake {
+    frames: Vec<Utf8Bytes>,
+    bytes: usize,
+    committed: bool,
+}
+
+impl Handshake {
+    const MAX_FRAMES: usize = 48;
+    const MAX_BYTES: usize = 1024 * 1024;
+
+    async fn flush(&mut self, tx: &mut ClientTx) -> Result<(), ClientGone> {
+        self.committed = true;
+        for frame in self.frames.drain(..) {
+            send(tx, frame).await?;
+        }
+        Ok(())
+    }
+
+    async fn forward(&mut self, tx: &mut ClientTx, text: Utf8Bytes, hold: bool) -> Result<(), ClientGone> {
+        // Send the frame crossing either bound directly, without retaining it.
+        if !self.committed {
+            if hold && self.frames.len() + 1 < Self::MAX_FRAMES && self.bytes + text.len() < Self::MAX_BYTES {
+                self.bytes += text.len();
+                self.frames.push(text);
+                return Ok(());
+            }
+            self.flush(tx).await?;
+        }
+        send(tx, text).await
+    }
+}
+
 async fn native_turn(
     app: &Arc<App>,
     headers: &HeaderMap,
@@ -627,15 +824,19 @@ async fn native_turn(
     body: &mut Value,
     full: Option<&crate::affinity::History>,
     tx: &mut ClientTx,
+    recovery: &mut proxy::Recovery,
 ) -> Native {
     let cfg = app.cfg();
-    if let Err(message) = crate::upstream::residency_requirement(headers) {
-        return if send(tx, error_event(400, &json!({"error":{"message":message}}))).await.is_ok() {
-            Native::Done
-        } else {
-            Native::Gone
-        };
-    }
+    let residency = match crate::upstream::residency_requirement(headers) {
+        Ok(residency) => residency,
+        Err(message) => {
+            return if send(tx, error_event(400, &json!({"error":{"message":message}}))).await.is_ok() {
+                Native::Done
+            } else {
+                Native::Gone
+            };
+        }
+    };
     // Native websockets don't go through HTTP proxies.
     if !cfg.proxy_url.is_empty() {
         return Native::Fallback("global_proxy");
@@ -658,49 +859,147 @@ async fn native_turn(
         return Native::Fallback("provider_route");
     }
 
+    // The turn's pre-output deadline runs from its start: a wait for a request slot counts.
+    let pre_output_deadline = (cfg.stream_limits.pre_output_timeout_seconds > 0)
+        .then(|| tokio::time::Instant::now() + Duration::from_secs(cfg.stream_limits.pre_output_timeout_seconds));
+    // A native Codex client keeps the outer ChatGPT sign-in; anyone else goes on a grant
+    // where Sign in with ChatGPT is on.
+    let codex_client = crate::clients::is_codex(headers);
+    // The public API a grant goes to takes no Codex residency: a non-Codex caller that asks
+    // for one doesn't get those accounts at all, rather than lose it or the outer token.
+    let residency_excluded: Vec<String> = if residency.is_some() {
+        app.pool.all().into_iter().filter(|a| crate::siwc::route(a, codex_client)).map(|a| a.id.clone()).collect()
+    } else {
+        Vec::new()
+    };
+
     // Refresh the shared assignment every turn, including on an existing socket.
     let latency_context = cfg.latency_routing.then(|| crate::latency::Context::new(body, "ws"));
-    let selected = match app.sessions.pick_session_with_context(
-        &app.pool,
-        &cfg,
-        &model,
-        sess.key.as_deref(),
-        false,
-        &[],
-        only.as_ref(),
-        latency_context.as_ref(),
-    ) {
-        Ok(pair) => pair,
-        Err((status, message)) => {
-            let result = send(tx, error_event(status, &json!({"error":{"message":message}}))).await;
-            return if result.is_ok() { Native::Done } else { Native::Gone };
-        }
+    let parent = (cfg.session_affinity && cfg.session_affinity_subagents)
+        .then(|| crate::affinity::parent_session(headers, body))
+        .flatten();
+    // A corrective retry stays on the account that refused the turn, even
+    // when session affinity is disabled or this account is a temporary detour.
+    let selected = if let Some(selected) = sess.pending_selection.take() {
+        selected
+    } else {
+        let selected = match app.sessions.pick_session_with_context(
+            &app.pool,
+            &cfg,
+            &model,
+            sess.key.as_deref(),
+            false,
+            &residency_excluded,
+            only.as_ref(),
+            latency_context.as_ref(),
+            parent.as_ref(),
+            codex_client,
+        ) {
+            Ok(pair) => pair,
+            Err((status, message)) => {
+                let (status, message) = if residency.is_some() && status == 404 {
+                    (400, "Requested Codex residency requires an available Codex subscription route".to_string())
+                } else {
+                    (status, message)
+                };
+                let result = send(tx, error_event(status, &json!({"error":{"message":message}}))).await;
+                return if result.is_ok() { Native::Done } else { Native::Gone };
+            }
+        };
+        app.sessions.persist_selection(&selected).await;
+        selected
     };
-    app.sessions.persist_selection(&selected).await;
     sess.pending_selection = Some(selected.clone());
     let acct = selected.account.clone();
     let upstream_model = selected.model.clone();
     if acct.provider != Provider::Codex || !acct.is_oauth() || acct.proxy_url.is_some() {
         return Native::Fallback("account_ineligible");
     }
+    // A non-Codex caller goes on the account's Sign in with ChatGPT grant, never on the
+    // outer token. A grant that can't serve leaves the turn to HTTP, which moves on.
+    let siwc = crate::siwc::applies(&acct, headers);
+    if siwc && residency.is_some() {
+        // Switched on since it was picked: HTTP finds a route that keeps the residency.
+        return Native::Fallback("siwc_residency");
+    }
+    // The grant is checked every turn, on a reused socket too: one refused, paused or
+    // unbound since the socket opened no longer serves, and one due is renewed first. This
+    // happens before the turn waits for a slot: a renewal never holds one.
+    if siwc && crate::siwc::ready(app, &acct).await.is_err() {
+        sess.close_upstream("siwc_unavailable").await;
+        return Native::Fallback("siwc_unavailable");
+    }
+    // Read before the token, so a renewal after this only makes the next turn reconnect.
+    let siwc_generation = acct.state.lock().siwc_generation;
+    // `never` keeps the session on its account: that account's own answer is the turn's,
+    // and the turn never moves to another account for it.
+    let kept = cfg.session_affinity
+        && sess.key.is_some()
+        && cfg.rebind_on(&model, Some(&upstream_model)) == crate::config::RebindOn::Never;
+    // A slot on the account (`max-concurrent-per-account`), held until the turn ends. The
+    // wait ends at the pre-output deadline; a client that leaves drops the turn, and the
+    // wait with it.
+    let limit = acct.concurrency_limit(&cfg);
+    let gate = acct.concurrency();
+    let slot = match gate.try_acquire(limit) {
+        Some(slot) => Some(slot),
+        None => {
+            let wait = Duration::from_secs(cfg.account_concurrency_wait_seconds);
+            let deadline = pre_output_deadline.unwrap_or_else(|| tokio::time::Instant::now() + wait);
+            tokio::select! {
+                slot = gate.acquire(limit, wait) => slot,
+                _ = tokio::time::sleep_until(deadline) => None,
+            }
+        }
+    };
+    let Some(slot) = slot else {
+        // Another account with a free slot may take the turn, unless `never` keeps the
+        // session here. Clients read the message: it never names the account.
+        let others = [acct.id.clone()];
+        if !kept && proxy::another_slot_free(app, &cfg, &model, only.as_ref(), &others, codex_client) {
+            recovery.skip = Some(acct.id.clone());
+            return Native::Fallback("account_busy");
+        }
+        let message = format!(
+            "the selected account is busy: {limit} requests are already in flight on it, and none finished in time"
+        );
+        let body = proxy::with_retry_after(
+            json!({"error":{"message":message,"type":"rate_limit_error","code":"rate_limit_exceeded"}}),
+            5,
+        );
+        let result = send(tx, error_event(429, &body)).await;
+        return if result.is_ok() { Native::Done } else { Native::Gone };
+    };
     let (cache_key, cache_scope) =
         crate::cache::key(headers, body, sess.key.as_deref(), sess.source, &cfg.prompt_cache);
     let identity_epoch = acct.state.lock().identity_epoch;
     let provider_session = app.sessions.provider_session(sess.key.as_deref(), &acct, cfg.provider_session_idle_seconds);
     let reuse = sess.upstream.as_ref().is_some_and(|(a, _)| a.id == acct.id)
         && sess.upstream_identity_epoch == identity_epoch
+        && sess.upstream_siwc == siwc
+        && (!siwc || sess.upstream_siwc_generation == siwc_generation)
         && sess.upstream_session.as_deref() == Some(provider_session.as_str());
     if !reuse {
         sess.close_upstream("account_changed").await;
-        if crate::oauth::ensure_fresh(app, &acct, chrono::Duration::minutes(5), false).await.is_err() {
+        if !siwc && crate::oauth::ensure_fresh(app, &acct, chrono::Duration::minutes(5), false).await.is_err() {
             return Native::Fallback("oauth_refresh");
         }
-        let token = match &*acct.cred.read() {
-            crate::accounts::Credential::OAuth(o) => Some(o.access_token.clone()),
-            crate::accounts::Credential::ApiKey { .. } => None,
+        let token = if siwc {
+            Some(crate::siwc::credentials(&acct).0).filter(|t| !t.is_empty())
+        } else {
+            match &*acct.cred.read() {
+                crate::accounts::Credential::OAuth(o) => Some(o.access_token.clone()),
+                crate::accounts::Credential::ApiKey { .. } => None,
+            }
         };
-        match connect(app, &acct, headers, &provider_session).await {
+        if siwc && token.is_none() {
+            return Native::Fallback("siwc_unavailable");
+        }
+        let service_tier = body["service_tier"].as_str();
+        match connect(app, &acct, headers, &provider_session, &upstream_model, service_tier, siwc).await {
             Ok(ws) => {
+                sess.upstream_siwc = siwc;
+                sess.upstream_siwc_generation = siwc_generation;
                 sess.upstream_token = token;
                 sess.upstream_quota_epoch = acct.quota_epoch();
                 sess.upstream_identity_epoch = identity_epoch;
@@ -738,7 +1037,14 @@ async fn native_turn(
         payload["input"] = Value::Array(input);
         payload.as_object_mut().unwrap().remove("previous_response_id");
     }
-    crate::upstream::sanitize_codex_body(&mut payload, &upstream_model, true);
+    if siwc {
+        crate::siwc::sanitize_body(&mut payload, &upstream_model, true, suffix.is_some());
+    } else {
+        crate::upstream::sanitize_codex_body(&mut payload, &upstream_model, true);
+        if crate::upstream::account_uses_chatgpt_codex_audio_url(&acct) {
+            crate::upstream::normalize_codex_input_audio(&mut payload);
+        }
+    }
     if let Some(r) = &suffix
         && let Some(e) = r.effort_level()
     {
@@ -746,7 +1052,12 @@ async fn native_turn(
     }
     crate::upstream::codex_effort(&mut payload, &upstream_model);
     payload["type"] = "response.create".into();
-    crate::upstream::order_codex_body(&mut payload);
+    if recovery.search_retried {
+        crate::upstream::repair_search_replay(&mut payload);
+    }
+    if !siwc {
+        crate::upstream::order_codex_body(&mut payload);
+    }
 
     let quota_epoch = acct.quota_epoch();
     sess.upstream_quota_epoch = quota_epoch;
@@ -757,6 +1068,7 @@ async fn native_turn(
     tracker.session(sess.key.as_deref(), sess.source, &cfg);
     tracker.latency_context(latency_context);
     tracker.selected(&selected);
+    tracker.slot = Some(slot);
     tracker.cache_policy(crate::cache::Policy::for_request(
         &cache_request,
         &payload,
@@ -764,15 +1076,14 @@ async fn native_turn(
         cache_scope,
         None,
     ));
-    let payload = payload.to_string();
-    let pre_output_deadline = (cfg.stream_limits.pre_output_timeout_seconds > 0)
-        .then(|| tokio::time::Instant::now() + Duration::from_secs(cfg.stream_limits.pre_output_timeout_seconds));
+    let generate_false = warmup(&payload);
+    let wire = payload.to_string();
     let deadline = pre_output_deadline.map_or_else(
-        || send_deadline(payload.len()),
-        |d| d.saturating_duration_since(tokio::time::Instant::now()).min(send_deadline(payload.len())),
+        || send_deadline(wire.len()),
+        |d| d.saturating_duration_since(tokio::time::Instant::now()).min(send_deadline(wire.len())),
     );
     if let Err(failure) =
-        upstream_write_within(deadline, "send", up.send(tungstenite::Message::Text(payload.into()))).await
+        upstream_write_within(deadline, "send", up.send(tungstenite::Message::Text(wire.into()))).await
     {
         failure.log(&sess.connection_id, "send_fallback");
         tracker.diagnostic_failure(failure.diagnostic.clone());
@@ -796,26 +1107,55 @@ async fn native_turn(
     }
 
     let mut parser = responses::Parser::default();
+    parser.set_reject_empty_incomplete(!generate_false);
     let mut aggregate = ir::Aggregate::default();
     let mut usage = Usage::default();
     let mut evs = Vec::new();
     let mut error: Option<(u16, String)> = None;
-    let mut forwarded = false;
+    let mut handshake = Handshake::default();
+    // Held frames reach the client within 20 s, or halfway to the pre-output deadline
+    // when that is shorter, so the client sees `response.created` before timeout.
+    let now = tokio::time::Instant::now();
+    let hold_limit = Duration::from_secs(20);
+    let release_at =
+        now + pre_output_deadline.map_or(hold_limit, |d| (d.saturating_duration_since(now) / 2).min(hold_limit));
     let mut saw_first_token = false;
     let mut terminal = false;
     let drop_private = !proxy::reads_private_events(headers);
-    // An interrupt meant for an earlier response must not stop this one.
-    while let Some(Ok(_)) = sess.interrupts.as_mut().map(|rx| rx.try_recv()) {}
+    // A turn whose account the session can't leave, or with no other account to take it,
+    // stays here: the account's own answer reaches the client.
+    let elsewhere = || !kept && app.pool.another_can_serve_for(&model, &acct.id, only.as_ref(), codex_client);
     loop {
+        // The pre-output deadline holds until generated content or a tool call arrives, not
+        // just until held frames went out: a stall after `response.created` still ends then.
+        let read_timeout = pre_output_deadline
+            .filter(|_| !saw_first_token)
+            .map_or(Duration::from_secs(600), |d| d.saturating_duration_since(tokio::time::Instant::now()));
         let next = tokio::select! {
-            next = tokio::time::timeout(if !forwarded { pre_output_deadline.map(|d|d.saturating_duration_since(tokio::time::Instant::now())).unwrap_or(Duration::from_secs(600)) } else { Duration::from_secs(600) }, up.next()) => next,
+            biased;
+            _ = tokio::time::sleep_until(release_at), if !handshake.committed && !handshake.frames.is_empty() => {
+                if handshake.flush(tx).await.is_err() {
+                    sess.discard_upstream();
+                    tracker.finish(499, &usage, Some("client disconnected".into()));
+                    return Native::Gone;
+                }
+                continue;
+            }
             Some(text) = next_interrupt(&mut sess.interrupts) => {
+                if handshake.flush(tx).await.is_err() {
+                    sess.discard_upstream();
+                    tracker.finish(499, &usage, Some("client disconnected".into()));
+                    return Native::Gone;
+                }
+                // The client explicitly asked to stop this response; an empty incomplete end is expected.
+                parser.set_reject_empty_incomplete(false);
                 // The response still ends with response.completed, read as usual.
                 if let Err(failure) = upstream_write("interrupt", up.send(tungstenite::Message::Text(text.into()))).await {
                     failure.log(&sess.connection_id, "interrupt");
                 }
                 continue;
             }
+            next = tokio::time::timeout(read_timeout, up.next()) => next,
         };
         let text: Utf8Bytes = match next {
             Ok(Some(Ok(tungstenite::Message::Text(t)))) => {
@@ -878,8 +1218,7 @@ async fn native_turn(
         }
         // The shared text-delta validator also returns the text and output
         // index, which the parser needs to rebuild local history.
-        if saw_first_token && parser.append_passthrough_text_delta(&text, &mut aggregate) {
-            forwarded = true;
+        if handshake.committed && saw_first_token && parser.append_passthrough_text_delta(&text, &mut aggregate) {
             if send(tx, text).await.is_err() {
                 sess.discard_upstream();
                 tracker.finish(499, &usage, Some("client disconnected".into()));
@@ -890,12 +1229,21 @@ async fn native_turn(
         let mut v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
         tracker.observe_wire(&v);
         let kind = v["type"].as_str().unwrap_or_default();
+        let err_headers = if matches!(kind, "error" | "response.failed") {
+            ws_error_headers(&v)
+        } else {
+            reqwest::header::HeaderMap::new()
+        };
+        if !err_headers.is_empty() {
+            crate::quota::observe(&acct, &err_headers, quota_epoch);
+        }
         crate::quota::observe_codex_event(&acct, &v, quota_epoch);
         // The message is already parsed; the parser reads the value, not the text.
         parser.feed_event(None, "", Some(&v), &mut evs);
         let private = drop_private && proxy::private_frame(None, Some(&v), &evs);
         for ev in evs.drain(..) {
-            saw_first_token |= matches!(ev, Event::Text(_) | Event::Reasoning(_) | Event::ToolStart { .. });
+            saw_first_token |=
+                matches!(ev, Event::Text(_) | Event::Commentary(_) | Event::Reasoning(_) | Event::ToolStart { .. });
             aggregate.push(&ev);
             tracker.observe_stream_event(&ev);
             match ev {
@@ -904,89 +1252,231 @@ async fn native_turn(
                 _ => {}
             }
         }
-        // Read by the observers above, but not sent to a client that isn't Codex; it
-        // reached no client, so the turn still counts as having forwarded nothing.
+        let hold = !handshake.committed && bufferable(&v, &text);
         if private {
             proxy::count_private_dropped(proxy::client_app(headers));
-            tracing::debug!(
-                connection_id = sess.connection_id,
-                client_app = proxy::client_app(headers),
-                event = kind,
-                "left out a private Responses event this client does not read"
-            );
+            // Unknown private events can also indicate work has started.
+            if !hold && !handshake.committed && handshake.flush(tx).await.is_err() {
+                sess.discard_upstream();
+                tracker.finish(499, &usage, Some("client disconnected".into()));
+                return Native::Gone;
+            }
             continue;
         }
-        if matches!(kind, "error" | "response.failed")
-            && let Some((status, msg)) = error.clone()
-        {
-            if proxy::quota_exhausted(&acct, &model, status, &text) {
-                proxy::mark_quota_exhausted(&acct, &model, &reqwest::header::HeaderMap::new(), &text);
-                app.broadcast("accounts", Value::Null);
-                if !forwarded {
+        terminal = matches!(
+            kind,
+            "response.completed" | "response.incomplete" | "response.done" | "response.failed" | "error"
+        );
+        if terminal && let Some((status, msg)) = error.clone() {
+            let detail = if v["response"]["error"].is_object() {
+                &v["response"]["error"]
+            } else if v["error"].is_object() {
+                &v["error"]
+            } else {
+                &v
+            };
+            let code = detail["code"].as_str().or(detail["type"].as_str()).unwrap_or_default();
+            let status =
+                if code == "auth_unavailable" && !proxy::ambiguous_upstream_status(status) { 401 } else { status };
+            let uncommitted = !handshake.committed;
+            let mut fallback = None;
+            if proxy::ambiguous_upstream_status(status) {
+                let clean = proxy::ambiguous_upstream_message(status, &msg);
+                let failure =
+                    crate::diagnostics::Failure::classified(crate::diagnostics::UPSTREAM_TIMEOUT_UNKNOWN_OUTCOME);
+                tracker.diagnostic_failure(failure.clone());
+                tracing::warn!(
+                    request_id = tracker.request_id(),
+                    connection_id = sess.connection_id,
+                    account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
+                    status,
+                    failure_kind = failure.kind,
+                    "codex upstream websocket timed out with unknown outcome; answering without fallback"
+                );
+                acct.state.lock().set_error(format!("{status}: {clean}"));
+                let body = crate::formats::error_body(Format::Responses, status, &clean);
+                if handshake.forward(tx, error_event(status, &body).into(), false).await.is_err() {
                     sess.discard_upstream();
-                    close_upstream(&mut up, &sess.connection_id, "quota_rejected").await;
+                    tracker.finish(499, &usage, Some("client disconnected".into()));
+                    return Native::Gone;
+                }
+                sess.upstream = Some((acct.clone(), up));
+                tracker.finish(status, &usage, Some(clean));
+                return Native::Done;
+            }
+            if msg == responses::EMPTY_INCOMPLETE_ERROR && status == 502 {
+                sess.discard_upstream();
+                close_upstream(&mut up, &sess.connection_id, "empty_incomplete").await;
+                // A warmup never moves to HTTP, which would run it as inference.
+                if uncommitted && !generate_false && elsewhere() {
+                    recovery.skip = Some(acct.id.clone());
                     tracker.finish_fallback(status, &usage, Some(msg));
                     return Native::Fallback("upstream_failed");
                 }
-            } else if !forwarded && matches!(status, 401 | 403) {
-                // HTTP fallback refreshes credentials on the same assigned account.
-                sess.discard_upstream();
-                close_upstream(&mut up, &sess.connection_id, "auth_rejected").await;
-                tracker.cancel();
-                return Native::Fallback("upstream_closed");
-            } else if proxy::protection_refused(Provider::Codex, status, &msg) {
-                // The request itself is refused: the client sees it, the account is fine,
-                // and a turn the client saw is never replayed.
-                tracker.diagnostic_failure(crate::diagnostics::Failure::classified("response_protection_unavailable"));
-            } else if proxy::at_capacity(status, &text) {
-                // OpenAI is short of servers: shown, but other sessions keep the account.
-                acct.state
-                    .lock()
-                    .set_temporary_error(format!("429: {msg}"), chrono::Utc::now() + chrono::Duration::seconds(30));
+                let body = json!({"error":{"message":msg,"type":"server_error","code":responses::error_code(status)}});
+                if handshake.forward(tx, error_event(status, &body).into(), false).await.is_err() {
+                    tracker.finish(499, &usage, Some("client disconnected".into()));
+                    return Native::Gone;
+                }
+                tracker.finish(status, &usage, Some(msg));
+                return Native::Done;
+            } else if siwc && crate::siwc::unsupported_capability(&text) {
+                // The shared subscription lacks what this turn needs: the account is fine.
+                // HTTP moves the turn to a route off the grant, or answers 400.
+                tracker.not_the_accounts_failure();
+                if uncommitted && elsewhere() {
+                    recovery.skip = Some(acct.id.clone());
+                    fallback = Some("siwc_unsupported");
+                }
+            } else if proxy::cloudflare_signature_block(status, &msg)
+                || proxy::request_scoped_status(acct.provider, status)
+            {
+                tracker.not_the_accounts_failure();
+            } else if siwc && matches!(status, 401 | 403) {
+                // The grant was refused: renew it (never the outer sign-in) and try again
+                // once. The account isn't cooled: Codex clients still use the outer one.
+                let mut retry = false;
+                if status == 401 && recovery.refreshed.is_none() {
+                    recovery.refreshed = Some(acct.id.clone());
+                    retry = crate::siwc::ensure_fresh_for_token(
+                        app,
+                        &acct,
+                        crate::siwc::refresh_lead(),
+                        true,
+                        sess.upstream_token.as_deref(),
+                    )
+                    .await
+                    .is_ok();
+                }
+                if retry && uncommitted {
+                    sess.discard_upstream();
+                    close_upstream(&mut up, &sess.connection_id, "auth_rejected").await;
+                    tracker.cancel();
+                    return Native::Retry;
+                }
+                if !retry && status == 401 {
+                    crate::siwc::refuse_access(&acct, sess.upstream_token.as_deref());
+                } else if status == 403 {
+                    crate::siwc::pause(&acct, &text);
+                }
                 app.broadcast("accounts", Value::Null);
-            } else if status == 429 {
-                // A plain rate limit: step aside briefly. Sessions detour meanwhile.
-                acct.rate_limit(&model, chrono::Utc::now() + chrono::Duration::seconds(60), &format!("429: {msg}"));
+                error = Some((status, msg.clone()));
+                if uncommitted && elsewhere() {
+                    recovery.skip = Some(acct.id.clone());
+                    fallback = Some("upstream_closed");
+                }
+            } else if matches!(status, 402 | 429) && proxy::quota_exhausted(&acct, &model, status, &text) {
+                proxy::mark_quota_exhausted(&acct, &model, &err_headers, &text);
                 app.broadcast("accounts", Value::Null);
-            } else if matches!(status, 401 | 403) {
+                if !kept {
+                    fallback = Some("upstream_failed");
+                }
+            } else if status == 401 || (status == 403 && !proxy::forbidden_for_good(&text)) {
+                // A 403 that a new token may fix is handled like a 401: renew and retry
+                // once while nothing reached the client.
                 if status == 401 {
                     proxy::log_codex_401(&acct, sess.upstream_token.as_deref(), tracker.request_id());
                 }
-                // An error after response.created also invalidates this socket.
-                // Refresh the same subscription before the client's next turn. As over
-                // HTTP, a 401 whose refresh token was refused for good puts the account
-                // out until a sign-in, which a cooldown would only hide.
-                if let Err(e) = crate::oauth::ensure_fresh(app, &acct, chrono::Duration::minutes(5), true).await
-                    && (status != 401 || !acct.refuse_access())
-                {
-                    acct.cool(
-                        None,
+                if recovery.refreshed.is_none() {
+                    recovery.refreshed = Some(acct.id.clone());
+                    let sent = sess.upstream_token.as_deref();
+                    let refreshed =
+                        crate::oauth::ensure_fresh_for_token(app, &acct, chrono::Duration::minutes(5), true, sent)
+                            .await;
+                    if refreshed.is_ok() {
+                        if uncommitted {
+                            sess.discard_upstream();
+                            close_upstream(&mut up, &sess.connection_id, "auth_rejected").await;
+                            tracker.cancel();
+                            return Native::Retry;
+                        }
+                    } else if refreshed.as_ref().err().is_none_or(|e| !crate::oauth::lock_busy(e)) {
+                        acct.handle_auth_failure(
+                            status,
+                            sent,
+                            chrono::Utc::now() + chrono::Duration::seconds(60),
+                            "token refresh failed",
+                            true,
+                        );
+                    }
+                } else {
+                    acct.handle_auth_failure(
+                        status,
+                        sess.upstream_token.as_deref(),
                         chrono::Utc::now() + chrono::Duration::seconds(60),
-                        &format!("token refresh failed: {e}"),
+                        "refreshed token refused",
+                        false,
                     );
                 }
+                error = Some((status, msg.clone()));
+                if uncommitted && elsewhere() {
+                    recovery.skip = Some(acct.id.clone());
+                    fallback = Some("upstream_closed");
+                }
+            } else if status == 403 {
+                // A region, plan or terms block that no new token fixes: the account sits
+                // out, and HTTP moves the turn while nothing reached the client.
+                acct.cool(None, chrono::Utc::now() + chrono::Duration::minutes(10), &format!("{status}: {msg}"));
+                app.broadcast("accounts", Value::Null);
+                if uncommitted && elsewhere() {
+                    recovery.skip = Some(acct.id.clone());
+                    fallback = Some("upstream_forbidden");
+                }
+            } else if proxy::protection_refused(Provider::Codex, status, &msg) {
+                if uncommitted
+                    && status == 502
+                    && !recovery.search_retried
+                    && crate::upstream::can_repair_search_replay(&payload)
+                {
+                    recovery.search_retried = true;
+                    sess.upstream = Some((acct, up));
+                    tracker.cancel();
+                    return Native::Retry;
+                }
+                tracker.diagnostic_failure(crate::diagnostics::Failure::classified("response_protection_unavailable"));
+            } else if proxy::at_capacity(status, &text)
+                || (status >= 500 && !proxy::ambiguous_upstream_status(status) && code == "server_is_overloaded")
+            {
+                // A bare 5xx is ambiguous. A specific overload rejection before any output,
+                // even as the very first frame, ran no work and can safely move to HTTP.
+                acct.state.lock().set_temporary_error(
+                    format!("{status}: {msg}"),
+                    chrono::Utc::now() + chrono::Duration::seconds(30),
+                );
+                app.broadcast("accounts", Value::Null);
+                if !kept {
+                    fallback = Some("upstream_busy");
+                }
+            } else if status == 429 {
+                let until = proxy::reset_after(&err_headers, &text)
+                    .unwrap_or_else(|| chrono::Utc::now() + chrono::Duration::seconds(60));
+                acct.rate_limit(&model, until, &format!("429: {msg}"));
+                app.broadcast("accounts", Value::Null);
+                if elsewhere() {
+                    fallback = Some("upstream_busy");
+                }
             }
-            // A rate limit or capacity shortage as the first frame ran nothing and reached no
-            // client: HTTP serves the turn, with its own retries and failover. Never a 5xx,
-            // or anything after output, which the client has already seen. A plain rate limit
-            // just paused this account, so HTTP helps only if another account can serve;
-            // otherwise the provider's own refusal, and any wait it names, reaches the client.
-            let elsewhere = || app.pool.another_can_serve(&model, &acct.id, only.as_ref());
-            if !forwarded && status == 429 && (proxy::at_capacity(status, &text) || elsewhere()) {
+            // A warmup (`generate: false`) never moves to HTTP, which can only run it as
+            // inference: the upstream's own refusal reaches the client.
+            if uncommitted
+                && !generate_false
+                && let Some(reason) = fallback
+            {
                 sess.discard_upstream();
-                close_upstream(&mut up, &sess.connection_id, "busy_rejected").await;
+                close_upstream(&mut up, &sess.connection_id, reason).await;
                 tracker.finish_fallback(status, &usage, Some(msg));
-                return Native::Fallback("upstream_busy");
+                return Native::Fallback(reason);
             }
         }
-        terminal = matches!(kind, "response.completed" | "response.incomplete" | "response.failed" | "error");
-        if matches!(kind, "response.completed" | "response.incomplete")
+        let cf_1010 = error.as_ref().is_some_and(|(s, m)| proxy::cloudflare_signature_block(*s, m));
+        if error.is_none()
+            && matches!(kind, "response.completed" | "response.incomplete")
             && let Some(response) = v.get_mut("response")
         {
             capture(app, headers, sess, response, full, &aggregate);
         }
-        forwarded = true;
-        if send(tx, text).await.is_err() {
+        let out_frame = normalize_ws_error_frame(text, &mut v, cf_1010);
+        if handshake.forward(tx, out_frame, hold).await.is_err() {
             sess.discard_upstream();
             tracker.finish(499, &usage, Some("client disconnected".into()));
             return Native::Gone;
@@ -1004,7 +1494,7 @@ async fn native_turn(
         // The upstream socket died mid-turn: tell the client and reconnect next turn.
         let (status, msg) = error.clone().unwrap_or((502, "codex websocket closed".into()));
         let body = json!({ "error": { "message": msg, "type": "upstream_error" } });
-        if send(tx, error_event(status, &body)).await.is_err() {
+        if handshake.forward(tx, error_event(status, &body).into(), false).await.is_err() {
             tracker.finish(status, &usage, Some(msg));
             return Native::Gone;
         }
@@ -1157,5 +1647,582 @@ mod tests {
         }
         let error = tungstenite::Error::Protocol(tungstenite::error::ProtocolError::ResetWithoutClosingHandshake);
         assert!(UpstreamFailure::socket("read", &error).message.contains("Connection reset without closing handshake"));
+    }
+
+    #[test]
+    fn ws_error_headers_extracts_bounded_headers_from_error_frames() {
+        let mut big = serde_json::Map::new();
+        big.insert("retry-after".into(), json!("5"));
+        big.insert("x-newline".into(), json!("\n5\n"));
+        for i in 0..80 {
+            big.insert(format!("x-extra-{i}"), json!("ok"));
+        }
+        big.insert("x-too-long".into(), json!("a".repeat(2000)));
+        big.insert("bad header name".into(), json!("nope"));
+        big.insert("x-object".into(), json!({"nested": true}));
+        let frame = json!({
+            "type": "error",
+            "headers": {
+                "retry-after": 120,
+                "x-flag": true,
+                "x-empty": "   "
+            },
+            "body": {
+                "headers": {
+                    "retry-after": "999",
+                    "x-codex-primary-used-percent": "75"
+                }
+            },
+            "error": {
+                "headers": big
+            }
+        });
+        let headers = ws_error_headers(&frame);
+        // `error.headers` takes precedence over `body.headers` and top-level `headers` (matching Codex 0.177.1).
+        assert_eq!(headers.get("retry-after").and_then(|v| v.to_str().ok()), Some("5"));
+        assert!(headers.get("x-newline").is_none(), "control chars in header values must be rejected");
+        assert!(headers.get("x-empty").is_none());
+        assert!(headers.get("x-too-long").is_none());
+        assert!(headers.get("x-object").is_none());
+        assert_eq!(headers.len(), 64);
+
+        let failed = json!({
+            "type": "response.failed",
+            "response": {
+                "error": {
+                    "code": "rate_limit_exceeded",
+                    "headers": { "retry-after": "42" }
+                }
+            }
+        });
+        assert_eq!(ws_error_headers(&failed).get("retry-after").and_then(|v| v.to_str().ok()), Some("42"));
+
+        // Smaller map verifies body + top-level fallback when error.headers does not fill the cap.
+        let layered = ws_error_headers(&json!({
+            "type": "error",
+            "headers": { "retry-after": 12, "x-flag": true },
+            "body": { "headers": { "x-codex-primary-used-percent": "75" } },
+            "error": { "headers": { "retry-after": "5" } }
+        }));
+        assert_eq!(layered.get("retry-after").and_then(|v| v.to_str().ok()), Some("5"));
+        assert_eq!(layered.get("x-flag").and_then(|v| v.to_str().ok()), Some("true"));
+        assert_eq!(layered.get("x-codex-primary-used-percent").and_then(|v| v.to_str().ok()), Some("75"));
+    }
+
+    #[test]
+    fn ws_error_frame_normalizes_numeric_codes_and_cloudflare_1010() {
+        let normalize = |mut v: Value, cf_1010: bool| -> Value {
+            let raw = Utf8Bytes::from(v.to_string());
+            let out = normalize_ws_error_frame(raw, &mut v, cf_1010);
+            serde_json::from_str(out.as_str()).unwrap()
+        };
+
+        // Nested error.code number becomes a string.
+        let out = normalize(json!({"type": "error", "status": 429, "error": {"code": 429, "message": "limit"}}), false);
+        assert_eq!(out["error"]["code"], "429");
+
+        // Flat top-level code number on error frame becomes a string.
+        let out = normalize(json!({"type": "error", "code": 500, "message": "boom"}), false);
+        assert_eq!(out["code"], "500");
+
+        // Nested response.failed.response.error.code number becomes a string.
+        let out = normalize(
+            json!({
+                "type": "response.failed",
+                "response": { "status": "failed", "error": { "code": 400, "message": "bad" } }
+            }),
+            false,
+        );
+        assert_eq!(out["response"]["error"]["code"], "400");
+
+        // Cloudflare 403 `error code: 1010` gets unauthorized_client on WS error frames too.
+        let out = normalize(
+            json!({
+                "type": "error",
+                "status": 403,
+                "error": { "code": 403, "message": "error code: 1010" }
+            }),
+            true,
+        );
+        assert_eq!(out["error"]["code"], "unauthorized_client");
+    }
+
+    #[tokio::test]
+    async fn native_ws_error_frame_headers_update_quota_and_rate_limit_wait() {
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_base = format!("http://{}", upstream_listener.local_addr().unwrap());
+        let upstream_task = tokio::spawn(async move {
+            let (socket, _) = upstream_listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let _ = ws.next().await;
+            ws.send(tungstenite::Message::Text(
+                json!({
+                    "type": "error",
+                    "status": 429,
+                    "headers": {
+                        "retry-after": "180",
+                        "x-codex-primary-window-minutes": "300",
+                        "x-codex-primary-used-percent": "88"
+                    },
+                    "error": { "message": "rate limit exceeded", "type": "rate_limit_error" }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        });
+
+        let cfg = crate::config::Config {
+            auth_dir: "/nonexistent".into(),
+            codex_api_key: vec![crate::config::KeyEntry {
+                api_key: "loopback-only".into(),
+                base_url: Some(upstream_base.clone()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let app = App::new(cfg, "/nonexistent/config.yaml".into());
+        {
+            let acct = &app.pool.all()[0];
+            *acct.cred.write() = crate::accounts::Credential::OAuth(crate::accounts::OAuth {
+                access_token: "loopback-only".into(),
+                base_url: Some(upstream_base),
+                ..Default::default()
+            });
+            acct.state.lock().credential_identity = acct.cred.read().identity(acct.provider);
+        }
+
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_app = app.clone();
+        let proxy_task = tokio::spawn(async move {
+            axum::serve(
+                proxy_listener,
+                crate::server::router(proxy_app).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let (mut client, _) =
+            tokio_tungstenite::connect_async(format!("ws://{proxy_addr}/v1/responses")).await.unwrap();
+        client
+            .send(tungstenite::Message::Text(
+                json!({ "type": "response.create", "model": "gpt-6.1-sol", "input": "hi" }).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(3), client.next()).await.unwrap().unwrap().unwrap();
+        let tungstenite::Message::Text(reply_text) = reply else { panic!("expected text error frame") };
+        let reply_json: Value = serde_json::from_str(&reply_text).unwrap();
+        assert_eq!(reply_json["type"], "error");
+        assert_eq!(reply_json["status"], 429);
+
+        {
+            let acct = &app.pool.all()[0];
+            let st = acct.state.lock();
+            assert_eq!(st.quota.five_hour_remaining("gpt-6.1-sol"), Some(12.0));
+            let wait = st
+                .cooldowns
+                .get("gpt-6.1-sol")
+                .expect("429 should set model cooldown")
+                .signed_duration_since(chrono::Utc::now())
+                .num_seconds();
+            assert!(wait > 120, "retry-after header should drive cooldown (>120s), got {wait}s");
+        }
+
+        proxy_task.abort();
+        upstream_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_ws_handshake_sends_routing_hint_and_reuses_socket_across_model_changes() {
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_base = format!("http://{}", upstream_listener.local_addr().unwrap());
+        let seen_hint = Arc::new(parking_lot::Mutex::new(None::<String>));
+        let seen_hint_cb = seen_hint.clone();
+        let upstream_task = tokio::spawn(async move {
+            let (socket, _) = upstream_listener.accept().await.unwrap();
+            #[allow(clippy::result_large_err)]
+            let mut ws = tokio_tungstenite::accept_hdr_async(
+                socket,
+                move |req: &tungstenite::handshake::server::Request, resp: tungstenite::handshake::server::Response| {
+                    *seen_hint_cb.lock() =
+                        req.headers().get("x-codex-routing-hint").and_then(|v| v.to_str().ok()).map(String::from);
+                    Ok(resp)
+                },
+            )
+            .await
+            .unwrap();
+            for id in ["resp_1", "resp_2"] {
+                let _ = ws.next().await;
+                ws.send(tungstenite::Message::Text(
+                    json!({
+                        "type": "response.completed",
+                        "response": { "id": id, "status": "completed", "output": [], "usage": { "input_tokens": 1, "output_tokens": 1 } }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            }
+        });
+
+        let cfg = crate::config::Config {
+            auth_dir: "/nonexistent".into(),
+            codex_api_key: vec![crate::config::KeyEntry {
+                api_key: "loopback-only".into(),
+                base_url: Some(upstream_base.clone()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let app = App::new(cfg, "/nonexistent/config.yaml".into());
+        {
+            let acct = &app.pool.all()[0];
+            *acct.cred.write() = crate::accounts::Credential::OAuth(crate::accounts::OAuth {
+                access_token: "loopback-only".into(),
+                base_url: Some(upstream_base),
+                ..Default::default()
+            });
+            acct.state.lock().credential_identity = acct.cred.read().identity(acct.provider);
+        }
+
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_app = app.clone();
+        let proxy_task = tokio::spawn(async move {
+            axum::serve(
+                proxy_listener,
+                crate::server::router(proxy_app).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let (mut client, _) =
+            tokio_tungstenite::connect_async(format!("ws://{proxy_addr}/v1/responses")).await.unwrap();
+        for (model, tier, expected_id) in [("gpt-6.1-sol", Some("priority"), "resp_1"), ("gpt-6-astra", None, "resp_2")]
+        {
+            let mut turn = json!({ "type": "response.create", "model": model, "input": "hi" });
+            if let Some(tier) = tier {
+                turn["service_tier"] = tier.into();
+            }
+            client.send(tungstenite::Message::Text(turn.to_string().into())).await.unwrap();
+            let reply = tokio::time::timeout(Duration::from_secs(3), client.next()).await.unwrap().unwrap().unwrap();
+            let tungstenite::Message::Text(reply_text) = reply else { panic!("expected text frame") };
+            let reply_json: Value = serde_json::from_str(&reply_text).unwrap();
+            assert_eq!(reply_json["type"], "response.completed");
+            assert_eq!(reply_json["response"]["id"], expected_id);
+        }
+
+        assert_eq!(seen_hint.lock().as_deref(), Some("model=gpt-6.1-sol;tier=priority"));
+        proxy_task.abort();
+        upstream_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_ws_empty_incomplete_emits_502_while_generate_false_and_interrupted_pass_through() {
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_base = format!("http://{}", upstream_listener.local_addr().unwrap());
+        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let conns_cb = connections.clone();
+        let upstream_task = tokio::spawn(async move {
+            // Connection 1:
+            //   turn 1 (generate: false) -> empty incomplete OK;
+            //   turn 2 (client sends in-flight response.interrupt) -> empty incomplete without reason OK;
+            //   turn 3 (ordinary turn) -> response.completed with status=incomplete + 0 tokens => 502 + socket closed.
+            let (socket, _) = upstream_listener.accept().await.unwrap();
+            conns_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            for (id, wait_interrupt, event_kind) in [
+                ("resp_warm", false, "response.incomplete"),
+                ("resp_int", true, "response.incomplete"),
+                ("resp_bad", false, "response.completed"),
+            ] {
+                let _ = ws.next().await;
+                ws.send(tungstenite::Message::Text(
+                    json!({"type":"response.created","response":{"id":id,"status":"in_progress"}}).to_string().into(),
+                ))
+                .await
+                .unwrap();
+                if wait_interrupt {
+                    let msg = ws.next().await.unwrap().unwrap();
+                    let tungstenite::Message::Text(txt) = msg else { panic!("expected interrupt text") };
+                    let parsed: Value = serde_json::from_str(&txt).unwrap();
+                    assert_eq!(parsed["type"], "response.interrupt");
+                }
+                let resp = json!({
+                    "id": id,
+                    "status": "incomplete",
+                    "output": [],
+                    "usage": { "input_tokens": 2, "output_tokens": 0 }
+                });
+                ws.send(tungstenite::Message::Text(json!({ "type": event_kind, "response": resp }).to_string().into()))
+                    .await
+                    .unwrap();
+            }
+            // Connection 2 proves turn 3 discarded the upstream socket.
+            let (socket2, _) = upstream_listener.accept().await.unwrap();
+            conns_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut ws2 = tokio_tungstenite::accept_async(socket2).await.unwrap();
+            let _ = ws2.next().await;
+            ws2.send(tungstenite::Message::Text(
+                json!({
+                    "type": "response.completed",
+                    "response": { "id": "resp_ok", "status": "completed", "output": [], "usage": { "input_tokens": 1, "output_tokens": 1 } }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        });
+
+        let cfg = crate::config::Config {
+            // The client waits for the handshake before interrupting turn 2.
+            stream_limits: crate::stream_limits::Limits { pre_output_timeout_seconds: 1, ..Default::default() },
+            auth_dir: "/nonexistent".into(),
+            codex_api_key: vec![crate::config::KeyEntry {
+                api_key: "loopback-only".into(),
+                base_url: Some(upstream_base.clone()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let app = App::new(cfg, "/nonexistent/config.yaml".into());
+        {
+            let acct = &app.pool.all()[0];
+            *acct.cred.write() = crate::accounts::Credential::OAuth(crate::accounts::OAuth {
+                access_token: "loopback-only".into(),
+                base_url: Some(upstream_base),
+                ..Default::default()
+            });
+            acct.state.lock().credential_identity = acct.cred.read().identity(acct.provider);
+        }
+
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_app = app.clone();
+        let proxy_task = tokio::spawn(async move {
+            axum::serve(
+                proxy_listener,
+                crate::server::router(proxy_app).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let (mut client, _) =
+            tokio_tungstenite::connect_async(format!("ws://{proxy_addr}/v1/responses")).await.unwrap();
+        async fn recv(client: &mut Upstream) -> Value {
+            let frame = tokio::time::timeout(Duration::from_secs(3), client.next()).await.unwrap().unwrap().unwrap();
+            let tungstenite::Message::Text(text) = frame else { panic!("expected text") };
+            serde_json::from_str::<Value>(&text).unwrap()
+        }
+
+        async fn wait_recent(app: &App, expected_len: usize) -> u16 {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let status = {
+                        let recent = app.stats.recent.lock();
+                        (recent.len() >= expected_len).then(|| recent.back().unwrap().status)
+                    };
+                    if let Some(status) = status {
+                        return status;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("expected request log entry")
+        }
+
+        // Turn 1: generate=false warmup passes through as response.incomplete (status 200).
+        client
+            .send(tungstenite::Message::Text(
+                json!({"type":"response.create","model":"gpt-6.1-sol","input":"warm","generate":false})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(recv(&mut client).await["type"], "response.created");
+        assert_eq!(recv(&mut client).await["type"], "response.incomplete");
+        assert_eq!(wait_recent(&app, 1).await, 200);
+
+        // Turn 2: in-flight client response.interrupt allows an empty incomplete (even without reason) as 200.
+        client
+            .send(tungstenite::Message::Text(
+                json!({"type":"response.create","model":"gpt-6.1-sol","input":"stop"}).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(recv(&mut client).await["type"], "response.created");
+        client.send(tungstenite::Message::Text(json!({"type":"response.interrupt"}).to_string().into())).await.unwrap();
+        assert_eq!(recv(&mut client).await["type"], "response.incomplete");
+        assert_eq!(wait_recent(&app, 2).await, 200);
+
+        // Turn 3: empty incomplete without output becomes 502 error frame with string code, discards socket.
+        client
+            .send(tungstenite::Message::Text(
+                json!({"type":"response.create","model":"gpt-6.1-sol","input":"hi"}).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(recv(&mut client).await["type"], "response.created");
+        let err = recv(&mut client).await;
+        assert_eq!(err["type"], "error");
+        assert_eq!(err["status"], 502);
+        assert_eq!(err["error"]["code"], "server_error");
+        assert_eq!(wait_recent(&app, 3).await, 502);
+
+        // Turn 4 opens a fresh upstream connection, proving turn 3 discarded the broken socket.
+        client
+            .send(tungstenite::Message::Text(
+                json!({"type":"response.create","model":"gpt-6.1-sol","input":"retry"}).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(recv(&mut client).await["type"], "response.completed");
+        assert_eq!(connections.load(std::sync::atomic::Ordering::Relaxed), 2);
+
+        proxy_task.abort();
+        upstream_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_ws_ambiguous_524_and_504_with_overloaded_code_do_not_fallback_to_http() {
+        use axum::extract::ws::{Message as AxumWsMessage, WebSocketUpgrade};
+        use axum::response::IntoResponse;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let http_calls = Arc::new(AtomicUsize::new(0));
+        let ws_turns = Arc::new(AtomicUsize::new(0));
+        let http_cb = http_calls.clone();
+        let ws_cb = ws_turns.clone();
+
+        let upstream_router = axum::Router::new().route(
+            "/responses",
+            axum::routing::get(move |ws: WebSocketUpgrade| {
+                let ws_cb = ws_cb.clone();
+                async move {
+                    ws.on_upgrade(move |mut socket| async move {
+                        let statuses = [524u16, 504u16];
+                        for status in statuses {
+                            let Some(Ok(AxumWsMessage::Text(_))) = socket.next().await else { break };
+                            ws_cb.fetch_add(1, Ordering::SeqCst);
+                            let err = json!({
+                                "type": "error",
+                                "status": status,
+                                "error": {
+                                    "code": "server_is_overloaded",
+                                    "message": format!("<!DOCTYPE html><html><title>{status}</title></html>")
+                                }
+                            });
+                            let _ = socket.send(AxumWsMessage::Text(err.to_string().into())).await;
+                        }
+                    })
+                }
+            })
+            .post(move || {
+                let http_cb = http_cb.clone();
+                async move {
+                    http_cb.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(json!({"id":"resp_http","status":"completed","output":[]})).into_response()
+                }
+            }),
+        );
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_base = format!("http://{}", upstream_listener.local_addr().unwrap());
+        let upstream_task = tokio::spawn(async move { axum::serve(upstream_listener, upstream_router).await.unwrap() });
+
+        let cfg = crate::config::Config {
+            auth_dir: "/nonexistent".into(),
+            codex_api_key: vec![
+                crate::config::KeyEntry {
+                    api_key: "loopback-a".into(),
+                    base_url: Some(upstream_base.clone()),
+                    priority: 10,
+                    ..Default::default()
+                },
+                crate::config::KeyEntry {
+                    api_key: "loopback-b".into(),
+                    base_url: Some(upstream_base.clone()),
+                    priority: 0,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let app = App::new(cfg, "/nonexistent/config.yaml".into());
+        for acct in app.pool.all() {
+            *acct.cred.write() = crate::accounts::Credential::OAuth(crate::accounts::OAuth {
+                access_token: "loopback-tok".into(),
+                base_url: Some(upstream_base.clone()),
+                ..Default::default()
+            });
+            acct.state.lock().credential_identity = acct.cred.read().identity(acct.provider);
+        }
+
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_app = app.clone();
+        let proxy_task = tokio::spawn(async move {
+            axum::serve(
+                proxy_listener,
+                crate::server::router(proxy_app).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let (mut client, _) =
+            tokio_tungstenite::connect_async(format!("ws://{proxy_addr}/v1/responses")).await.unwrap();
+        for (idx, want_status) in [524u16, 504u16].into_iter().enumerate() {
+            client
+                .send(tungstenite::Message::Text(
+                    json!({"type":"response.create","model":"gpt-6.1-sol","input":format!("turn-{idx}")})
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+            let frame = tokio::time::timeout(Duration::from_secs(3), client.next()).await.unwrap().unwrap().unwrap();
+            let tungstenite::Message::Text(text) = frame else { panic!("expected text error frame") };
+            let err: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(err["type"], "error", "{err}");
+            assert_eq!(err["status"], want_status, "{err}");
+            assert_eq!(err["error"]["code"], "server_error", "{err}");
+            let msg = err["error"]["message"].as_str().unwrap_or_default();
+            assert!(msg.contains("outcome unknown"), "{msg}");
+            assert!(!msg.contains("<!DOCTYPE") && !msg.contains("<html"), "WS leaked HTML: {msg}");
+
+            let expected_len = idx + 1;
+            let log = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let found = {
+                        let recent = app.stats.recent.lock();
+                        (recent.len() >= expected_len).then(|| recent.back().unwrap().clone())
+                    };
+                    if let Some(log) = found {
+                        return log;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("expected request log");
+            assert_eq!(log.status, want_status);
+            assert_eq!(log.failure_kind, Some(crate::diagnostics::UPSTREAM_TIMEOUT_UNKNOWN_OUTCOME));
+        }
+
+        assert_eq!(http_calls.load(Ordering::SeqCst), 0, "ambiguous WS timeout must never fall back to HTTP");
+        assert_eq!(ws_turns.load(Ordering::SeqCst), 2, "each turn must execute once");
+
+        proxy_task.abort();
+        upstream_task.abort();
     }
 }

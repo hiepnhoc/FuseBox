@@ -48,9 +48,9 @@ pub struct Listed {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// Thinking can't be turned off (Claude says `thinking.types.disabled` is unsupported).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub thinking_always_on: bool,
+    /// Claude's `thinking.types.disabled` rule. Missing means the provider hasn't said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_always_on: Option<bool>,
     /// Effort levels the model takes, when the provider says.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub efforts: Vec<String>,
@@ -173,9 +173,9 @@ impl Drop for RefreshPermit<'_> {
 /// What the provider lists say about Claude models, for request building.
 static CAPS: LazyLock<RwLock<HashMap<String, Arc<Listed>>>> = LazyLock::new(Default::default);
 
-/// The provider says thinking can't be turned off for `model`.
-pub fn thinking_always_on(model: &str) -> bool {
-    CAPS.read().get(&model.to_ascii_lowercase()).is_some_and(|m| m.thinking_always_on)
+/// Whether the provider lists thinking as mandatory. None until the provider reports this capability.
+pub fn thinking_always_on(model: &str) -> Option<bool> {
+    CAPS.read().get(&model.to_ascii_lowercase()).and_then(|m| m.thinking_always_on)
 }
 
 /// The provider lists `model`'s effort levels and `effort` isn't one of them.
@@ -521,7 +521,21 @@ impl Store {
 /// Fetches an admitted account's model list. None if ineligible, too recent,
 /// not due, or already being checked by another caller.
 async fn refresh(app: &App, acct: &Arc<Account>, manual: bool) -> Option<bool> {
+    if !manual
+        && acct.provider == Provider::Antigravity
+        && acct.watch.is_none()
+        && app.antigravity_tos_paused_until().is_some()
+    {
+        return None;
+    }
     let _permit = app.models.begin_refresh(acct, manual).await?;
+    if !manual
+        && acct.provider == Provider::Antigravity
+        && acct.watch.is_none()
+        && app.antigravity_tos_paused_until().is_some()
+    {
+        return None;
+    }
     let now = Utc::now();
     let result = async {
         crate::oauth::ensure_fresh(app, acct, chrono::Duration::minutes(5), false).await?;
@@ -565,12 +579,14 @@ pub async fn refresh_due(app: &Arc<App>) -> bool {
 
 async fn refresh_accounts(app: &App, manual: bool) -> (usize, bool) {
     let now = Utc::now();
+    let tos_paused = !manual && app.antigravity_tos_paused_until().is_some();
     // Mark the whole manual batch due before waiting for slots, so cancellation
     // leaves its queued accounts available to the next automatic poll.
     let accounts: Vec<_> = app
         .pool
         .all()
         .into_iter()
+        .filter(|a| !(tos_paused && a.provider == Provider::Antigravity && a.watch.is_none()))
         .filter(|a| if manual { app.models.bring_forward(a, now) } else { app.models.due(a, now) })
         .collect();
     stream::iter(accounts)
@@ -694,7 +710,7 @@ fn parse_claude(page: &Value, now: DateTime<Utc>) -> Vec<Listed> {
             Some(Listed {
                 id: id.to_string(),
                 name: m["display_name"].as_str().map(String::from),
-                thinking_always_on: supported(&caps["thinking"]["types"]["disabled"]) == Some(false),
+                thinking_always_on: supported(&caps["thinking"]["types"]["disabled"]).map(|disabled| !disabled),
                 efforts,
                 capabilities: crate::model_catalog::claude(m),
                 codex: None,
@@ -721,7 +737,7 @@ fn parse_codex(v: &Value) -> Vec<Listed> {
             Some(Listed {
                 id: id.to_string(),
                 name: m["display_name"].as_str().map(String::from),
-                thinking_always_on: false,
+                thinking_always_on: None,
                 efforts,
                 capabilities: crate::model_catalog::codex(m),
                 codex: (m["context_window"].is_number()
@@ -1021,9 +1037,10 @@ mod tests {
         let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, ["claude-haiku-5-5", "claude-opus-5-5", "claude-haiku-4-5-20251001"]);
         assert_eq!(models[0].name.as_deref(), Some("Claude Haiku 5.5"));
-        assert!(!models[0].thinking_always_on);
+        assert_eq!(models[0].thinking_always_on, Some(false));
         assert_eq!(models[0].efforts, ["low", "xhigh"]);
-        assert!(models[1].thinking_always_on);
+        assert_eq!(models[1].thinking_always_on, Some(true));
+        assert_eq!(models[2].thinking_always_on, None);
         assert_eq!(models[1].efforts, ["high"]);
         assert!(models[2].efforts.is_empty());
     }
@@ -1152,12 +1169,20 @@ mod tests {
         let rules = |id: &str, always_on, efforts: &[&str]| Listed {
             id: id.into(),
             name: None,
-            thinking_always_on: always_on,
+            thinking_always_on: Some(always_on),
             efforts: efforts.iter().map(|e| e.to_string()).collect(),
             ..Default::default()
         };
-        let caps =
-            vec![rules("claude-test-thinks", true, &["low", "high", "max"]), rules("claude-test-plain", false, &[])];
+        // Use a distinct snapshot so the published test caps don't affect other requests.
+        let snapshot = "claude-opus-5-6-20990101";
+        let mut body = json!({ "thinking": { "type": "disabled" } });
+        crate::formats::claude::normalize_disabled_thinking(&mut body, snapshot);
+        assert_eq!(body["thinking"]["type"], "adaptive");
+        let caps = vec![
+            rules("claude-test-thinks", true, &["low", "high", "max"]),
+            rules("claude-test-plain", false, &[]),
+            rules(snapshot, false, &[]),
+        ];
         store.record(&claude, at(EVERY * 2), Ok((caps, None))).unwrap();
         store.publish_caps();
         let mut body = json!({ "thinking": { "type": "disabled" } });
@@ -1168,11 +1193,14 @@ mod tests {
         assert_eq!(body["thinking"]["type"], "disabled");
         assert!(lacks_effort("CLAUDE-TEST-THINKS", "xhigh") && !lacks_effort("claude-test-thinks", "max"));
         assert!(!lacks_effort("claude-test-plain", "xhigh"), "no levels listed: no opinion");
+        let mut body = json!({ "thinking": { "type": "disabled" } });
+        crate::formats::claude::normalize_disabled_thinking(&mut body, snapshot);
+        assert_eq!(body["thinking"]["type"], "disabled", "explicit discovery beats built-in defaults");
 
         // Lists come back after a restart and reach the accounts.
         let reloaded = Store::load(&dir);
         reloaded.apply(&pool);
-        assert_eq!(*claude.discovered.read(), ["claude-test-thinks", "claude-test-plain"]);
+        assert_eq!(*claude.discovered.read(), ["claude-test-thinks", "claude-test-plain", snapshot]);
         assert!(pool.knows(Provider::Codex, "gpt-9"));
         claude.state.lock().disabled = true;
         assert!(!reloaded.due(&claude, at(EVERY * 2)), "disabled accounts are left alone");
@@ -1214,6 +1242,38 @@ mod tests {
         assert!(!store.due(&codex, at(30 + FIRST_RETRY + 60)));
         let reloaded = Store::load(&dir);
         assert!(!reloaded.due(&codex, at(30 + FIRST_RETRY + MIN_GAP + 1)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn active_antigravity_tos_pause_skips_background_discovery_for_direct_accounts() {
+        let dir = std::env::temp_dir().join(format!("fusebox-disc-tos-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("antigravity-a@x.json"),
+            json!({
+                "type": "antigravity",
+                "access_token": "tok",
+                "email": "a@x",
+                "project_id": "proj-a",
+                "expired": (Utc::now() + chrono::Duration::hours(2)).to_rfc3339()
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let cfg = crate::config::Config {
+            auth_dir: dir.display().to_string(),
+            antigravity_tos_pause_seconds: 600,
+            ..Default::default()
+        };
+        let app = App::new(cfg, dir.join("config.yaml"));
+        let acct = app.pool.all().into_iter().find(|a| a.provider == Provider::Antigravity).unwrap();
+        assert!(app.models.due(&acct, Utc::now()));
+        app.arm_antigravity_tos_pause(600);
+        assert!(app.antigravity_tos_paused_until().is_some());
+        let (asked, changed) = refresh_accounts(&app, false).await;
+        assert_eq!((asked, changed), (0, false), "TOS pause must suppress background Antigravity discovery");
+        assert!(app.models.due(&acct, Utc::now()), "skipped account was not recorded as attempted");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -179,8 +179,59 @@ fn blocks_to_parts(content: &Value) -> Vec<Part> {
                 is_error: b["is_error"].as_bool().unwrap_or(false),
             }),
             Some("document") => {
-                if let Some(t) = b["source"]["data"].as_str().filter(|_| b["source"]["type"] == "text") {
-                    parts.push(Part::Text(t.to_string()));
+                let src = &b["source"];
+                let title = b["title"].as_str().filter(|s| !s.is_empty()).map(String::from);
+                let context = b["context"].as_str().filter(|s| !s.is_empty()).map(String::from);
+                let doc_header = || -> Option<String> {
+                    match (title.as_deref(), context.as_deref()) {
+                        (Some(t), Some(c)) => Some(format!("[Document: {t}]\n{c}")),
+                        (Some(t), None) => Some(format!("[Document: {t}]")),
+                        (None, Some(c)) => Some(c.to_string()),
+                        (None, None) => None,
+                    }
+                };
+                match src["type"].as_str() {
+                    Some("text") => {
+                        if let Some(t) = src["data"].as_str() {
+                            if let Some(hdr) = doc_header() {
+                                parts.push(Part::Text(format!("{hdr}\n{t}")));
+                            } else {
+                                parts.push(Part::Text(t.to_string()));
+                            }
+                        }
+                    }
+                    Some("content") => {
+                        if let Some(hdr) = doc_header() {
+                            parts.push(Part::Text(hdr));
+                        }
+                        parts.extend(blocks_to_parts(&src["content"]));
+                    }
+                    Some("base64") => {
+                        if let Some(data) = src["data"].as_str().filter(|s| !s.is_empty()) {
+                            let mime =
+                                src["media_type"].as_str().filter(|s| !s.is_empty()).unwrap_or("application/pdf");
+                            parts.push(Part::Document(Document::Base64 {
+                                mime: mime.to_string(),
+                                data: data.to_string(),
+                                filename: None,
+                                title,
+                                context,
+                            }));
+                        }
+                    }
+                    Some("url") => {
+                        if let Some(url) =
+                            src["url"].as_str().filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                        {
+                            parts.push(Part::Document(Document::Url {
+                                url: url.to_string(),
+                                mime: None,
+                                title,
+                                context,
+                            }));
+                        }
+                    }
+                    _ => {}
                 }
             }
             _ => {}
@@ -251,10 +302,34 @@ pub(crate) fn drop_rejected_prefill(body: &mut Value) -> bool {
     true
 }
 
+pub(crate) const OPUS_5_6: &str = "claude-opus-5-6";
+pub(crate) const SONNET_5_6: &str = "claude-sonnet-5-6";
+
+fn is_sonnet_5_6(lower: &str) -> bool {
+    let base = lower.strip_suffix("[1m]").unwrap_or(lower);
+    exact_or_dated(base, SONNET_5_6) || exact_or_dated(base, "claude-sonnet-5.6")
+}
+
+pub(crate) fn is_claude_5_6(lower: &str) -> bool {
+    let base = lower.strip_suffix("[1m]").unwrap_or(lower);
+    exact_or_dated(base, OPUS_5_6) || exact_or_dated(base, "claude-opus-5.6") || is_sonnet_5_6(lower)
+}
+
+pub(crate) fn exact_or_dated(base: &str, prefix: &str) -> bool {
+    base == prefix || base.strip_prefix(prefix).and_then(|s| s.strip_prefix('-')).is_some_and(is_date)
+}
+
+fn is_date(s: &str) -> bool {
+    s.len() == 8 && s.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// Models that reject forced tool use (`tool_choice` `any` or `tool`) even with thinking off.
 fn rejects_forced_tool_use(model: &str) -> bool {
     let m = model.to_ascii_lowercase();
-    ["opus-5-5", "sonnet-5-5", "fable-5-1", "mythos-5-1", "fable-5-2", "mythos-5-2"].iter().any(|k| m.contains(k))
+    is_claude_5_6(&m)
+        || ["opus-5-5", "sonnet-5-5", "fable-5-1", "mythos-5-1", "fable-5-2", "mythos-5-2"]
+            .iter()
+            .any(|k| m.contains(k))
 }
 
 pub fn default_max_tokens(model: &str) -> u64 {
@@ -358,16 +433,66 @@ fn image_block(img: &Image) -> Value {
     }
 }
 
+fn document_block(doc: &Document) -> Value {
+    let placeholder = || json!({ "type": "text", "text": format!("[document: {}]", doc.safe_label()) });
+    let (mut block, title, context) = match doc {
+        Document::Base64 { mime, data, title, context, .. } => {
+            if mime.eq_ignore_ascii_case("application/pdf") {
+                (
+                    json!({
+                        "type": "document",
+                        "source": { "type": "base64", "media_type": "application/pdf", "data": data }
+                    }),
+                    title,
+                    context,
+                )
+            } else if let Some(text) = doc.decode_plain_text() {
+                (
+                    json!({
+                        "type": "document",
+                        "source": { "type": "text", "media_type": "text/plain", "data": text }
+                    }),
+                    title,
+                    context,
+                )
+            } else {
+                // Anthropic only accepts PDF base64 or plain-text documents; downgrade other
+                // binary types (docx, octet-stream, audio) to a safe text placeholder.
+                return placeholder();
+            }
+        }
+        Document::Url { url, mime, title, context, .. } => {
+            if !(url.starts_with("http://") || url.starts_with("https://"))
+                || !mime.as_deref().is_none_or(|m| m.eq_ignore_ascii_case("application/pdf"))
+            {
+                return placeholder();
+            }
+            (json!({ "type": "document", "source": { "type": "url", "url": url } }), title, context)
+        }
+    };
+    if let Some(t) = title.as_deref().filter(|s| !s.is_empty()) {
+        block["title"] = t.into();
+    }
+    if let Some(c) = context.as_deref().filter(|s| !s.is_empty()) {
+        block["context"] = c.into();
+    }
+    block
+}
+
 /// Map explicit disable requests to the lowest supported thinking configuration.
-/// Sonnet 5.5 can disable up-front thinking; Opus 5.5, Fable and Mythos cannot
-/// disable thinking, so use adaptive thinking at low effort instead. Newer models
-/// follow Anthropic's model list (`discovery`).
+/// Sonnet 5.5 supports between_tools. Sonnet 5.6 replaces it with adaptive thinking at low effort.
 pub fn normalize_disabled_thinking(body: &mut Value, model: &str) {
-    if body["thinking"]["type"] != "disabled" {
+    let mode = body["thinking"]["type"].as_str();
+    if !matches!(mode, Some("disabled" | "between_tools")) {
         return;
     }
     let model = model.to_ascii_lowercase();
-    if model.contains("sonnet-5-5") {
+    if mode == Some("between_tools") {
+        if is_sonnet_5_6(&model) {
+            body["thinking"]["type"] = "adaptive".into();
+            body["output_config"]["effort"] = "low".into();
+        }
+    } else if model.contains("sonnet-5-5") {
         body["thinking"] = json!({ "type": "between_tools" });
         // between_tools only accepts low, medium and high effort.
         if matches!(body["output_config"]["effort"].as_str(), Some("xhigh" | "max")) {
@@ -377,10 +502,129 @@ pub fn normalize_disabled_thinking(body: &mut Value, model: &str) {
         || model.contains("fable-5")
         || model.contains("mythos-5")
         || model.contains("mythos-preview")
-        || crate::discovery::thinking_always_on(&model)
+        || crate::discovery::thinking_always_on(&model).unwrap_or_else(|| is_claude_5_6(&model))
     {
         body["thinking"] = json!({ "type": "adaptive" });
         body["output_config"]["effort"] = "low".into();
+    }
+}
+
+/// Models verified to accept mid-conversation `{"role": "system"}` turns
+/// without a beta header on Anthropic's official API. Uses a strict allowlist
+/// (rejecting slash-prefixed gateway aliases, legacy models, `claude-sonnet-5`,
+/// and arbitrary unknown suffixes) so unverified targets keep hoisting into
+/// top-level `system`.
+pub fn supports_mid_session_system(model: &str) -> bool {
+    let trimmed = model.trim();
+    if trimmed.is_empty() || trimmed.contains('/') {
+        return false;
+    }
+    let normalized = trimmed.to_ascii_lowercase();
+    let base = normalized.strip_suffix("[1m]").unwrap_or(&normalized);
+    if base.contains('[') || base.contains(']') {
+        return false;
+    }
+    let bytes = base.as_bytes();
+    let mut normalized_base = String::with_capacity(base.len());
+    for (i, ch) in base.char_indices() {
+        if ch == '.' && i > 0 && i + 1 < bytes.len() && bytes[i - 1].is_ascii_digit() && bytes[i + 1].is_ascii_digit() {
+            normalized_base.push('-');
+        } else {
+            normalized_base.push(ch);
+        }
+    }
+    let base = normalized_base.as_str();
+    let exact_or_dated = |prefix: &str| exact_or_dated(base, prefix);
+    let minor_or_dated = |prefix: &str| {
+        if exact_or_dated(prefix) {
+            return true;
+        }
+        let Some(rest) = base.strip_prefix(prefix).and_then(|r| r.strip_prefix('-')) else {
+            return false;
+        };
+        let (minor, tail) = rest.split_once('-').map_or((rest, None), |(m, t)| (m, Some(t)));
+        (1..=2).contains(&minor.len()) && minor.bytes().all(|b| b.is_ascii_digit()) && tail.is_none_or(is_date)
+    };
+    exact_or_dated("claude-opus-4-8")
+        || exact_or_dated("claude-opus-5")
+        || exact_or_dated("claude-opus-5-5")
+        || exact_or_dated(OPUS_5_6)
+        || minor_or_dated("claude-fable-5")
+        || minor_or_dated("claude-mythos-5")
+        || exact_or_dated("claude-mythos-preview")
+        || exact_or_dated("claude-sonnet-5-5")
+        || exact_or_dated(SONNET_5_6)
+        || exact_or_dated("claude-haiku-5-5")
+}
+
+#[derive(Default)]
+struct ClaudeMessageAccumulator {
+    messages: Vec<Value>,
+    role: Option<&'static str>,
+    results: Vec<Value>,
+    blocks: Vec<Value>,
+    pending_system: Vec<(usize, Vec<Value>)>,
+    leftover_system: Vec<(usize, Value)>,
+}
+
+impl ClaudeMessageAccumulator {
+    fn started(&self) -> bool {
+        !self.messages.is_empty() || self.role.is_some()
+    }
+
+    fn append_turn(&mut self, role: &'static str, results: Vec<Value>, blocks: Vec<Value>) {
+        if results.is_empty() && blocks.is_empty() {
+            return;
+        }
+        if self.role.is_some_and(|current| current != role) {
+            self.flush();
+        }
+        self.role = Some(role);
+        self.results.extend(results);
+        self.blocks.extend(blocks);
+    }
+
+    fn queue_system(&mut self, seq: usize, blocks: Vec<Value>) {
+        if blocks.is_empty() {
+            return;
+        }
+        if !self.started() {
+            for block in blocks {
+                self.leftover_system.push((seq, block));
+            }
+            return;
+        }
+        self.pending_system.push((seq, blocks));
+    }
+
+    fn flush(&mut self) {
+        let Some(role) = self.role.take() else {
+            return;
+        };
+        let mut content = std::mem::take(&mut self.results);
+        content.extend(std::mem::take(&mut self.blocks));
+        if content.is_empty() {
+            return;
+        }
+        self.messages.push(super::object([("role", role.into()), ("content", Value::Array(content))]));
+        if role == "user" && !self.pending_system.is_empty() {
+            for (_, turn_blocks) in std::mem::take(&mut self.pending_system) {
+                if !turn_blocks.is_empty() {
+                    self.messages
+                        .push(super::object([("role", "system".into()), ("content", Value::Array(turn_blocks))]));
+                }
+            }
+        }
+    }
+
+    fn finish(mut self) -> (Vec<Value>, Vec<(usize, Value)>) {
+        self.flush();
+        for (seq, turn_blocks) in std::mem::take(&mut self.pending_system) {
+            for block in turn_blocks {
+                self.leftover_system.push((seq, block));
+            }
+        }
+        (self.messages, self.leftover_system)
     }
 }
 
@@ -431,18 +675,59 @@ pub fn build_request(req: &Request, model: &str) -> Value {
     }
     o.insert("max_tokens".into(), max_tokens.into());
 
-    if !req.system.is_empty() {
-        o.insert("system".into(), req.system.iter().map(|t| json!({ "type": "text", "text": t })).collect());
-    }
+    let mut next_system_seq = 0usize;
+    let mut top_level_system: Vec<(usize, Value)> = req
+        .system
+        .iter()
+        .map(|t| {
+            let seq = next_system_seq;
+            next_system_seq += 1;
+            (seq, json!({ "type": "text", "text": t }))
+        })
+        .collect();
+    let in_place_system = supports_mid_session_system(model);
+    let mut acc = ClaudeMessageAccumulator::default();
 
-    let mut messages = Vec::new();
-    for m in super::alternating_messages(&req.messages).iter() {
+    for m in &req.messages {
+        if matches!(m.role, Role::System | Role::Developer) {
+            let seq = next_system_seq;
+            next_system_seq += 1;
+            let has_non_text = m.parts.iter().any(|p| !matches!(p, Part::Text(_) | Part::CacheBreakpoint(_)));
+            if in_place_system && !has_non_text && acc.started() {
+                let text_blocks: Vec<Value> = m
+                    .parts
+                    .iter()
+                    .filter_map(|p| match p {
+                        Part::Text(t) if !t.trim().is_empty() => Some(json!({ "type": "text", "text": t })),
+                        _ => None,
+                    })
+                    .collect();
+                acc.queue_system(seq, text_blocks);
+            } else {
+                let joined = m
+                    .parts
+                    .iter()
+                    .filter_map(|p| match p {
+                        Part::Text(t) => Some(t.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if !joined.trim().is_empty() {
+                    top_level_system.push((seq, json!({ "type": "text", "text": joined })));
+                }
+            }
+            continue;
+        }
         let mut blocks = Vec::new();
         let mut results = Vec::new();
         for p in &m.parts {
             match p {
-                Part::Text(t) if !t.trim().is_empty() => blocks.push(json!({ "type": "text", "text": t })),
+                Part::Text(t) | Part::Commentary(t) if !t.trim().is_empty() => {
+                    blocks.push(json!({ "type": "text", "text": t }))
+                }
                 Part::Image(i) => blocks.push(image_block(i)),
+                Part::Document(d) if m.role == Role::User => blocks.push(document_block(d)),
                 Part::Reasoning { text, sig: Some(Sig::Claude(s)) } if m.role == Role::Assistant => {
                     blocks.push(json!({ "type": "thinking", "thinking": text, "signature": s }))
                 }
@@ -458,6 +743,7 @@ pub fn build_request(req: &Request, model: &str) -> Value {
                         .filter_map(|c| match c {
                             Part::Text(t) if !t.is_empty() => Some(json!({ "type": "text", "text": t })),
                             Part::Image(i) => Some(image_block(i)),
+                            Part::Document(d) => Some(document_block(d)),
                             _ => None,
                         })
                         .collect();
@@ -474,38 +760,46 @@ pub fn build_request(req: &Request, model: &str) -> Value {
                 _ => {}
             }
         }
-        // tool_result blocks must lead the user turn.
-        results.extend(blocks);
-        if results.is_empty() {
-            continue;
-        }
         let role = if m.role == Role::Assistant { "assistant" } else { "user" };
-        messages.push(super::object([("role", role.into()), ("content", Value::Array(results))]));
+        acc.append_turn(role, results, blocks);
+    }
+    let (messages, leftover_system) = acc.finish();
+    top_level_system.extend(leftover_system);
+    top_level_system.sort_by_key(|(seq, _)| *seq);
+    if !top_level_system.is_empty() {
+        o.insert("system".into(), Value::Array(top_level_system.into_iter().map(|(_, v)| v).collect()));
     }
     o.insert("messages".into(), Value::Array(messages));
 
-    if !req.tools.is_empty() && req.tool_choice != ToolChoice::None {
-        o.insert(
-            "tools".into(),
-            req.tools
-                .iter()
-                .map(|t| json!({ "name": t.name, "description": t.description, "input_schema": t.parameters }))
-                .collect(),
-        );
+    let mut permitted = req.permitted_tools();
+    if !permitted.is_empty() {
         let mut tc = match &req.tool_choice {
-            ToolChoice::Required => json!({ "type": "any" }),
+            ToolChoice::Required | ToolChoice::Allowed { required: true, .. } => json!({ "type": "any" }),
             ToolChoice::Tool(n) => json!({ "type": "tool", "name": n }),
             _ => json!({ "type": "auto" }),
         };
         // Haiku 5.5 supports forced tools with adaptive thinking (the response
         // starts with the tool call). Other thinking models still require auto.
         if tc["type"] != "auto" && ((thinking_on && !model.contains("haiku-5-5")) || rejects_forced_tool_use(model)) {
+            // Keep a single-tool restriction when weakening forced tool choice to auto.
+            if let ToolChoice::Tool(n) = &req.tool_choice {
+                permitted.retain(|t| t.name == *n);
+            }
             tc = json!({ "type": "auto" });
         }
-        if req.parallel_tool_calls == Some(false) {
-            tc["disable_parallel_tool_use"] = true.into();
+        if !permitted.is_empty() {
+            o.insert(
+                "tools".into(),
+                permitted
+                    .iter()
+                    .map(|t| json!({ "name": t.name, "description": t.description, "input_schema": t.parameters }))
+                    .collect(),
+            );
+            if req.parallel_tool_calls == Some(false) {
+                tc["disable_parallel_tool_use"] = true.into();
+            }
+            o.insert("tool_choice".into(), tc);
         }
-        o.insert("tool_choice".into(), tc);
     }
     if !thinking_on && !rejects_sampling(model) {
         if let Some(t) = req.temperature {
@@ -682,8 +976,11 @@ impl StreamParser for Parser {
             }
             "error" => {
                 let e = &v["error"];
+                // Preserve Claude's typed errors (especially overload retry semantics).
+                // Only an ambiguous gateway timeout takes priority.
+                let explicit = super::error_http_status(v).filter(|s| crate::proxy::ambiguous_upstream_status(*s));
                 out.push(Event::Error {
-                    status: status_of_error(e["type"].as_str().unwrap_or_default()),
+                    status: explicit.unwrap_or_else(|| status_of_error(e["type"].as_str().unwrap_or_default())),
                     message: e["message"].as_str().unwrap_or("upstream error").to_string(),
                 });
             }
@@ -758,6 +1055,10 @@ pub struct Renderer {
     finish: Option<Finish>,
     any_tool: bool,
     errored: bool,
+    text_has_content: bool,
+    text_trailing_newlines: u8,
+    pending_text_sep: bool,
+    last_text_commentary: Option<bool>,
 }
 
 impl Renderer {
@@ -772,6 +1073,10 @@ impl Renderer {
             finish: None,
             any_tool: false,
             errored: false,
+            text_has_content: false,
+            text_trailing_newlines: 0,
+            pending_text_sep: false,
+            last_text_commentary: None,
         }
     }
 
@@ -806,7 +1111,33 @@ impl Renderer {
             ));
             self.index += 1;
             self.block = Block::None;
+            self.text_has_content = false;
+            self.text_trailing_newlines = 0;
+            self.pending_text_sep = false;
+            self.last_text_commentary = None;
         }
+    }
+
+    fn push_text(&mut self, t: &str, commentary: bool, out: &mut Vec<Frame>) {
+        if self.block != Block::Text {
+            self.open(Block::Text, json!({ "type": "text", "text": "" }), out);
+        }
+        if !t.is_empty() {
+            if self.text_has_content
+                && (self.pending_text_sep || self.last_text_commentary.is_some_and(|was| was != commentary))
+            {
+                let sep = super::blank_line_separator(self.text_trailing_newlines, t);
+                if !sep.is_empty() {
+                    self.text_trailing_newlines = super::update_trailing_newlines(self.text_trailing_newlines, sep);
+                    self.delta(TextDeltaFrame { kind: "text_delta", text: sep }, out);
+                }
+            }
+            self.pending_text_sep = false;
+            self.text_has_content = true;
+            self.last_text_commentary = Some(commentary);
+            self.text_trailing_newlines = super::update_trailing_newlines(self.text_trailing_newlines, t);
+        }
+        self.delta(TextDeltaFrame { kind: "text_delta", text: t }, out);
     }
 
     fn open(&mut self, block: Block, content: Value, out: &mut Vec<Frame>) {
@@ -842,14 +1173,16 @@ impl StreamRenderer for Renderer {
         if let Event::Start { .. } | Event::ReasoningStart = ev {
             return;
         }
+        if let Event::MessageBreak = ev {
+            if self.block == Block::Text && self.text_has_content {
+                self.pending_text_sep = true;
+            }
+            return;
+        }
         self.ensure_started(out);
         match ev {
-            Event::Text(t) => {
-                if self.block != Block::Text {
-                    self.open(Block::Text, json!({ "type": "text", "text": "" }), out);
-                }
-                self.delta(TextDeltaFrame { kind: "text_delta", text: t }, out);
-            }
+            Event::Text(t) => self.push_text(t, false, out),
+            Event::Commentary(t) => self.push_text(t, true, out),
             Event::Reasoning(t) => {
                 if self.block != Block::Thinking {
                     self.open(Block::Thinking, json!({ "type": "thinking", "thinking": "", "signature": "" }), out);
@@ -890,7 +1223,8 @@ impl StreamRenderer for Renderer {
             Event::Finish(f) => self.finish = Some(*f),
             Event::Error { status, message } => {
                 self.errored = true;
-                out.push(Frame::named("error", super::error_body(Format::Claude, *status, message).to_string()));
+                let msg = super::claude_prompt_too_long_message(*status, message);
+                out.push(Frame::named("error", super::error_body(Format::Claude, *status, &msg).to_string()));
             }
             _ => {}
         }
@@ -920,10 +1254,21 @@ impl StreamRenderer for Renderer {
 }
 
 pub fn render_full(agg: &Aggregate, model: &str) -> Value {
-    let mut content = Vec::new();
+    let mut content: Vec<Value> = Vec::new();
     for p in &agg.parts {
         match p {
-            Part::Text(t) => content.push(json!({ "type": "text", "text": t })),
+            Part::Text(t) | Part::Commentary(t) => {
+                if let Some(last) = content.last_mut()
+                    && last["type"] == "text"
+                    && let Some(prev) = last["text"].as_str()
+                {
+                    let mut joined = prev.to_string();
+                    super::push_separated(&mut joined, t);
+                    last["text"] = joined.into();
+                } else {
+                    content.push(json!({ "type": "text", "text": t }));
+                }
+            }
             Part::Reasoning { text, sig } => {
                 let s = sig.as_ref().map(sig_to_signature).unwrap_or_default();
                 content.push(json!({ "type": "thinking", "thinking": text, "signature": s }));

@@ -982,6 +982,12 @@ mod meta_t3_tests {
         let long = muse("muse-ember-1.0", [Some(50_000), Some(150_001), Some(0), Some(431)]);
         assert_eq!(long.cost_nanos, Some(50_000 * 300 + 150_001 * 12 + 431 * 1500));
         assert!(long.assumptions.contains(&"t3_long_prompt_rates".into()));
+
+        // Muse Ember 1.1 is flat across the full 1M context window: $0.07 / $0.002 / $0.35.
+        let ember11 = muse("muse-ember-1.1", [Some(50_000), Some(200_000), Some(0), Some(431)]);
+        assert_eq!(ember11.cost_nanos, Some(50_000 * 70 + 200_000 * 2 + 431 * 350));
+        assert!(!ember11.partial, "{:?}", ember11.assumptions);
+        assert!(!ember11.assumptions.contains(&"t3_long_prompt_rates".into()));
     }
 }
 
@@ -1063,6 +1069,10 @@ mod tier_tests {
         assert!(c.price(&o).assumptions.is_empty());
         o.tokens.cache_read = Some(150_001);
         assert_eq!(c.price(&o).cost_nanos, Some(50_000 * 300 + 150_001 * 12 + 431 * 1500));
+
+        o.actual_model = Some("muse-ember-1.1".into());
+        assert_eq!(c.price(&o).cost_nanos, Some(50_000 * 70 + 150_001 * 2 + 431 * 350));
+        assert!(c.price(&o).assumptions.is_empty());
     }
 
     #[test]
@@ -1184,6 +1194,46 @@ mod tier_tests {
         o.actual_model = Some("claude-sonnet-5".into());
         assert_eq!(c.price(&o).cost_nanos, Some(200_000_000));
     }
+    #[test]
+    fn sonnet_5_6_matches_5_5_including_cache_reads_and_both_write_lifetimes() {
+        let provider = Catalogue::provider_fixture();
+        let t3 = Catalogue::load(None).unwrap();
+        let cost = 1000 * 2000 + 200 * 100 + 50 * 2500 + 50 * 4000 + 100 * 10_000;
+        for model in ["claude-sonnet-5-5", "claude-sonnet-5-6"] {
+            let mut o = event("anthropic", model);
+            o.event_at_ms = date_ms("2026-12-21").unwrap();
+            o.service_tier = Some("standard".into());
+            for catalogue in [&provider, &t3] {
+                assert_eq!(catalogue.price(&o).cost_nanos, Some(cost));
+                assert_eq!(catalogue.price_cost_only(&o), Some(cost));
+            }
+            o.service_tier = Some("batch".into());
+            assert_eq!(provider.price(&o).cost_nanos, Some(cost / 2));
+            assert_eq!(t3.price(&o).cost_nanos, Some(cost));
+            o.service_tier = Some("fast".into());
+            assert_eq!(provider.price(&o).basis, "unsupported_service_tier");
+        }
+    }
+
+    #[test]
+    fn opus_5_6_prices_both_cache_lifetimes_without_a_fast_premium() {
+        let provider = Catalogue::provider_fixture();
+        let t3 = Catalogue::load(None).unwrap();
+        let mut o = event("anthropic", "claude-opus-5-6");
+        o.event_at_ms = date_ms("2026-12-21").unwrap();
+        o.service_tier = Some("standard".into());
+        let cost = 1000 * 4000 + 200 * 200 + 50 * 5000 + 50 * 8000 + 100 * 20_000;
+        for catalogue in [&provider, &t3] {
+            assert_eq!(catalogue.price(&o).cost_nanos, Some(cost));
+            assert_eq!(catalogue.price_cost_only(&o), Some(cost));
+        }
+        o.service_tier = Some("batch".into());
+        assert_eq!(provider.price(&o).cost_nanos, Some(cost / 2));
+        o.service_tier = Some("fast".into());
+        assert_eq!(provider.price(&o).basis, "unsupported_service_tier");
+        assert_eq!(t3.price(&o).cost_nanos, Some(cost));
+    }
+
     #[test]
     fn fable_and_mythos_5_2_cost_less_than_5_1_and_fast_doubles_them() {
         // 1,000 input, 200 cache reads, 50 five-minute and 50 one-hour writes, 100 output.

@@ -27,7 +27,7 @@ const DEADLINE: Duration = Duration::from_secs(15 * 60);
 pub fn prepare(t: &Target, mut body: Value) -> Prepared {
     body["model"] = t.model.into();
     let headers = media::public_base(t.client_headers).map(|b| vec![(BASE_HEADER.to_string(), b)]).unwrap_or_default();
-    Prepared { url: URL.into(), headers, body, raw: None }
+    Prepared { url: URL.into(), headers, body, raw: None, tool_restore: None }
 }
 
 fn text_of(content: &Value) -> String {

@@ -18,6 +18,7 @@ named-clients:
     requests-per-minute: 60           # over it: 429 with Retry-After
     tokens-per-day: 5000000           # input, cache writes and output; cache reads don't count
     usd-per-month: 100                # estimated at API list prices (needs the usage database)
+    codex-usage: false                # default (omitted when false); opt in to GET /v1/usage/me for Codex /status
     expires: 2026-12-31               # the last day the key works, server time
     addresses: [10.10.0.0/24]         # addresses or ranges it may come from (see below)
 ```
@@ -26,7 +27,9 @@ Under **Config → Clients → More**, **Allow identity learning** / **Stop iden
 
 A client's **model map** (`model-map`, also in its Limits form) rewrites the model it asks for before routing — batch agents can keep asking for Opus and be served Sonnet, without changing their own configuration. Patterns match case-insensitively on the model with any reasoning suffix removed; an exact pattern beats a wildcard, and among wildcards the longest literal wins. The target may be a model group and may carry its own suffix (`gpt-6-astra: "gpt-6-astra-mini(low)"`), which replaces the request's; without one, the request's suffix is kept. The `models` allowlist is checked against the mapped model, and a mapped model is never mapped again. Mapping changes which model answers, not who the request claims to be: client identity and account selection follow the same rules as any other request for that model. Older Fusebox versions refuse a config that uses `model-map`.
 
-Days and months follow the server's time zone. Completed provider attempts update tokens and estimated spend immediately; every 30 seconds, Fusebox reconciles those totals with the usage database. Concurrent requests can still run slightly past a limit. Budget-limited keys receive 503 if accounting is unavailable, incomplete, or more than 90 seconds old, including while the initial totals load. Unknown prices are never counted as zero spend. WebSocket opening handshakes are free; each turn counts toward the request rate. Config, Clients shows each client's use beside its limits, and `GET /api/clients/usage` returns it, with when each key was last used since Fusebox started, the addresses each named key was used from, and which keys and addresses are connected now. A named key used from an address it wasn't used from before sends a notification (`client-new-address`, on by default), as does one refused by its `addresses` list. Where an address comes from behind a proxy is in [Source addresses](source-addresses.md).
+Days and months follow the server's time zone (including daylight saving transitions). Completed provider attempts update tokens and estimated spend immediately; every 30 seconds, Fusebox reconciles those totals with the usage database. Concurrent requests can still run slightly past a limit. Budget-limited keys receive distinct `503` errors when usage tracking is disabled (`usage.enabled: false`), when the usage database is unavailable, while totals are refreshing or more than 90 seconds stale (only temporary refresh and staleness send `Retry-After`), or when chargeable requests lack a known price or token count. Unknown prices are never counted as zero spend; adding a missing rate and repricing usage clears an unpriced block on the next reconciliation without affecting other keys. WebSocket opening handshakes are free; each turn counts toward the request rate. Config, Clients shows each client's use beside its limits, and `GET /api/clients/usage` returns `tokens_today`, `usd_month`, `unpriced_month`, `unknown_tokens_today`, and `accounting` (`ready`, `refreshing`, `stale`, `disabled`, or `unavailable`) for each named client, along with when each key was last used since Fusebox started, the addresses each named key was used from, and which keys and addresses are connected now. A named key used from an address it wasn't used from before sends a notification (`client-new-address`, on by default), as does one refused by its `addresses` list. Where an address comes from behind a proxy is in [Source addresses](source-addresses.md).
+
+Setting `codex-usage: true` on a named client opts that key into `GET /v1/usage/me` so Codex can show its monthly USD spend and cap in `/status` through `usage_url` (see [Endpoints](api.md#endpoints)). It defaults to `false`, is omitted from saved config when `false`, and only serves clients that also set `usd-per-month`. Spend and limits reported there are Fusebox's API list-price estimates for the server's local calendar month, not provider billing. Codex accepts `usage_url` over HTTPS or loopback addresses (`127.0.0.1`, `localhost`, `[::1]`) only. Older Fusebox versions refuse a config file that writes `codex-usage: true` because `named-clients` rejects unknown fields; leave it off if you need older versions to load the same file.
 
 ```yaml
 host: "127.0.0.1"             # 0.0.0.0 to expose it (add a client first)
@@ -40,10 +43,19 @@ first-token-timeout-seconds: 120 # a stream silent this long moves to the next a
 routing: least-used           # new sessions: most quota left; or smart-quota, round-robin, fill-first
 session-affinity: true        # keep each coding session on one account, for prompt caching
 session-affinity-idle-seconds: 86400 # forget assignments after a day without requests
+session-affinity-subagents: true # a subagent's first request joins its parent session's account
+session-affinity-rebind-on: quota # when a session leaves its account: quota | any | never
+session-affinity-rebind-on-models: [] # models whose sessions never leave their account (wildcards work)
+max-concurrent-per-account: 0 # requests in flight per account; 0 = unlimited (`max_concurrent` in a sign-in file, `max-concurrent` on a key)
+account-concurrency-wait-seconds: 30 # how long a request waits for a free slot (at most 600) before a 429
 provider-session-idle-seconds: 1800 # fresh provider identity after 30 minutes idle; 1–86400
 codex-websockets: true        # native WebSocket relay to ChatGPT
+codex-request-compression: true # zstd-compress ChatGPT Codex OAuth HTTP `/responses` bodies
+signin-with-chatgpt-identifier: Fusebox # how Sign in with ChatGPT names Fusebox to OpenAI (User-Agent)
 claude-cloak: true            # present non-Claude-Code clients as Claude Code on OAuth accounts
 claude-subscription-fast-mode: false # send Claude fast mode to subscriptions only with usage credits
+claude-request-compression: false # gzip Claude request bodies of 4 KB or more to api.anthropic.com
+antigravity-tos-pause-seconds: 0 # seconds to pause all direct-proxy Antigravity accounts after a TOS_VIOLATION 403; 0 = off
 banked-resets: false          # show and spend banked Claude/ChatGPT limit resets (unofficial endpoints)
 tls:                          # serve HTTPS directly (or a proxy in front: install.md)
   enable: false
@@ -147,6 +159,8 @@ Output limits are preserved during translation. Manual Claude thinking needs an 
 Chat↔Responses translation retains late system/developer messages in their original positions, with cache boundaries. ChatGPT subscription requests map system roles to developer roles at the OAuth boundary, on HTTP and WebSocket transports. Public OpenAI API requests keep their original roles. Routes to Claude, Gemini or Devin add late instructions to the system prompt in their original order, as before, rather than demoting them to user turns. Translated low-verbosity preferences are retained for supported GPT-5/6 models on the Codex provider. Translated OpenAI service tiers require `translation.allow-service-tier: true`; dropped controls appear in request diagnostics. Native requests keep caller controls. Codex subscription preparation still removes output caps that its backend does not accept, so those caps are not a subscription billing limit.
 
 For a local Chat backend whose template rejects developer roles, multiple system messages or repeated turns, set `strict-chat-template: true` on that `openai-compatibility` entry. Translated requests then collect instructions into one leading system message and merge adjacent user/assistant turns. Tool replies stay separate and explicit cache markers keep their metadata. This changes message endings and the position of late instructions, so enable it only for backends that require that layout. Native Chat requests remain under the caller's control.
+
+Optional `antigravity-tos-pause-seconds` (default `0`, off; also accepts CLIProxyAPI's `oauth.providers.antigravity.tos-pause-window` Go duration such as `"6h"`) arms a pool-wide circuit breaker for direct-proxy Antigravity accounts when any one receives a `TOS_VIOLATION*` 403. During the pause window, direct-proxy Antigravity failover stops and Antigravity-only requests return `503`, without affecting watch-only Antigravity accounts or other providers.
 
 Optional `latency-routing: true` breaks exact Smart quota ties for new HTTP or WebSocket sessions using recent comparable first-response timings. It requires three successful single-attempt samples with explicitly zero cache reads per account, matches model, input-size bucket, reasoning effort, cache intent and transport, and leaves existing session assignments intact. It is off by default.
 

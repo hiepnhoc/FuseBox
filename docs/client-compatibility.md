@@ -2,16 +2,20 @@
 
 `.github/client-versions.json` keeps two different facts: `version` is the bundled
 client identity, and `reviewed` is the latest upstream release inspected for
-compatibility. Advancing `reviewed` does not require a version bump or a Fusebox
-release when the wire protocol still works. Never advance it merely because the
-release monitor found a larger version number.
+compatibility. The two are independent in both directions: advancing `reviewed`
+does not require a version bump or a Fusebox release when the wire protocol still
+works, and bumping `version` (for example, for an identity alignment) leaves
+`reviewed` behind until the intervening releases are inspected. Never advance
+`reviewed` merely because the bundled identity or release channel moved.
 
 Daily release reports are read-only. Each Monday the monitor reconciles a single
-compatibility review issue, without per-release comments. Its comparison links
-start at `reviewed`, so releases between the bundled identity and the last review
-do not keep generating work. All intervening releases after the last review still
-need inspection. A failed channel check prevents all issue changes. This is a
-review queue, not an automated claim that an unreviewed release is incompatible.
+compatibility review issue, without per-release comments. It queues each client
+from `reviewed` through `max(latest, version)`, so unreviewed bundled releases
+stay in the queue even if an upstream release channel rolls back. Its comparison
+links run from `reviewed` to that target, so releases already inspected do not
+keep generating work, while all intervening releases after `reviewed` still need
+inspection. A failed or invalid channel check prevents all issue changes. This is
+a review queue, not an automated claim that an unreviewed release is incompatible.
 
 Fusebox forwards Claude Code and Codex client headers only through allowlists,
 so a header a new client release adds is dropped until a review allows it. The
@@ -23,6 +27,51 @@ there after a client upgrade is evidence the release sends something new.
 Forwarding one is a deliberate change (one header per commit), usually through
 the `upstream-header-allowlist` config escape hatch for operators who need it
 before a release allows it by default.
+
+## 2026-12-18
+
+### Claude Code 2.1.351 identity
+
+The bundled Claude Code identity moves from 2.1.318 to 2.1.351, following
+CLIProxyAPI's 2.1.351 alignment: the SDK stays 0.128.0 and the runtime
+`v26.12.1`, and the billing fingerprint keeps salt `59cf53e54c78` and UTF-16
+positions 4, 7 and 20. Only the version in the hash changes: the 2.1.351
+fingerprint for `Reply OK` is `530`. The npm artifacts after 2.1.318 were not
+inspected here. `reviewed` remains `2.1.318` (restored once the monitor stopped
+requiring `reviewed >= version`), so 2.1.319 through 2.1.351 and any newer
+releases stay in the weekly review queue until inspected.
+
+### Claude request hygiene
+
+- Generated `count_tokens` requests carry no billing or identity prompt and no
+  `x-stainless-timeout`. The caller's system text moves into the first user turn,
+  and the betas are Claude Code's counting set plus the caller's own.
+- Native Claude Code from a machine other than macOS/arm64 (by `x-stainless-os`
+  and `x-stainless-arch`) gets its own stable `device_id`: SHA-256 of the
+  account's id, the OS and the architecture. Generated requests keep the account's.
+- A sign-in file without `account_uuid` gets it from the profile, so
+  `metadata.user_id` no longer carries an empty one. A refused profile read (a
+  setup token) waits six hours before the next try.
+- Non-native requests that replay signed thinking on Opus, Sonnet or Haiku 5.5 and
+  Fable 5.1 or 5.2 ask for `thinking.block_binding.prefix_mismatch_behavior:
+  drop_block` with `thinking-binding-controls-2026-08-01`, unless they set a
+  binding, force a tool or turn thinking off.
+- `extended-cache-ttl-2025-04-11` is added only when the request already marks
+  a 1h breakpoint.
+- Advisor tool blocks another Claude account made are removed before a
+  conversation goes to a different account.
+- `claude-request-compression` (off by default) gzips bodies of 4 KB or more to
+  `https://api.anthropic.com`. A 415 or an encoding-specific 400 is retried once
+  uncompressed, and that account's endpoint then gets plain bodies.
+
+### Codex CLI 0.177.1 transport alignment
+
+Inspected `openai/codex` `rust-v0.177.1` client and transport sources (`core/src/client.rs`, `http-client/src/request.rs`, `codex-api/src/common.rs`, `codex-api/src/rate_limits.rs`, `codex-api/src/sse/responses.rs`). Future Codex compatibility reviews should inspect `core/src/client.rs` and `http-client/src/request.rs` alongside `codex-api/*`, because routing hints and request compression live there.
+
+- **`X-Codex-Routing-Hint`.** Real Codex sends `x-codex-routing-hint: model=<slug>[;tier=<service_tier>]` on ChatGPT OAuth HTTP requests and WebSocket handshakes, omitting it when `x-codex-guardian: reviewer` is present. Fusebox now generates this header from the final prepared body on OAuth Codex routes (including `/responses/compact`, though `0.177.1` `client.rs` has no compact call to verify against) and treats both `x-codex-routing-hint` and `content-encoding` as reserved so caller or custom headers cannot spoof them.
+- **Outbound zstd compression.** `EnableRequestCompression` is stable and default-on in `0.177.1`: Codex compresses streaming ChatGPT HTTP POST bodies with zstd level 3 and `Content-Encoding: zstd`. Fusebox now does the same for official ChatGPT OAuth `/responses` HTTP requests (controllable via `codex-request-compression`, default `true`), caching compressed bytes across same-account retries and falling back once uncompressed on HTTP 415 or encoding-related 400 responses (latching compression off only once the uncompressed retry confirms compression was the cause, and resetting if toggled via config reload).
+- **Field order and rate-limit scopes.** Added `prompt_cache_options` between `prompt_cache_key` and `text` in `CODEX_FIELD_ORDER`, guarded WebSocket `codex.rate_limits` events so metered non-`codex` limits cannot overwrite account-wide windows, and added parsing for WebSocket `error` frame headers.
+- **Unchanged decisions.** `x-codex-exclude` and `x-codex-exclude-stream-fields` stay excluded (preserve usage attribution), `x-responsesapi-include-timing-metrics` stays off (opt-in telemetry), WebSocket `permessage-deflate` is omitted (requires forked `tungstenite`), and `max_output_tokens` stays stripped (absent from `ResponsesApiRequest`). Fusebox still cannot synthesize client attestation headers or installation IDs.
 
 ## 2026-12-11
 

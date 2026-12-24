@@ -79,7 +79,7 @@ const S = {
   resets: {}, // account-specific confirmations and errors
   errorClears: {}, // pending error dismissals and action failures, separate from provider errors
   resetModal: null,
-  push: { loaded: false, loading: false, status: null, endpoint: null, busy: false, msg: null }, // Config, Notifications
+  push: { loaded: false, loading: false, status: null, endpoint: null, busy: false, msg: null, later: false }, // Config, Notifications and the overview's prompt
   config: { values: null, saved: null, defaults: {}, revision: '', path: '', ignored: [], restart_fields: [],
     msg: null, busy: false, loading: false, section: 'clients', provider: 'claude', oauthProvider: 'claude',
     errors: {}, opens: {}, secrets: {}, reloadConfirm: false, reveal: false, raw: { text: null, saved: null, revision: '', loading: false }, named: namedIdle(),
@@ -1004,6 +1004,8 @@ function acctState(a) {
   if (a.disabled) return { cls: 'disabled', dot: 'idle', word: 'Disabled' };
   // Google holds an Antigravity account out until its owner appeals or verifies.
   if (a.google_hold) return { cls: 'error', dot: 'err', word: a.google_hold.kind === 'suspended' ? 'Suspended' : 'Verify', hold: a.google_hold };
+  // Anthropic holds a Claude account out until the restriction is cleared on claude.ai.
+  if (a.account_on_hold) return { cls: 'error', dot: 'err', word: 'On hold', accountOnHold: true };
   const cds = Object.entries(a.cooldowns || {}).sort((x, y) => Date.parse(y[1]) - Date.parse(x[1]));
   if (cds.length) {
     const [model, until] = cds[0];
@@ -1421,6 +1423,9 @@ function alertsList() {
     }
     if (st.hold) {
       out.push({ lvl: 'err', id: a.id, title: holdTitle(st.hold), detail: holdDetail(st.hold), act: 'View' });
+    } else if (st.accountOnHold) {
+      const holdDetailText = /account_on_hold/i.test(a.last_error || '') ? a.last_error : 'Anthropic put this account on hold. Check claude.ai and reconnect once cleared.';
+      out.push({ lvl: 'err', id: a.id, title: 'Account on hold', detail: String(hideEmails(holdDetailText)).slice(0, 160), act: 'View' });
     } else if (st.cls === 'error') {
       out.push(st.signin
         ? { lvl: 'err', id: a.id, title: 'Sign-in expired', detail: 'Token refresh failed. Sign in again to put it back in rotation.', act: 'Sign in', signin: true }
@@ -1471,15 +1476,16 @@ function overviewHTML() {
       <div class="load-head"><h2 class="label" id="load-title">Load · last 60 min</h2><dl class="stats" id="figures">${figuresHTML()}</dl></div>
       <div class="bars" id="bars">${barsHTML()}</div>
       <div class="axis" aria-hidden="true"><span>60 min ago</span><span>now</span></div></section>`;
+  const ask = `<div id="ov-push">${pushAskHTML()}</div>`;
   const subs = `<section class="sec" id="ov-subs" aria-label="Subscriptions">${ovSubsHTML()}</section>`;
   const other = `<section class="sec" id="ov-other" aria-label="Other circuits">${ovOtherHTML()}</section>`;
   const latest = `<section class="sec" aria-labelledby="latest-title"><div class="sec-head"><h2 class="h-sec" id="latest-title">Latest requests</h2><span class="grow"></span><a class="link" href="#/requests">All requests →</a></div>
       <div id="recent">${recentHTML()}</div></section>`;
   if (mob()) {
     const loadSec = `<section class="sec" aria-labelledby="load-title-m"><h2 class="h-sec" id="load-title-m">Load · last 60 min</h2>${load.replace(' aria-labelledby="load-title"', '').replace('<h2 class="label" id="load-title">Load · last 60 min</h2>', '')}</section>`;
-    return main + subs + loadSec + other + latest;
+    return ask + main + subs + loadSec + other + latest;
   }
-  return `${main}${load}${subs}${other}${latest}`;
+  return `${ask}${main}${load}${subs}${other}${latest}`;
 }
 
 function figuresHTML() {
@@ -1648,7 +1654,7 @@ function ovOtherHTML() {
 
 // Named clients see only models their key permits, including prefixed aliases.
 function setupModelsFor(key = null) {
-  const client = (S.config?.values?.['named-clients'] || []).find((c) => c.key === key);
+  const client = key ? (S.config?.values?.['named-clients'] || []).find((c) => c.key === key) : null;
   const allows = (id) => !client?.models?.length || client.models.some((pattern) => {
     const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
     return new RegExp(`^${escaped}$`, 'i').test(id);
@@ -1676,6 +1682,17 @@ function modelCapabilitiesText(model) {
 // signature goes. Only for such a token does Claude Code act on the limit headers of a
 // 429 from a pool that has run dry. Fusebox takes the key behind it as the key itself.
 const GATEWAY_KEY = 'eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJhdWQiOiJjbGF1ZGUtZ2F0ZXdheSJ9.';
+
+// Codex accepts usage_url only over HTTPS or loopback HTTP (rejecting plain HTTP on LAN hosts).
+function codexUsageOriginSafe(origin) {
+  let url;
+  try { url = new URL(origin); } catch { return false; }
+  const { protocol, hostname } = url;
+  if (!hostname || url.username || url.password) return false;
+  // URL canonicalizes IPv4 and IPv6, including expanded forms of ::1.
+  return protocol === 'https:' || (protocol === 'http:' &&
+    (hostname === 'localhost' || hostname === '[::1]' || /^127\.\d+\.\d+\.\d+$/.test(hostname)));
+}
 
 // A copyable/downloadable configuration for the selected public model ID. Known
 // provider metadata is kept; unknown limits are omitted rather than guessed.
@@ -1709,8 +1726,32 @@ function snippet(kind, key = null, modelId = null) {
       if (!caps.context_window) return result('Enter the model’s context limit above to generate Zed settings.', null, 'Zed requires a context limit. Use the provider’s documented value.');
       return json({ language_models: { openai_compatible: { Fusebox: { api_url: `${origin}/v1`, available_models: [{ name: id, max_tokens: caps.context_window, ...(caps.max_output_tokens ? { max_output_tokens: caps.max_output_tokens } : {}), ...(caps.input_modalities || caps.tool_calling != null ? { capabilities: { tools: caps.tool_calling ?? true, images: caps.input_modalities?.includes('image') ?? false, parallel_tool_calls: false, prompt_cache_key: false } } : {}) }] } } } }, 'settings.json', `Merge into Zed settings.json, then enter this client’s key in the Agent panel.${keyed ? '' : ' No key is required, so any value works.'}`);
     case 'codex': {
+      const client = key ? (S.config?.values?.['named-clients'] || []).find((c) => c.key === key) : null;
+      const hasMonthlyLimit = !!(client && Number(client['usd-per-month']) > 0);
+      const codexUsageOptIn = hasMonthlyLimit && client['codex-usage'] === true;
+      const safeOrigin = codexUsageOriginSafe(origin);
+      const includeUsage = codexUsageOptIn && safeOrigin;
       const catalog = model?.codex_catalog ? `\nmodel_catalog_url = ${q(`${origin}/v1/codex/models.json?model=${encodeURIComponent(id)}`)}` : '';
-      return result(`# ~/.codex/config.toml\nmodel = ${q(id)}\nmodel_provider = "fusebox"${caps.context_window ? `\nmodel_context_window = ${caps.context_window}` : ''}\n\n[model_providers.fusebox]\nname = "Fusebox"\nbase_url = ${q(`${origin}/v1`)}${catalog}\nwire_api = "responses"${keyed ? '\nenv_key = "FUSEBOX_KEY"' : ''}\n`, 'config.toml', `${keyed ? 'Export FUSEBOX_KEY with this client’s key. ' : ''}Merge top-level settings before provider tables, then restart Codex. ${model?.codex_catalog ? 'The catalog preserves the provider’s tools, reasoning and image metadata for this alias.' : 'Complete Codex metadata is not available for this model; Codex uses its built-in defaults.'}`);
+      const usage = includeUsage ? `\nusage_url = ${q(`${origin}/v1/usage/me`)}` : '';
+      const notes = [
+        keyed ? 'Export FUSEBOX_KEY with this client’s key.' : '',
+        'Merge top-level settings before provider tables, then restart Codex.',
+        model?.codex_catalog ? 'The catalog preserves the provider’s tools, reasoning and image metadata for this alias.' : 'Complete Codex metadata is not available for this model; Codex uses its built-in defaults.',
+      ];
+      if (includeUsage) {
+        notes.push('Codex 0.178+ reads only this client’s monthly budget from /v1/usage/me via FUSEBOX_KEY, never the dashboard key.');
+        notes.push('Dollars are API list-price estimates for the server’s local monthly period.');
+      } else if (hasMonthlyLimit && !codexUsageOptIn) {
+        notes.push('Turn on Monthly budget in Codex to add usage_url for Codex 0.178+ (API list-price estimates for the server’s local monthly period).');
+      }
+      const warning = codexUsageOptIn && !safeOrigin
+        ? 'Codex rejects plain HTTP usage_url on non-loopback addresses, so usage_url was omitted. Open Fusebox over HTTPS or loopback HTTP to show monthly budget status in Codex 0.178+.'
+        : '';
+      return {
+        codexUsage: hasMonthlyLimit ? { id: client.id, enabled: codexUsageOptIn, included: includeUsage, safeOrigin } : null,
+        warning,
+        ...result(`# ~/.codex/config.toml\nmodel = ${q(id)}\nmodel_provider = "fusebox"${caps.context_window ? `\nmodel_context_window = ${caps.context_window}` : ''}\n\n[model_providers.fusebox]\nname = "Fusebox"\nbase_url = ${q(`${origin}/v1`)}${catalog}${usage}\nwire_api = "responses"${keyed ? '\nenv_key = "FUSEBOX_KEY"' : ''}\n`, 'config.toml', notes.filter(Boolean).join(' ')),
+      };
     }
     case 'gemini':
       return result(`export GOOGLE_GEMINI_BASE_URL=${sh(origin)}\nexport GEMINI_API_KEY=${sh(token)}\ngemini -m ${sh(id)}\n`, 'fusebox-gemini.sh', 'Gemini CLI speaks the Gemini API; Fusebox translates the selected model.');
@@ -1748,6 +1789,7 @@ function firstRun() {
 function patchMainline() {
   if (firstRun()) patch('ov-main', mainlineHTML);
   else $('#ov-main')?.remove();
+  patchChanged('ov-push', pushAskHTML); // it waits for the first run to end
 }
 
 const copyBtn = (text, label, note) => `<button class="icon-btn copy" type="button" data-act="copy" data-text="${esc(text)}" data-toast="${note}" aria-label="${label}" title="${label}">${ICON.copy}</button>`;
@@ -1779,7 +1821,7 @@ const SNIPPET_MORE = [['gemini', 'Gemini CLI'], ['aider', 'Aider'], ['continue',
 
 // `uid` keeps ids apart when a page shows more than one setup.
 function setupHTML(key = null, uid = '') {
-  const client = (S.config?.values?.['named-clients'] || []).find((c) => c.key === key);
+  const client = key ? (S.config?.values?.['named-clients'] || []).find((c) => c.key === key) : null;
   const scope = `${client?.id || uid || 'main'}:${S.snippet}`;
   const models = setupModelsFor(key);
   const selected = setupModel(S.snippet, key, S.setupModels[scope]);
@@ -1794,8 +1836,10 @@ function setupHTML(key = null, uid = '') {
     </div>
     ${selected ? `<div class="setup-model"><label for="setup-model${uid}">Model</label><select id="setup-model${uid}" class="setup-model-select" data-setup-scope="${esc(scope)}">${models.map((m) => `<option value="${esc(m.id)}"${m.id === selected.id ? ' selected' : ''}>${esc(m.id)}</option>`).join('')}</select>
       ${S.snippet === 'zed' && !selected.capabilities?.context_window ? `<label for="setup-context${uid}">Context tokens</label><input id="setup-context${uid}" class="setup-context" type="number" min="1" step="1" data-model="${esc(selected.id)}" value="${esc(S.setupContexts[selected.id] || '')}" placeholder="Provider’s documented limit">` : ''}
-      ${sn.gateway == null ? '' : `<button class="btn sm toggle-btn" type="button" data-act="setup-gateway" role="switch" aria-checked="${sn.gateway}" title="Send the key in the form Claude Code reads as a gateway’s, so it shows a used-up limit and its reset"><span class="switch sm" aria-hidden="true" ${sn.gateway ? 'data-on="true"' : ''}></span>Limits in Claude Code</button>`}</div>
+      ${sn.gateway == null ? '' : `<button class="btn sm toggle-btn" type="button" data-act="setup-gateway" role="switch" aria-checked="${sn.gateway}" title="Send the key in the form Claude Code reads as a gateway’s, so it shows a used-up limit and its reset"><span class="switch sm" aria-hidden="true" ${sn.gateway ? 'data-on="true"' : ''}></span>Limits in Claude Code</button>`}
+      ${sn.codexUsage == null ? '' : `<button class="btn sm toggle-btn" type="button" data-config-act="named-codex-usage" data-id="${esc(sn.codexUsage.id)}" role="switch" aria-checked="${sn.codexUsage.enabled}"${S.config?.busy ? ' disabled' : ''} title="Let this client’s key read its own monthly budget at /v1/usage/me in Codex 0.178+"><span class="switch sm" aria-hidden="true" ${sn.codexUsage.enabled ? 'data-on="true"' : ''}></span>Monthly budget in Codex</button>`}</div>
       <p class="note setup-capabilities">${esc(modelCapabilitiesText(selected))}</p>
+      ${sn.warning ? `<p class="note warn setup-warn" role="status">${esc(sn.warning)}</p>` : ''}
       <pre class="code">${sn.html}</pre>
       <div class="setup-footer"><p class="note">${esc(sn.note)}</p>${sn.filename ? `<button class="btn sm" type="button" data-act="download-setup" data-filename="${esc(sn.filename)}" data-text="${esc(sn.text)}">Download file</button>` : ''}</div>`
       : '<p class="note">No models available for this client. Connect an account or update the client’s allowed models.</p>'}`;
@@ -2024,7 +2068,7 @@ function renderDrawer() {
 
 function accountErrorHTML(a) {
   const local = S.errorClears[a.id];
-  if (!a.last_error && !a.google_hold && !local?.error) return '';
+  if (!a.last_error && !a.google_hold && !a.account_on_hold && !local?.error) return '';
   const billing = a.provider === 'claude' && /third-party apps now draw from your extra usage/i.test(a.last_error || '');
   return `<section class="account-error block" aria-label="Last error" aria-busy="${!!local?.busy}">
     ${a.last_error ? `<div class="account-error-head"><span class="label">Last error</span><button class="btn sm" type="button" data-act="clear-error" data-id="${esc(a.id)}" aria-label="Clear error for ${esc(acctLabel(a))}" ${local?.busy || !a.last_error_id ? 'disabled' : ''}>${local?.busy ? 'Clearing…' : 'Clear error'}</button></div>
@@ -2032,6 +2076,7 @@ function accountErrorHTML(a) {
     ${a.google_hold ? holdHTML(a.google_hold) : '<p class="meta">Clears the saved message. A new failure will appear again.</p>'}
     ${billing ? '<a class="link" href="https://claude.ai/settings/usage" target="_blank" rel="noopener noreferrer">Manage extra usage</a>' : ''}` : ''}
     ${!a.last_error && a.google_hold ? holdHTML(a.google_hold) : ''}
+    ${!a.last_error && a.account_on_hold ? '<p class="meta">Anthropic put this account on hold. Check claude.ai and reconnect once cleared.</p>' : ''}
     ${local?.error ? `<p class="msg err" role="alert">${esc(local.error)}</p>` : ''}
   </section>`;
 }
@@ -2060,7 +2105,7 @@ function drawerHTML(a) {
       ${banked && (count || ['pending', 'unknown'].includes(banked.operation?.status)) ? `<div class="notice"><div class="cell2"><span style="font-size:13px">${esc(bankedLabel(a))}</span><span class="small dim">${esc(bankedPolicyText(a))}</span></div><button class="btn sm" type="button" data-act="banked-details" data-id="${esc(a.id)}" aria-haspopup="dialog">Reset details</button></div>` : ''}
       ${accountErrorHTML(a)}
       <div class="block"><span class="label">Since start</span><div class="figs" id="drawer-since">${drawerSinceHTML()}</div></div>
-      <div class="block" style="gap:6px"><span class="label">Sign-in</span><span class="fg2" style="font-size:13px">${esc(signinLine(a))}</span>${renewalOf(a) ? `<span class="fg2" style="font-size:13px">${esc(renewalRow(a).join(' '))}</span>` : ''}</div>
+      <div class="block" style="gap:6px"><span class="label">Sign-in</span><span class="fg2" style="font-size:13px">${esc(signinLine(a))}</span>${renewalOf(a) ? `<span class="fg2" style="font-size:13px">${esc(renewalRow(a).join(' '))}</span>` : ''}${manageLinkHTML(a)}</div>
       <div class="block" style="gap:0" id="drawer-reqs">${drawerRequestsHTML()}</div>
     </div>
     <div class="drawer-foot">${drawerActionsHTML(a)}</div>
@@ -2647,6 +2692,35 @@ function renewalRow(a) {
   return ['Renews', parts.join(' · ')];
 }
 
+// Where the provider lets you change or cancel the plan (subscriptions) or see billing (API
+// keys): [address, link text]. OpenAI-compatible groups have no known page.
+const MANAGE = {
+  claude: ['https://claude.ai/settings/billing', 'Manage on claude.ai'],
+  'claude:api-key': ['https://platform.claude.com/settings/billing', 'platform.claude.com'],
+  codex: ['https://chatgpt.com/#settings/Account', 'Manage on chatgpt.com'],
+  'codex:api-key': ['https://platform.openai.com/settings/organization/billing/overview', 'platform.openai.com'],
+  antigravity: ['https://one.google.com/settings', 'Manage on Google One'],
+  gemini: ['https://one.google.com/settings', 'Manage on Google One'],
+  'gemini:api-key': ['https://aistudio.google.com/apikey', 'Google AI Studio'],
+  vertex: ['https://console.cloud.google.com/billing', 'Google Cloud'],
+  xai: ['https://grok.com/plans', 'Manage on grok.com'],
+  'xai:api-key': ['https://console.x.ai/', 'console.x.ai'],
+  kimi: ['https://www.kimi.com/code/console', 'Manage on kimi.com'],
+  meta: ['https://www.meta.ai/', 'Manage on meta.ai'],
+  'meta:api-key': ['https://dev.meta.ai/', 'dev.meta.ai'],
+  devin: ['https://windsurf.com/subscription/manage-plan', 'Manage on windsurf.com'],
+};
+const manageOf = (a) => MANAGE[`${a.provider}:${a.kind}`] || (a.kind === 'api-key' ? null : MANAGE[a.provider]) || null;
+function manageLinkHTML(a) {
+  const m = manageOf(a);
+  if (!m) return '';
+  return `<a class="link manage-link" href="${esc(m[0])}" target="_blank" rel="noopener noreferrer">${esc(m[1])}${ICON.external.replace('<svg', '<svg class="ext"')}</a>`;
+}
+function manageRowHTML(a) {
+  const link = manageLinkHTML(a);
+  return link ? `<div class="kv"><span>${a.kind === 'api-key' || a.kind === 'service-account' ? 'Billing' : 'Subscription'}</span><span>${link}</span></div>` : '';
+}
+
 // The renewal row, with a way to set the billing day where the provider gives none.
 function billingRowHTML(a) {
   if (S.billing?.id === a.id) return billingFormHTML(a);
@@ -2815,7 +2889,7 @@ function detSigninHTML(a) {
     : `<div class="kv col" style="gap:6px"><span>Serves ${fetchBtn}</span><span class="chipset">${models.map((m) => `<span class="idchip static">${esc(m)}</span>`).join('')}${more > 0 ? `<span class="idchip static">+${more} more</span>` : ''}${models.length ? '' : '<span class="dim">No models</span>'}</span></div>`;
   const kv = (list) => list.map(([k, v]) => `<div class="kv"><span>${k}</span><span>${esc(v)}</span></div>`).join('');
   return `<section class="card" style="padding:${pad}" aria-label="Sign-in"><span class="label">Sign-in</span>
-    <div style="margin-top:10px">${kv(rows)}${billingRowHTML(a)}${kv(after)}
+    <div style="margin-top:10px">${kv(rows)}${manageRowHTML(a)}${billingRowHTML(a)}${kv(after)}
       <div class="kv col"><span>Stored in</span><span class="mono fg2" style="font-size:12px;word-break:break-all">${esc(storedIn(a))}</span></div>
       ${serves}</div>
     ${canSignIn(a) ? `<button class="btn" type="button" data-act="signin-again" data-id="${esc(a.id)}" style="margin:8px 0;${mob() ? 'width:100%;height:44px' : ''}">Sign in again</button>` : ''}</section>`;
@@ -3663,6 +3737,7 @@ function routeStepText(step, a) {
   const st = acctState(a);
   if (a.watch) return { txt: 'Watch only · skipped', short: 'Watch only', cls: 'off' };
   if (step.state === 'disabled' || a.disabled) return { txt: 'Disabled · skipped', short: 'Disabled', cls: 'off' };
+  if (step.state === 'account_on_hold' || st.accountOnHold) return { txt: 'Account on hold · skipped', short: 'On hold', cls: 'err' };
   // Held out until a sign-in, even after its error was cleared or the account reset.
   if (step.state === 'signin') return { txt: 'Sign-in expired · skipped', short: 'Sign-in expired', cls: 'err' };
   if (step.state === 'held' || st.hold) {
@@ -3880,8 +3955,8 @@ function modelsBodyHTML() {
 // One family with its route, the ids that match the filter and what is wrong with it.
 function famView(f, fails, q) {
   const route = famRoute(f);
-  // A failed request doesn't take an account out of rotation; an expired sign-in does.
-  const usable = route.rows.some((r) => r.state === 'ready' && !acctState(accountById(r.account)).signin);
+  // A failed request doesn't take an account out of rotation; an expired sign-in or hold does.
+  const usable = route.rows.some((r) => r.state === 'ready' && !acctState(accountById(r.account)).signin && !acctState(accountById(r.account)).accountOnHold);
   const chips = f.ids.map((id) => {
     const { prefix, added, provider } = modelInfo(id);
     const base = unprefixed(id);
@@ -3899,10 +3974,12 @@ function famView(f, fails, q) {
     note = { cls: 'err', text: `${m} failed ${l.length} times in the last hour: ${l[0].status}${e}.`, act: 'View requests', data: `data-act="view-model" data-id="${esc(m)}"` };
   } else if (!usable && route.rows.length) {
     const signin = route.rows.map((r) => accountById(r.account)).find((a) => acctState(a).signin);
+    const onHold = route.rows.some((r) => r.state === 'account_on_hold' || acctState(accountById(r.account)).accountOnHold);
     const cooling = route.rows.filter((r) => r.state === 'cooling' && r.until).sort((x, y) => Date.parse(x.until) - Date.parse(y.until))[0];
     const held = route.rows.map((r) => accountById(r.account)).find((a) => a?.google_hold);
     if (signin) note = { cls: 'err', text: 'Unavailable until the account signs in again.', act: 'Sign in', data: `data-act="signin-again" data-id="${esc(signin.id)}"` };
     else if (held) note = { cls: 'err', text: `${holdTitle(held.google_hold)}, so clients aren't offered these models.`, act: 'View account', data: `data-act="open-acc" data-id="${esc(held.id)}"` };
+    else if (onHold) note = { cls: 'err', text: 'Unavailable while the account is on hold. Check claude.ai and reconnect once cleared.' };
     else if (cooling) note = { cls: 'warn', text: `Every account for these models is cooling down. Back at ${when(cooling.until)}.` };
     else note = { cls: '', text: 'Every account that serves these models is turned off.' };
   }
@@ -4017,7 +4094,39 @@ async function loadPush() {
   }
   p.loading = false;
   p.loaded = true;
+  patchPush();
+}
+
+function patchPush() {
   patch('push-device', pushDeviceInner);
+  patchChanged('ov-push', pushAskHTML);
+}
+
+// The overview asks to turn notifications on while this device can get them and doesn't.
+// "Not now" waits 30 days; turning them off under Config, Notifications ends the asking.
+const PUSH_ASK_AGAIN = 30 * 86400e3;
+function pushAskable() {
+  if (!pushReady() || Notification.permission === 'denied' || S.push.later) return false;
+  const answer = store.get('push-ask');
+  return answer !== 'off' && Date.now() - Number(answer) >= PUSH_ASK_AGAIN;
+}
+
+function pushAskHTML() {
+  const p = S.push;
+  // Until the server has answered it isn't known, and connecting a first client comes first.
+  if (!p.status || pushMine() || !pushAskable() || firstRun()) return '';
+  const off = p.busy ? 'disabled' : '';
+  return `<section class="notice push-ask" aria-labelledby="push-ask-title"><div class="cell2"><h2 id="push-ask-title">Turn on notifications?</h2>
+      <p>Fusebox can tell this device when something needs you, such as an expired sign-in, even when it isn\u2019t open.</p>
+      ${p.msg ? `<p class="err" role="alert">${esc(p.msg)}</p>` : ''}</div>
+    <div class="push-actions"><button type="button" class="btn ghost" data-act="push-later" ${off}>Not now</button><button type="button" class="btn primary" data-act="push-on" ${off}>Turn on</button></div></section>`;
+}
+
+function pushLater() {
+  S.push.later = true;
+  store.set('push-ask', String(Date.now()));
+  patchPush();
+  toast('You can turn them on under Config, Notifications');
 }
 
 function pushDeviceHTML() {
@@ -4053,7 +4162,7 @@ function pushDeviceInner() {
   return `<div class="cfg-list-head"><div class="cell2"><h3>This device</h3><p class="cfg-description">${esc(text)}</p></div>${actions ? `<div class="push-actions">${actions}</div>` : ''}</div>
     ${p.msg ? `<p class="msg err" role="alert">${esc(p.msg)}</p>` : ''}
     ${others.length ? `<div class="push-devices"><span class="label">Other devices</span>${others.map((d) => `<div class="push-device">
-      <span class="dot s6 ok" aria-hidden="true"></span><span class="grow"><span>${esc(d.label)}</span><span class="meta">${esc(d.kind === 'apns' ? 'iPhone app' : d.kind === 'fcm' ? 'Android app' : d.origin.replace(/^https?:\/\//, ''))} \u00b7 added ${esc(day(d.created_at))}</span></span>
+      <span class="dot s6 ok" aria-hidden="true"></span><span class="grow"><span>${esc(d.label)}</span><span class="meta">${esc(d.origin.replace(/^https?:\/\//, ''))} \u00b7 added ${esc(day(d.created_at))}</span></span>
       <button type="button" class="btn sm" data-act="push-remove" data-id="${esc(d.id)}" ${p.busy ? 'disabled' : ''} aria-label="Remove ${esc(d.label)}">Remove</button></div>`).join('')}</div>` : ''}`;
 }
 
@@ -4071,6 +4180,8 @@ async function pushOn() {
   const { endpoint, keys } = sub.toJSON();
   await api('/push/subscriptions', { method: 'POST', body: JSON.stringify({ endpoint, keys, origin: location.origin, label: deviceLabel() }) });
   S.push.endpoint = endpoint;
+  S.push.later = false;
+  store.del('push-ask'); // should this device lose its subscription, it is asked again
   toast('Notifications are on');
 }
 
@@ -4080,6 +4191,7 @@ async function pushOff() {
   const reg = await navigator.serviceWorker.getRegistration('/');
   await (await reg?.pushManager.getSubscription())?.unsubscribe();
   S.push.endpoint = null;
+  store.set('push-ask', 'off');
   toast('Notifications are off');
 }
 
@@ -4088,7 +4200,7 @@ async function pushAction(act, id) {
   if (p.busy) return;
   p.busy = true;
   p.msg = null;
-  patch('push-device', pushDeviceInner);
+  patchPush();
   try {
     if (act === 'push-on') await pushOn();
     else if (act === 'push-off') await pushOff();
@@ -4263,7 +4375,7 @@ async function clearAccountError(id) {
     const updated = await api(`/accounts/${encodeURIComponent(id)}/error/clear`, { method: 'POST', body: JSON.stringify({ error_id: errorId }) });
     const current = accountById(id);
     if (current?.last_error_id === errorId) {
-      for (const field of ['last_error', 'last_error_id', 'last_error_until', 'google_hold']) current[field] = updated[field];
+      for (const field of ['last_error', 'last_error_id', 'last_error_until', 'google_hold', 'account_on_hold']) current[field] = updated[field];
     }
     delete S.errorClears[id];
     toast('Error cleared');
@@ -4388,6 +4500,7 @@ document.addEventListener('click', (e) => {
       store.set('removedSeen', (S.routes?.removed_models || []).map((r) => r.at).sort().pop() || new Date().toISOString());
       return patchModelsPanel();
     case 'privacy': return togglePrivacy();
+    case 'push-later': return pushLater();
     case 'push-on': case 'push-off': case 'push-test': case 'push-remove': return pushAction(act, id);
     case 'palette': return openPalette();
     case 'close-palette': return closePalette();
@@ -4839,7 +4952,7 @@ function onRoute() {
   render();
   if (S.overview && needsLog()) loadRequests();
   if (route === 'accounts' && !S.sub && S.panel === 'key') $('#acct-panel input')?.focus();
-  view.focus({ preventScroll: true });
+  if (!(route === 'usage' && Usage.drawerOpen)) view.focus({ preventScroll: true });
   window.scrollTo(0, 0);
 }
 
@@ -4913,6 +5026,7 @@ async function boot() {
   }
   render();
   if (!ws || ws.readyState > 1) connectLive();
+  if (pushAskable() && !S.push.loaded && !S.push.loading) loadPush();
 }
 
 $('#layer').innerHTML = '<div id="lay-faults"></div><div id="lay-drawer"></div><div id="lay-pal"></div>';
