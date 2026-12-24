@@ -97,7 +97,7 @@ const TOOLS: &[Tool] = &[
         name: "hibox_my_usage",
         title: "This key's usage",
         description: "What this client key used: tokens today and estimated spend this month beside its limits, \
-                      and its recent requests with the errors of those that failed. Call it to see why a request \
+                      each of its limits with what is used and when it resets, and its recent requests with the errors of those that failed. Call it to see why a request \
                       failed or how close the key is to a limit.",
         level: Level::Pool,
         input: no_arguments,
@@ -109,6 +109,10 @@ const TOOLS: &[Tool] = &[
                     "tokens_today": { "type": "integer" },
                     "usd_month": { "type": "number", "description": "estimated at API list prices" },
                     "limits": { "type": "object" },
+                    "windows": {
+                        "type": "array", "items": { "type": "object" },
+                        "description": "each limit of this key: unit (usd, tokens, requests), every (5h, day, week, month), limit, used, percent, reached, resets_at",
+                    },
                     "recent": { "type": "object", "description": "this key's requests still in the request log" },
                     "last_errors": { "type": "array", "items": { "type": "object" } },
                 },
@@ -425,7 +429,10 @@ fn my_usage(app: &App, caller: &Caller) -> Value {
                 "usd_per_month": client.usd_per_month,
                 "requests_per_minute": client.requests_per_minute,
                 "expires": client.expires.map(|day| day.to_string()),
+                "max_parallel": client.max_parallel,
             });
+            // Each line of the key's `limits` with its use and when it resets.
+            usage["windows"] = json!(app.clients.windows(client));
         }
         // Tokens and spend are counted for named clients only.
         None => usage["note"] = "this key is not a named client, so its tokens and spend are not counted apart".into(),

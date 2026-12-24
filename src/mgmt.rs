@@ -2705,11 +2705,34 @@ async fn client_usage(State(app): State<Arc<App>>) -> Json<Value> {
             v
         })
         .collect();
+    // Each `limits` line of a client with its use; a client without any is left out.
+    let windows: serde_json::Map<String, Value> = cfg
+        .named_clients
+        .iter()
+        .map(|c| (c.id.clone(), app.clients.windows(c)))
+        .filter(|(_, windows)| !windows.is_empty())
+        .map(|(id, windows)| (id, json!(windows)))
+        .collect();
+    let running: serde_json::Map<String, Value> = cfg
+        .named_clients
+        .iter()
+        .map(|c| (c.id.clone(), app.clients.running(&c.id)))
+        .filter(|(_, running)| *running > 0)
+        .map(|(id, running)| (id, json!(running)))
+        .collect();
     Json(json!({
         "clients": clients,
         "estimates": app.usage.is_some(),
         // How the limits are counted, for the dashboard's wording.
-        "limits": { "strict": cfg.client_limits.strict, "timezone": cfg.client_limits.timezone },
+        "limits": {
+            "strict": cfg.client_limits.strict,
+            "timezone": cfg.client_limits.timezone,
+            "unpriced_usd_per_million": cfg.client_limits.unpriced_usd_per_million,
+            // Whether the `limits` lists can be checked right now.
+            "windows": app.clients.windows_state(),
+        },
+        "windows": windows,
+        "running": running,
         "last_used": last_used,
         "shared_last_used": shared_last_used,
         "addresses": addresses,

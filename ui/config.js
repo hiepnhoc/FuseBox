@@ -224,7 +224,7 @@ function namedClientsHTML() {
     const last = list.length === 1 && !shared; // removing it turns client keys off
     const confirm = (text, keep, act, doing, done, cls = '') => `<div class="named-confirm${cls}" role="alert"><span>${text}</span>
         <div class="named-actions">${btn(keep, 'Keep', 'Keep', ' ghost')}${btn(act, c.busy ? doing : done, c.busy ? doing : done, ' danger')}</div></div>`;
-    return `<div class="named-row"><span class="cell2"><span>${name}</span>${sub ? `<span class="meta named-sub">${sub}</span>` : ''}${limits ? `<span class="meta named-limits">${esc(limits)}</span>` : ''}</span>
+    return `<div class="named-row"><span class="cell2"><span>${name}</span>${sub ? `<span class="meta named-sub">${sub}</span>` : ''}${limits ? `<span class="meta named-limits">${esc(limits)}</span>` : ''}${namedWindowsHTML(client)}</span>
       <span class="named-key"><span class="mono">${esc(key)}</span>${copyBtn(client.key, `Copy the key for ${name}`, 'Key copied')}</span>
       ${asking ? '<span></span>' : `<span class="named-btns">${btn('named-setup', 'Set up', `Set up a tool with the key for ${name}`, '', ` aria-expanded="${n.setup === client.id}"`)}${btn('limits-edit', 'Limits', `Limits for ${name}`)}${btn('named-more', 'More', `More for ${name}`, ' ghost', ` aria-expanded="${n.open === client.id}"`)}</span>`}${namedBudgetHTML(client)}</div>
       ${n.open === client.id && !asking ? `<div class="named-more" role="group" aria-label="More for ${name}">${S.private ? '' : btn('named-reveal', shown ? 'Hide key' : 'Show key', `${shown ? 'Hide' : 'Show'} the key for ${name}`, ' ghost')}${btn('named-addresses', 'Addresses', `Where the key for ${name} was used from`, ' ghost', ` aria-expanded="${n.addresses === client.id}"`)}${btn('named-trust-identity', client['trust-client-identity'] ? 'Stop identity learning' : 'Allow identity learning', `${client['trust-client-identity'] ? 'Stop' : 'Allow'} identity learning for ${name}`, ' ghost')}${btn('named-rename', 'Rename', `Rename ${name}`, ' ghost')}${btn('named-replace', 'Replace key', `Replace the key for ${name}`, ' ghost')}${btn('named-remove', 'Remove', `Remove ${name}`, ' danger')}</div>` : ''}
@@ -439,6 +439,50 @@ function openUsageCollection() {
   if (typeof location !== 'undefined') location.hash = '#/usage';
 }
 
+// One line of a client's `limits` with its use: "$1.20 of $2.00 in 5 hours",
+// "310k of 5M tokens today on claude-opus-*".
+function namedWindowText(w) {
+  const amount = (n) => (w.unit === 'usd' ? `$${Number(n || 0).toFixed(2)}` : fmt(Math.round(Number(n || 0))));
+  const hours = parseInt(w.every, 10) || 0;
+  const every = { day: 'today', week: 'this week', month: 'this month' }[w.every] || `in ${hours} ${hours === 1 ? 'hour' : 'hours'}`;
+  const unit = w.unit === 'usd' ? '' : ` ${w.unit}`;
+  const models = w.models?.length ? ` on ${w.models.join(', ')}` : '';
+  return `${amount(w.used)} of ${amount(w.limit)}${unit} ${every}${models}`;
+}
+
+// When a spent limit is whole again: the time today, else the day too.
+function namedResetText(iso) {
+  const at = new Date(iso);
+  if (!iso || Number.isNaN(at.getTime())) return '';
+  const time = at.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+  if (at.toDateString() === new Date().toDateString()) return `resets ${time}`;
+  return `resets ${at.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' })} ${time}`;
+}
+
+// The `limits` lines under a client's name, each with what is used. A spent one is
+// red and says when it resets; one past a `warn-at` mark is amber.
+function namedWindowsHTML(client) {
+  const usage = S.config.clientUsage;
+  const list = usage?.windows?.[client.id] || [];
+  if (!list.length) return '';
+  const state = usage?.limits?.windows;
+  if (state && state !== 'ready') {
+    const why = { disabled: 'usage accounting is disabled', refreshing: 'usage totals are refreshing', stale: 'usage totals are stale' }[state] || 'the usage database is unavailable';
+    return `<span class="meta named-windows"><span class="named-window warn">${esc(`${plural(list.length, 'limit')} not checked: ${why}`)}</span></span>`;
+  }
+  const chip = (w) => {
+    const cls = w.reached ? ' err' : w.warn ? ' warn' : '';
+    const notes = [
+      w.reached ? `spent${w.resets_at ? `, ${namedResetText(w.resets_at)}` : ''}` : '',
+      w.boost ? `boosted by ${w.unit === 'usd' ? `$${Number(w.boost).toFixed(2)}` : fmt(w.boost)}` : '',
+      w.unpriced ? `${plural(w.unpriced, 'request')} without a price` : '',
+      w.default ? 'default' : '',
+    ].filter(Boolean);
+    return `<span class="named-window${cls}">${esc(namedWindowText(w))}${notes.length ? esc(` (${notes.join(', ')})`) : ''}</span>`;
+  };
+  return `<span class="meta named-windows">${list.map(chip).join(' · ')}</span>`;
+}
+
 // "60 a minute · 1.2M of 5M tokens today · $3.10 of $100 this month · until 31 Dec 2026".
 function namedLimitsText(client) {
   const u = S.config.clientUsage?.clients?.[client.id];
@@ -458,6 +502,11 @@ function namedLimitsText(client) {
     const used = trust && (!unpriced || usd > 0) ? `${unpriced ? '≥' : ''}$${usd.toFixed(2)} of ` : '';
     parts.push(`${used || 'Limit '}$${client['usd-per-month']} this month`);
     if (client['codex-usage']) parts.push('Monthly budget in Codex on');
+  }
+  // `max-parallel: 0` opts a client out of the default cap.
+  if (client['max-parallel'] > 0) {
+    const running = Number(S.config.clientUsage?.running?.[client.id] || 0);
+    parts.push(`${running ? `${fmt(running)} of ` : ''}${fmt(client['max-parallel'])} at once`);
   }
   if (client.expires) {
     const day = new Date(`${client.expires}T00:00:00`);
