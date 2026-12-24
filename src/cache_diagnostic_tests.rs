@@ -94,7 +94,7 @@ async fn provider_cache_diagnostics_survive_translated_streams_and_collection() 
             while frames.next().await.is_some() {}
         } else {
             assert!(matches!(
-                collect(events, Format::Chat, "gpt-5.6", &Request::default(), tracker).await,
+                collect(events, Format::Chat, Format::Chat, "gpt-5.6", &Request::default(), tracker).await,
                 Reply::Json(_)
             ));
         }
@@ -121,7 +121,10 @@ async fn provider_cache_diagnostics_survive_translated_full_http_responses() {
         tracker.wire_tap(),
         16 << 20,
     );
-    assert!(matches!(collect(events, Format::Chat, "gpt-5.6", &Request::default(), tracker).await, Reply::Json(_)));
+    assert!(matches!(
+        collect(events, Format::Chat, Format::Chat, "gpt-5.6", &Request::default(), tracker).await,
+        Reply::Json(_)
+    ));
     server.abort();
     assert_eq!(app.stats.recent.lock()[0].cache_diagnostics.as_ref().unwrap().kind, "cache_miss");
 }
@@ -194,7 +197,7 @@ fn raw_native_reply_preserves_accounting_diagnostics_and_replay_output() {
     });
     let bytes = bytes::Bytes::from(serde_json::to_vec(&wire).unwrap());
     let NativeJson { bytes: raw, metadata: fields, usage, response } =
-        native_json_metadata(Format::Responses, &bytes).unwrap();
+        native_json_metadata(Format::Responses, &bytes, false).unwrap();
     assert_eq!(bytes.as_ptr(), raw.as_ptr());
     assert_eq!((usage.input, usage.output, usage.cache_read), (20, 4, 80));
     let mut baseline = Observation::new("proxy", "raw".into(), "openai", 0);
@@ -210,13 +213,13 @@ fn raw_native_reply_preserves_accounting_diagnostics_and_replay_output() {
     let mut unsafe_reply = wire.clone();
     unsafe_reply["output"][1]["internal_chat_message_metadata_passthrough"] = json!({"content_token_count":1});
     let unsafe_bytes = serde_json::to_vec(&unsafe_reply).unwrap().into();
-    assert!(native_json_metadata(Format::Responses, &unsafe_bytes).is_none());
+    assert!(native_json_metadata(Format::Responses, &unsafe_bytes, false).is_none());
     for bytes in [
         bytes::Bytes::from_static(br#"{"status":"completed","output":[],"__fusebox_limit_headers":{}}"#),
         bytes::Bytes::from_static(br#"{"status":"failed","output":[]}"#),
         bytes::Bytes::from_static(br#"{"status":"completed","status":"completed","output":[]}"#),
         bytes::Bytes::from_static(b"{\"status\":\"completed\",\"output\":[\"\xff\"]}"),
     ] {
-        assert!(native_json_metadata(Format::Responses, &bytes).is_none());
+        assert!(native_json_metadata(Format::Responses, &bytes, false).is_none());
     }
 }

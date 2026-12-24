@@ -97,35 +97,79 @@ const ANTIGRAVITY_RETIRED: &[&str] = &[
 ];
 
 const DEVIN_MODELS: &[&str] = &[
-    "claude-opus-5-5",
+    // Cognition
+    "swe-2-1",
+    "swe-2-1-lightning",
+    "swe-2-1-priority",
+    "swe-2",
+    "swe-2-lightning",
+    "swe-2-flash",
+    "swe-2-flash-lightning",
+    "swe-1-7",
+    "swe-1-6",
+    // Anthropic
+    "claude-fable-5-2",
     "claude-fable-5-1",
+    "claude-5-fable",
+    "claude-opus-5-5",
     "claude-sonnet-5-5",
     "claude-haiku-5-5",
-    "claude-sonnet-5",
     "claude-opus-5",
+    "claude-sonnet-5",
     "claude-opus-4-8",
     "claude-opus-4-7",
+    "claude-opus-4-6",
+    "claude-opus-4-6-1m",
     "claude-sonnet-4-6",
+    "claude-sonnet-4-6-1m",
+    // OpenAI
+    "gpt-6-3-astra",
+    "gpt-6-2-astra",
     "gpt-6-astra",
+    "gpt-6-2-sol",
     "gpt-6-1-sol",
+    "gpt-6-1-terra",
     "gpt-6-sol",
     "gpt-6-luna",
     "gpt-5-6-sol",
     "gpt-5-6-terra",
     "gpt-5-6-luna",
+    "gpt-5-5",
+    "gpt-5-4",
+    "gpt-5-4-mini",
+    // Google
+    "gemini-4-neon",
+    "gemini-4-hydrogen",
+    "gemini-4-carbon",
+    "gemini-4-argon",
     "gemini-3-8-flash",
     "gemini-3-7-flash",
-    "gemini-3-1-pro",
+    "gemini-3-6-flash",
+    "gemini-3-5-flash",
+    // xAI
     "grok-4-7",
     "grok-4-6",
+    // Moonshot
+    "kimi-k3-1-pro",
     "kimi-k3",
+    "kimi-k2-7",
+    "kimi-k2-6",
+    // Zhipu
     "glm-5-3",
     "glm-5-3-flash",
+    "glm-5-2",
+    "glm-5-2-1m",
+    // DeepSeek
     "deepseek-v4-pro",
-    "deepseek-v4-1-flash",
-    "swe-2",
-    "swe-1-7",
-    "swe-1-7-lightning",
+    "deepseek-v4-flash",
+    "deepseek-v4-1-flash-1017",
+    // Nvidia
+    "nemotron-3-5-super",
+    "nemotron-3-5-lightning",
+    "nemotron-3-ultra",
+    // Meta / Devin
+    "muse-wonder-1-0",
+    "ergo-1-0",
 ];
 
 /// muse.ai's names, the same ones muse2api uses, so its clients work unchanged.
@@ -204,9 +248,38 @@ impl Provider {
     /// aggregator knows (`gemini-3.8-flash-high`, `gpt-5-6-sol`) stay with it.
     pub fn serves(self, model: &str) -> bool {
         let aggregator_only = || {
-            let known = |list: &[&str]| list.iter().any(|m| m.eq_ignore_ascii_case(model));
-            (known(ANTIGRAVITY_MODELS) || known(ANTIGRAVITY_RETIRED) || known(DEVIN_MODELS) || known(KIRO_MODELS))
-                && !known(self.builtin_models())
+            let known = |list: &[&str], name: &str| list.iter().any(|m| m.eq_ignore_ascii_case(name));
+            // A vendor's own alias of a dated snapshot (`claude-haiku-4-5` for
+            // `claude-haiku-4-5-20251001`) is the vendor's too, whoever else lists it.
+            let dated_alias = |name: &str| {
+                self.builtin_models().iter().any(|m| {
+                    m.len() == name.len() + 9
+                        && m[..name.len()].eq_ignore_ascii_case(name)
+                        && m[name.len()..].strip_prefix('-').is_some_and(|d| d.bytes().all(|b| b.is_ascii_digit()))
+                })
+            };
+            let is_aggregator_model = |name: &str| {
+                (known(ANTIGRAVITY_MODELS, name)
+                    || known(ANTIGRAVITY_RETIRED, name)
+                    || known(DEVIN_MODELS, name)
+                    || known(KIRO_MODELS, name))
+                    && !known(self.builtin_models(), name)
+                    && !dated_alias(name)
+            };
+            if is_aggregator_model(model) {
+                return true;
+            }
+            // Anthropic uses hyphenated Claude IDs (never dotted `4.6` or `-1m` suffixes);
+            // dotted spellings of aggregator-only Claude names (e.g. `claude-opus-4.6-1m`)
+            // must stay off Provider::Claude too.
+            if self == Provider::Claude {
+                let lower = model.to_ascii_lowercase();
+                let h = hyphen_versions(&lower);
+                if crate::antigravity::claude_5_6_variant(&lower) || (h != lower && is_aggregator_model(&h)) {
+                    return true;
+                }
+            }
+            false
         };
         self.family(model) && (self.is_aggregator() || !aggregator_only())
     }
@@ -251,7 +324,9 @@ impl Provider {
             Provider::Claude => &[
                 "claude-fable-5-2",
                 "claude-fable-5-1",
+                crate::formats::claude::OPUS_5_6,
                 "claude-opus-5-5",
+                crate::formats::claude::SONNET_5_6,
                 "claude-sonnet-5-5",
                 "claude-haiku-5-5",
                 "claude-opus-5",
@@ -276,8 +351,12 @@ impl Provider {
                 "gpt-5.6-luna",
                 "gpt-5.5",
                 "gpt-image-2",
+                "gpt-image-2.5",
                 "gpt-image-2.5-flare",
                 "gpt-image-2.5-sunburst",
+                "gpt-image-2.6",
+                "gpt-image-2.6-flare",
+                "gpt-image-2.6-sunburst",
             ],
             Provider::Gemini => &[
                 "gemini-4-neon",
@@ -292,6 +371,7 @@ impl Provider {
                 "gemini-3.1-flash-image-preview",
                 "gemini-3.1-flash-image",
                 "gemini-3.1-flash-lite-image",
+                "gemini-nano-banana-3",
                 "gemini-nano-banana-2.1",
                 "gemini-2.5-pro",
                 "gemini-2.5-flash",
@@ -306,6 +386,7 @@ impl Provider {
                 "gemini-3.1-pro",
                 "gemini-3.5-flash-lite",
                 "gemini-3.1-flash-image",
+                "gemini-nano-banana-3",
                 "gemini-2.5-pro",
                 "gemini-2.5-flash",
                 "imagen-4.0-generate-001",
@@ -344,6 +425,7 @@ impl Provider {
             Provider::Meta => &[
                 "muse-wonder-1.0",
                 "muse-wonder-full-1.0",
+                "muse-ember-1.1",
                 "muse-ember-1.0",
                 "muse-spark-1.3",
                 "muse-spark-1.2",
@@ -484,6 +566,9 @@ pub struct RefreshHold {
     refresh: [u8; 32],
     /// SHA-256 of an access token the provider refused too, which ends serving early.
     access_refused: Option<[u8; 32]>,
+    /// Anthropic Trust & Safety account hold / restriction: hold out of rotation at once
+    /// without waiting for the access token to expire, and avoid misleading "sign in again" wording.
+    pub account_on_hold: bool,
     /// The token endpoint's answer, as safe to show as `OAuthResponseFailure`'s text.
     pub reason: String,
     /// The account error that says to sign in again; lifting the hold clears only that one.
@@ -499,7 +584,25 @@ pub(crate) fn token_digest(token: &str) -> [u8; 32] {
 
 impl RefreshHold {
     pub fn new(refresh_token: &str, reason: String) -> Self {
-        Self { refresh: token_digest(refresh_token), access_refused: None, reason, error_id: None, out_reported: false }
+        Self {
+            refresh: token_digest(refresh_token),
+            access_refused: None,
+            account_on_hold: false,
+            reason,
+            error_id: None,
+            out_reported: false,
+        }
+    }
+
+    pub fn new_account_on_hold(refresh_token: &str, access_token: &str, reason: String) -> Self {
+        Self {
+            refresh: token_digest(refresh_token),
+            access_refused: (!access_token.is_empty()).then(|| token_digest(access_token)),
+            account_on_hold: true,
+            reason,
+            error_id: None,
+            out_reported: true,
+        }
     }
 
     /// The hold is for this credential's refresh token; any other token lifts it.
@@ -507,17 +610,34 @@ impl RefreshHold {
         self.refresh == token_digest(&o.refresh_token)
     }
 
-    /// The access token can't serve either: missing, expired or refused.
+    /// The access token can't serve either: restricted account hold, missing, expired or refused.
     pub fn out(&self, o: &OAuth, now: DateTime<Utc>) -> bool {
-        o.access_token.is_empty()
+        self.account_on_hold
+            || o.access_token.is_empty()
             || o.expires_at.is_some_and(|t| t <= now)
             || self.access_refused == Some(token_digest(&o.access_token))
     }
 
     /// The account error. "sign in again" is what the dashboard, notifications and the
-    /// app read as an expired sign-in.
+    /// app read as an expired sign-in; `account_on_hold` keeps a distinct restriction message.
     pub fn error_text(&self) -> String {
-        format!("refresh failed: {}; sign in again", self.reason)
+        if self.account_on_hold {
+            format!(
+                "refresh failed: Claude account is on hold ({}); check claude.ai and reconnect once cleared",
+                self.reason
+            )
+        } else {
+            format!("refresh failed: {}; sign in again", self.reason)
+        }
+    }
+
+    /// The error returned by `refresh_gate` when the account is out of rotation.
+    pub fn gate_message(&self) -> String {
+        if self.account_on_hold {
+            format!("Claude account is on hold ({}); check claude.ai and reconnect once cleared", self.reason)
+        } else {
+            format!("{}; sign in again", self.reason)
+        }
     }
 
     /// What `.cooldowns.state` keeps of it: digests, never tokens.
@@ -525,6 +645,7 @@ impl RefreshHold {
         SavedHold {
             refresh: hex::encode(self.refresh),
             access_refused: self.access_refused.map(hex::encode),
+            account_on_hold: self.account_on_hold,
             reason: self.reason.clone(),
         }
     }
@@ -536,9 +657,10 @@ impl RefreshHold {
         (refresh == token_digest(&o.refresh_token)).then(|| Self {
             refresh,
             access_refused: saved.access_refused.as_deref().and_then(digest),
+            account_on_hold: saved.account_on_hold,
             reason: saved.reason.clone(),
             error_id: None,
-            out_reported: false,
+            out_reported: saved.account_on_hold,
         })
     }
 }
@@ -551,6 +673,8 @@ struct SavedHold {
     refresh: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     access_refused: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    account_on_hold: bool,
     reason: String,
 }
 
@@ -571,6 +695,9 @@ pub struct AccountState {
     pub latency: HashMap<(String, crate::latency::Context), crate::latency::Sample>,
     /// Shared across account reloads so in-flight requests remain counted.
     pub active_requests: Arc<AtomicUsize>,
+    /// Slots for `max-concurrent-per-account`; shared across reloads like `active_requests`,
+    /// so a changed limit applies to the requests already running.
+    pub concurrency: Arc<ConcurrencyGate>,
     /// Codex's `x-models-etag` from the latest response: a changed value means its model list changed.
     pub models_etag: Option<String>,
     pub disabled: bool,
@@ -610,6 +737,13 @@ pub struct AccountState {
     pub strikes: u32,
     /// A refresh token the token endpoint refused for good.
     pub refresh_hold: Option<RefreshHold>,
+    /// Sign in with ChatGPT's own renewal state, kept apart from `refresh_hold` so either
+    /// grant's trouble leaves the other serving (see [`crate::siwc`]).
+    pub siwc: crate::siwc::State,
+    /// Rises whenever the Sign in with ChatGPT grant or its switch changes in memory (a
+    /// renewal, bind, unbind, switch or reload), and never falls: an upstream socket
+    /// opened on an older grant is not reused.
+    pub siwc_generation: u64,
     /// Google holds this Antigravity account out (suspended, or to be verified).
     pub google_hold: Option<crate::antigravity::Hold>,
     /// A watch-only account's latest reading from its collector (see [`crate::watch`]).
@@ -618,6 +752,10 @@ pub struct AccountState {
     pub refresh_backoff: Option<(DateTime<Utc>, u32)>,
     /// The access token (SHA-256) whose missing refresh token was already reported.
     pub no_refresh_reported: Option<[u8; 32]>,
+    /// Reading a Claude sign-in's account uuid from its profile: not again before this,
+    /// and how many reads failed in a row (`oauth::backfill_claude_account_uuid`).
+    pub account_uuid_backoff: Option<(std::time::Instant, u32)>,
+    pub account_uuid_in_flight: bool,
     last_error: Option<AccountError>,
     pub last_used: Option<DateTime<Utc>>,
     pub counters: Counters,
@@ -653,12 +791,28 @@ impl AccountState {
         self.attribution.dirty = true;
         self.strikes = 0;
         self.refresh_hold = None;
+        self.siwc = Default::default();
+        self.siwc_generation += 1;
         self.google_hold = None;
         self.watch = None;
         self.refresh_backoff = None;
+        self.account_uuid_backoff = None;
+        self.account_uuid_in_flight = false;
         self.no_refresh_reported = None;
         self.clear_error();
         true
+    }
+
+    /// The same sign-in, now also known by its provider account id where only its email
+    /// named it: its identity moves, but nothing learned about the account is dropped.
+    /// Prepared requests still change (`identity_epoch`): they carry the id.
+    pub(crate) fn rebind_identity(&mut self, identity: String) {
+        if self.credential_identity != identity {
+            self.credential_identity = identity;
+            self.identity_epoch += 1;
+            self.account_uuid_backoff = None;
+            self.account_uuid_in_flight = false;
+        }
     }
 
     /// A quota reading: the windows, and the attribution of whatever rose since the last one.
@@ -679,10 +833,10 @@ impl AccountState {
     }
 
     /// Records a problem that stays until a request succeeds or the account is reset.
-    /// While Google holds the account out, its hold is the error shown: what to do
-    /// matters more than a passing failure, and dismissing it must stay possible.
+    /// While Google or Anthropic (`account_on_hold`) holds the account out, that hold is
+    /// the error shown: what to do matters more than a passing failure.
     pub fn set_error(&mut self, message: impl Into<String>) {
-        if self.google_hold.is_some() {
+        if self.google_hold.is_some() || self.refresh_hold.as_ref().is_some_and(|h| h.account_on_hold) {
             return;
         }
         self.last_error = Some(AccountError {
@@ -695,7 +849,7 @@ impl AccountState {
 
     /// A recent upstream failure, without requiring another inference to clear it.
     pub fn set_temporary_error(&mut self, message: impl Into<String>, until: DateTime<Utc>) {
-        if self.google_hold.is_some() {
+        if self.google_hold.is_some() || self.refresh_hold.as_ref().is_some_and(|h| h.account_on_hold) {
             return;
         }
         self.last_error = Some(AccountError {
@@ -772,6 +926,9 @@ impl AccountState {
     }
 
     fn pause_error(&mut self, message: &str, quota: bool, model: &str, until: DateTime<Utc>) {
+        if self.google_hold.is_some() || self.refresh_hold.as_ref().is_some_and(|h| h.account_on_hold) {
+            return;
+        }
         let pause = Some(ErrorPause { quota, model: model.to_string() });
         self.last_error = Some(AccountError {
             id: uuid::Uuid::new_v4().to_string(),
@@ -848,6 +1005,82 @@ impl Drop for RequestLoad {
     }
 }
 
+/// The requests in flight on one account, over HTTP and WebSocket, for
+/// `max-concurrent-per-account`. Every request takes a slot, limited or not, so a limit
+/// set later counts the requests already running.
+#[derive(Default)]
+pub struct ConcurrencyGate {
+    active: AtomicUsize,
+    freed: tokio::sync::Notify,
+}
+
+impl std::fmt::Debug for ConcurrencyGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConcurrencyGate").field("active", &self.active()).finish()
+    }
+}
+
+impl ConcurrencyGate {
+    pub fn active(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+
+    /// A slot now, if fewer than `limit` are taken (0 is unlimited).
+    pub fn try_acquire(self: &Arc<Self>, limit: usize) -> Option<ConcurrencyPermit> {
+        let mut current = self.active.load(Ordering::Acquire);
+        loop {
+            if limit > 0 && current >= limit {
+                return None;
+            }
+            match self.active.compare_exchange_weak(current, current + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(ConcurrencyPermit(self.clone())),
+                Err(now) => current = now,
+            }
+        }
+    }
+
+    /// A slot as soon as one is free, or `None` after `wait`. Dropping the future (the
+    /// client left) gives up its place without taking a slot.
+    pub async fn acquire(self: &Arc<Self>, limit: usize, wait: std::time::Duration) -> Option<ConcurrencyPermit> {
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            let freed = self.freed.notified();
+            tokio::pin!(freed);
+            // Registered before the check, so a slot freed in between still wakes it.
+            freed.as_mut().enable();
+            if let Some(permit) = self.try_acquire(limit) {
+                return Some(permit);
+            }
+            if tokio::time::timeout_at(deadline, freed).await.is_err() {
+                return self.try_acquire(limit);
+            }
+        }
+    }
+}
+
+/// One request's slot on an account, given back when dropped: when the request ends,
+/// fails, is cancelled or its stream is dropped.
+pub struct ConcurrencyPermit(Arc<ConcurrencyGate>);
+
+impl Drop for ConcurrencyPermit {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::AcqRel);
+        self.0.freed.notify_waiters();
+    }
+}
+
+/// Only aggregate counts of these states may appear on public health checks.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Availability {
+    Ready,
+    Disabled,
+    SignIn,
+    Paused,
+    NoModels,
+    WatchOnly,
+}
+
 pub struct Account {
     pub id: String,
     pub provider: Provider,
@@ -895,19 +1128,46 @@ pub struct Account {
     /// Optional per-instance account key within the watch collector (`quota_account`, e.g.
     /// `"antigravity_<uuid>"` from T3 Code). `None` and `"antigravity"` denote the default instance.
     pub watch_account: Option<String>,
+    /// Requests it may have in flight at once (the file's `max_concurrent`, a key's
+    /// `max-concurrent`), instead of `max-concurrent-per-account`; 0 is unlimited.
+    pub max_concurrent: Option<usize>,
 }
 
-/// `gemini-3-8-flash` -> `gemini-3.8-flash`, `gpt-6-1-sol` -> `gpt-6.1-sol`
-/// (single digits joined by a hyphen are a version number).
+/// `gemini-3-8-flash` -> `gemini-3.8-flash`, `gpt-6-1-sol` -> `gpt-6.1-sol`,
+/// `kimi-k3-1-pro` -> `kimi-k3.1-pro` (single digits joined by a hyphen are a version number).
 fn dot_versions(m: &str) -> String {
     let b = m.as_bytes();
     let mut out = String::with_capacity(m.len());
     for (i, c) in m.char_indices() {
         let digit = |j: usize| b.get(j).is_some_and(|c| c.is_ascii_digit());
-        let lone = |j: usize| digit(j) && !digit(j.wrapping_sub(1)) && !digit(j + 1);
-        // Only between two single digits, so dates (20251001) are left alone.
-        if c == '-' && i > 0 && lone(i - 1) && lone(i + 1) && (i < 2 || b[i - 2] == b'-') {
+        let major_ok = i > 0
+            && digit(i - 1)
+            && !digit(i.wrapping_sub(2))
+            && (i < 2 || b[i - 2] == b'-' || (i >= 3 && b[i - 3] == b'-' && b[i - 2].is_ascii_alphabetic()));
+        let minor_ok = digit(i + 1) && b.get(i + 2).is_none_or(|c| *c == b'-');
+        // Only between two single digits, so dates (20251001) and `1m` suffixes are left alone.
+        if c == '-' && major_ok && minor_ok {
             out.push('.');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Inverse of [`dot_versions`]: `gpt-5.5` -> `gpt-5-5`, `kimi-k3.1-pro` -> `kimi-k3-1-pro`.
+fn hyphen_versions(m: &str) -> String {
+    let b = m.as_bytes();
+    let mut out = String::with_capacity(m.len());
+    for (i, c) in m.char_indices() {
+        let digit = |j: usize| b.get(j).is_some_and(|c| c.is_ascii_digit());
+        let major_ok = i > 0
+            && digit(i - 1)
+            && !digit(i.wrapping_sub(2))
+            && (i < 2 || b[i - 2] == b'-' || (i >= 3 && b[i - 3] == b'-' && b[i - 2].is_ascii_alphabetic()));
+        let minor_ok = digit(i + 1) && b.get(i + 2).is_none_or(|c| *c == b'-');
+        if c == '.' && major_ok && minor_ok {
+            out.push('-');
         } else {
             out.push(c);
         }
@@ -950,6 +1210,22 @@ pub fn wildcard(pattern: &str, s: &str) -> bool {
 impl Account {
     pub fn first_party(&self, model: &str) -> bool {
         !self.models.is_empty() || self.provider.first_party(model)
+    }
+
+    /// Requests it may have in flight at once; 0 is unlimited.
+    pub fn concurrency_limit(&self, cfg: &Config) -> usize {
+        self.max_concurrent.unwrap_or(cfg.max_concurrent_per_account)
+    }
+
+    /// Its slots for in-flight requests.
+    pub fn concurrency(&self) -> Arc<ConcurrencyGate> {
+        self.state.lock().concurrency.clone()
+    }
+
+    /// Every slot is taken: another request would wait for one.
+    pub fn at_capacity(&self, cfg: &Config) -> bool {
+        let limit = self.concurrency_limit(cfg);
+        limit > 0 && self.state.lock().concurrency.active() >= limit
     }
 
     pub fn is_oauth(&self) -> bool {
@@ -1108,46 +1384,109 @@ impl Account {
         out
     }
 
-    pub fn cooling_until(&self, model: &str) -> Option<DateTime<Utc>> {
-        let quota_model = self.resolve(model).unwrap_or_else(|| model.to_string());
-        let st = self.state.lock();
-        let now = Utc::now();
+    fn matches_cooldown_key(&self, key: &str, model: &str) -> bool {
+        key == "*"
+            || key == model
+            || (self.provider == Provider::Devin
+                && key != "*"
+                && model != "*"
+                && hyphen_versions(&key.to_ascii_lowercase()) == hyphen_versions(&model.to_ascii_lowercase()))
+    }
+
+    fn cooling_until_locked(
+        &self,
+        st: &AccountState,
+        now: DateTime<Utc>,
+        model: &str,
+        quota_model: &str,
+    ) -> Option<DateTime<Utc>> {
         if st.quota_refreshing {
             return Some(now + chrono::Duration::seconds(30));
         }
         // A used-up quota window counts as a cooldown, so we don't wait for the 429.
         let spent = st
             .quota
-            .exhausted_until(&quota_model)
-            .or_else(|| st.quota.exhausted(&quota_model).then(|| Utc::now() + chrono::Duration::minutes(5)));
-        [
-            st.cooldowns.get("*"),
-            st.cooldowns.get(model),
-            st.quota_cooldowns.get("*"),
-            st.quota_cooldowns.get(model),
-            st.credit_until.as_ref(),
-            spent.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        .filter(|t| **t > now)
-        .max()
-        .copied()
+            .exhausted_until(quota_model)
+            .or_else(|| st.quota.exhausted(quota_model).then(|| now + chrono::Duration::minutes(5)));
+        let family_cooldown = (self.provider == Provider::Antigravity && self.watch.is_none())
+            .then(|| {
+                st.quota_cooldowns
+                    .iter()
+                    .filter(|(k, t)| **t > now && crate::antigravity::same_quota_family(quota_model, k))
+                    .map(|(_, t)| *t)
+                    .max()
+            })
+            .flatten();
+        let matching = |map: &HashMap<String, DateTime<Utc>>| {
+            map.iter().filter(|(k, t)| **t > now && self.matches_cooldown_key(k, model)).map(|(_, t)| *t).max()
+        };
+        [matching(&st.cooldowns), matching(&st.quota_cooldowns), spent, family_cooldown, st.credit_until]
+            .into_iter()
+            .flatten()
+            .filter(|t| *t > now)
+            .max()
+    }
+
+    pub fn cooling_until(&self, model: &str) -> Option<DateTime<Utc>> {
+        let quota_model = self.resolve(model).unwrap_or_else(|| model.to_string());
+        let st = self.state.lock();
+        self.cooling_until_locked(&st, Utc::now(), model, &quota_model)
+    }
+
+    /// Local availability, before pool-wide holds. Resolve outside the state
+    /// lock, in the same order as cooling_until, and stop at the first usable model.
+    pub(crate) fn availability(&self) -> Availability {
+        if self.watch.is_some() {
+            return Availability::WatchOnly;
+        }
+        let now = Utc::now();
+        {
+            let st = self.state.lock();
+            if st.disabled {
+                return Availability::Disabled;
+            }
+            if self.held_out_locked(&st, now) {
+                return Availability::SignIn;
+            }
+            if st.pauses(now).contains_key("*") {
+                return Availability::Paused;
+            }
+        }
+        let mut reason = Availability::NoModels;
+        for model in self.public_models() {
+            let Some(upstream) = self.resolve(&model) else { continue };
+            if self.cooling_until_locked(&self.state.lock(), now, &model, &upstream).is_none() {
+                return Availability::Ready;
+            }
+            reason = Availability::Paused;
+        }
+        reason
     }
 
     pub fn exhausted_until(&self, model: &str) -> Option<DateTime<Utc>> {
         let quota_model = self.resolve(model).unwrap_or_else(|| model.to_string());
         let st = self.state.lock();
+        let now = Utc::now();
         let spent = st
             .quota
             .exhausted_until(&quota_model)
-            .or_else(|| st.quota.exhausted(&quota_model).then(|| Utc::now() + chrono::Duration::minutes(5)));
-        [st.quota_cooldowns.get("*"), st.quota_cooldowns.get(model), st.credit_until.as_ref(), spent.as_ref()]
-            .into_iter()
-            .flatten()
-            .filter(|t| **t > Utc::now())
-            .max()
-            .copied()
+            .or_else(|| st.quota.exhausted(&quota_model).then(|| now + chrono::Duration::minutes(5)));
+        let family_cooldown = (self.provider == Provider::Antigravity && self.watch.is_none())
+            .then(|| {
+                st.quota_cooldowns
+                    .iter()
+                    .filter(|(k, t)| **t > now && crate::antigravity::same_quota_family(&quota_model, k))
+                    .map(|(_, t)| *t)
+                    .max()
+            })
+            .flatten();
+        let quota_match = st
+            .quota_cooldowns
+            .iter()
+            .filter(|(k, t)| **t > now && self.matches_cooldown_key(k, model))
+            .map(|(_, t)| *t)
+            .max();
+        [quota_match, spent, family_cooldown, st.credit_until].into_iter().flatten().filter(|t| *t > now).max()
     }
 
     /// Remembers the limit Anthropic named, and its reset, when it refused `model` and that
@@ -1197,10 +1536,56 @@ impl Account {
         st.pause_error(reason, false, "*", until);
     }
 
+    /// Cools `model` and every sibling model sharing its Antigravity quota family on this
+    /// direct-proxy account (`gemini-*argon*`, `gemini-*carbon*`, other `gemini-*`, or `3p-*`
+    /// Claude/GPT). Falls back to cooling only `model` when no family applies.
+    pub fn exhaust_antigravity_family(&self, model: &str, until: DateTime<Utc>, reason: &str) {
+        let epoch = self.quota_epoch();
+        if self.provider != Provider::Antigravity
+            || self.watch.is_some()
+            || crate::antigravity::quota_family(model).is_none()
+        {
+            self.cool_quota(model, until, reason, epoch);
+            return;
+        }
+        let mut siblings: Vec<String> = vec![model.to_string()];
+        if let Some(resolved) = self.resolve(model)
+            && !siblings.iter().any(|s| s.eq_ignore_ascii_case(&resolved))
+        {
+            siblings.push(resolved);
+        }
+        for candidate in self
+            .public_models()
+            .into_iter()
+            .chain(self.discovered.read().iter().cloned())
+            .chain(self.provider.builtin_models().iter().map(|s| (*s).to_string()))
+        {
+            if crate::antigravity::same_quota_family(model, &candidate)
+                && !siblings.iter().any(|s| s.eq_ignore_ascii_case(&candidate))
+            {
+                siblings.push(candidate);
+            }
+        }
+        let mut st = self.state.lock();
+        if self.account_on_hold_locked(&st) {
+            return;
+        }
+        if st.quota_epoch == epoch && !st.quota_refreshing {
+            for sibling in siblings {
+                let slot = st.quota_cooldowns.entry(sibling).or_insert(until);
+                *slot = (*slot).max(until);
+            }
+            st.pause_error(reason, true, model, until);
+        }
+    }
+
     /// Pauses the account (or one model) for a problem that stays shown until a
     /// request succeeds, such as a sign-in or permission problem (stalls use `stall`).
     pub fn cool(&self, model: Option<&str>, until: DateTime<Utc>, reason: &str) {
         let mut st = self.state.lock();
+        if self.account_on_hold_locked(&st) {
+            return;
+        }
         let key = model.unwrap_or("*");
         st.cooldowns.insert(key.to_string(), until);
         st.limit_pauses.remove(key);
@@ -1229,6 +1614,9 @@ impl Account {
     /// next requests go to another account. The error stays until a request succeeds.
     pub fn stall(&self, model: &str, until: DateTime<Utc>, reason: &str) {
         let mut st = self.state.lock();
+        if self.account_on_hold_locked(&st) {
+            return;
+        }
         let now = Utc::now();
         st.stall_pauses.retain(|_, t| *t > now);
         st.cooldowns.insert(model.to_string(), until);
@@ -1240,6 +1628,9 @@ impl Account {
     /// Pauses a model for a rate limit; the error ends with the pause.
     pub fn rate_limit(&self, model: &str, until: DateTime<Utc>, reason: &str) {
         let mut st = self.state.lock();
+        if self.account_on_hold_locked(&st) {
+            return;
+        }
         let now = Utc::now();
         st.limit_pauses.retain(|_, t| *t > now);
         st.cooldowns.insert(model.to_string(), until);
@@ -1253,6 +1644,9 @@ impl Account {
     /// error ends with the pause.
     pub fn refuse(&self, until: DateTime<Utc>, reason: &str, status: u16, message: &str) {
         let mut st = self.state.lock();
+        if self.account_on_hold_locked(&st) {
+            return;
+        }
         st.cooldowns.insert("*".into(), until);
         st.limit_pauses.remove("*");
         st.refusal = Some(Refusal { until, status, message: message.to_string(), reason: reason.to_string() });
@@ -1273,9 +1667,10 @@ impl Account {
     pub fn paused_by_limit(&self, model: &str) -> bool {
         let st = self.state.lock();
         let now = Utc::now();
-        ["*", model]
-            .into_iter()
-            .all(|key| st.cooldowns.get(key).is_none_or(|t| *t <= now || st.limit_pauses.get(key) == Some(t)))
+        st.cooldowns
+            .iter()
+            .filter(|(key, _)| self.matches_cooldown_key(key, model))
+            .all(|(key, t)| *t <= now || st.limit_pauses.get(key) == Some(t))
     }
 
     /// Whether a stalled upstream (`stall`) keeps `model` off this account, with nothing
@@ -1283,11 +1678,15 @@ impl Account {
     pub fn paused_by_stall(&self, model: &str) -> bool {
         let st = self.state.lock();
         let now = Utc::now();
-        let live = |key: &str| st.cooldowns.get(key).filter(|t| **t > now);
-        let stalled = |key: &str| live(key).is_some_and(|t| st.stall_pauses.get(key) == Some(t));
-        let limited = |key: &str| live(key).is_some_and(|t| st.limit_pauses.get(key) == Some(t));
-        ["*", model].iter().any(|key| stalled(key))
-            && ["*", model].iter().all(|key| live(key).is_none() || stalled(key) || limited(key))
+        let live: Vec<(&str, DateTime<Utc>)> = st
+            .cooldowns
+            .iter()
+            .filter(|(key, t)| **t > now && self.matches_cooldown_key(key, model))
+            .map(|(k, t)| (k.as_str(), *t))
+            .collect();
+        let stalled = |key: &str, t: DateTime<Utc>| st.stall_pauses.get(key) == Some(&t);
+        let limited = |key: &str, t: DateTime<Utc>| st.limit_pauses.get(key) == Some(&t);
+        live.iter().any(|&(k, t)| stalled(k, t)) && live.iter().all(|&(k, t)| stalled(k, t) || limited(k, t))
     }
 
     pub fn quota_epoch(&self) -> u64 {
@@ -1296,6 +1695,9 @@ impl Account {
 
     pub fn cool_quota(&self, model: &str, until: DateTime<Utc>, reason: &str, epoch: u64) {
         let mut st = self.state.lock();
+        if self.account_on_hold_locked(&st) {
+            return;
+        }
         if st.quota_epoch == epoch && !st.quota_refreshing {
             st.quota_cooldowns.insert(model.to_string(), until);
             st.pause_error(reason, true, model, until);
@@ -1336,32 +1738,128 @@ impl Account {
         self.state.lock().end_google_hold();
     }
 
-    /// Out of rotation until its owner acts: its refresh token was refused for good and its
-    /// access token can't serve any more (see [`RefreshHold`]), or Google holds it out.
-    pub fn held_out(&self) -> bool {
+    /// [`Self::held_out`] for one caller. A non-Codex caller on a Codex sign-in with Sign in
+    /// with ChatGPT on is served by the grant, never by the outer ChatGPT sign-in, so the
+    /// outer sign-in's refresh hold doesn't keep it away while the grant can serve. Google's
+    /// hold still does; a native Codex client is held out exactly as before.
+    pub fn held_out_for(&self, codex_client: bool) -> bool {
+        if !codex_client && crate::siwc::account_enabled(self) && crate::siwc::unready(self).is_none() {
+            return self.state.lock().google_hold.is_some();
+        }
+        self.held_out()
+    }
+
+    fn account_on_hold_locked(&self, st: &AccountState) -> bool {
+        let Some(hold) = st.refresh_hold.as_ref().filter(|h| h.account_on_hold) else { return false };
+        matches!(&*self.cred.read(), Credential::OAuth(o) if hold.applies(o))
+    }
+
+    /// Anthropic put this Claude OAuth account on hold / restricted it on refresh.
+    pub fn is_account_on_hold(&self) -> bool {
         let st = self.state.lock();
+        self.account_on_hold_locked(&st)
+    }
+
+    fn held_out_locked(&self, st: &AccountState, now: DateTime<Utc>) -> bool {
         if st.google_hold.is_some() {
             return true;
         }
         let Some(hold) = &st.refresh_hold else { return false };
         match &*self.cred.read() {
-            Credential::OAuth(o) => hold.applies(o) && hold.out(o, Utc::now()),
+            Credential::OAuth(o) => hold.applies(o) && hold.out(o, now),
             Credential::ApiKey { .. } => false,
         }
     }
 
+    /// Out of rotation until its owner acts: its refresh token was refused for good and its
+    /// access token can't serve any more (see [`RefreshHold`]), or Google holds it out.
+    pub fn held_out(&self) -> bool {
+        let st = self.state.lock();
+        self.held_out_locked(&st, Utc::now())
+    }
+
     /// The provider refused the access token of an account whose refresh token it refused
     /// too, so the account goes out of rotation now rather than when the token expires.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn refuse_access(&self) -> bool {
+        self.refuse_access_for(None)
+    }
+
+    /// Same as [`Self::refuse_access`], but ignores stale 401s for an access token that has
+    /// already been replaced by a newer token on this account.
+    pub fn refuse_access_for(&self, sent: Option<&str>) -> bool {
         let mut st = self.state.lock();
         let cred = self.cred.read();
         let (Some(hold), Credential::OAuth(o)) = (st.refresh_hold.as_mut(), &*cred) else { return false };
         if !hold.applies(o) {
             return false;
         }
+        if let Some(sent) = sent.filter(|s| !s.is_empty())
+            && !o.access_token.is_empty()
+            && token_digest(sent) != token_digest(&o.access_token)
+        {
+            return false;
+        }
         hold.access_refused = Some(token_digest(&o.access_token));
         drop(cred);
         st.report_held_out();
+        true
+    }
+
+    /// True when `sent` is a non-empty token that no longer matches the account's current
+    /// OAuth access token (another request or reload already rotated it).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn access_token_rotated(&self, sent: Option<&str>) -> bool {
+        let Some(sent) = sent.filter(|s| !s.is_empty()) else { return false };
+        matches!(&*self.cred.read(), Credential::OAuth(o)
+            if !o.access_token.is_empty() && token_digest(sent) != token_digest(&o.access_token))
+    }
+
+    /// Atomically applies a 401/403 refusal against the current credential under one lock
+    /// acquisition: ignores stale 401s for an already-replaced OAuth token, marks a matching
+    /// held token refused (when `allow_refuse` is true) instead of cooling, and otherwise
+    /// cools the account until `cool_until`.
+    pub fn handle_auth_failure(
+        &self,
+        status: u16,
+        sent: Option<&str>,
+        cool_until: DateTime<Utc>,
+        reason: &str,
+        allow_refuse: bool,
+    ) -> bool {
+        let mut st = self.state.lock();
+        let cred = self.cred.read();
+        if let Credential::OAuth(o) = &*cred {
+            // An active `account_on_hold` already keeps the account out of rotation;
+            // neither 401 nor 403 may overwrite its restriction error with a cooldown.
+            if let Some(hold) = st.refresh_hold.as_ref()
+                && hold.account_on_hold
+                && hold.applies(o)
+            {
+                return true;
+            }
+            if status == 401 {
+                if let Some(sent) = sent.filter(|s| !s.is_empty())
+                    && !o.access_token.is_empty()
+                    && token_digest(sent) != token_digest(&o.access_token)
+                {
+                    return false;
+                }
+                if allow_refuse
+                    && let Some(hold) = st.refresh_hold.as_mut()
+                    && hold.applies(o)
+                {
+                    hold.access_refused = Some(token_digest(&o.access_token));
+                    drop(cred);
+                    st.report_held_out();
+                    return true;
+                }
+            }
+        }
+        drop(cred);
+        st.cooldowns.insert("*".to_string(), cool_until);
+        st.limit_pauses.remove("*");
+        st.set_error(reason);
         true
     }
 
@@ -1371,12 +1869,18 @@ impl Account {
         let pauses = st.pauses(now);
         let cooldowns: BTreeMap<&str, String> = pauses.iter().map(|(k, (t, _))| (k.as_str(), t.to_rfc3339())).collect();
         let kinds: BTreeMap<&str, &str> = pauses.iter().map(|(k, (_, kind))| (k.as_str(), *kind)).collect();
-        let (kind, expires, email, base_url) = match &*self.cred.read() {
+        let (kind, expires, email, base_url, account_on_hold) = match &*self.cred.read() {
             Credential::OAuth(o) if o.raw.contains_key("service_account") => {
-                ("service-account", None, o.email.clone(), None)
+                ("service-account", None, o.email.clone(), None, false)
             }
-            Credential::OAuth(o) => ("oauth", o.expires_at.map(|t| t.to_rfc3339()), o.email.clone(), None),
-            Credential::ApiKey { base_url, .. } => ("api-key", None, None, base_url.clone()),
+            Credential::OAuth(o) => (
+                "oauth",
+                o.expires_at.map(|t| t.to_rfc3339()),
+                o.email.clone(),
+                None,
+                st.refresh_hold.as_ref().is_some_and(|h| h.account_on_hold && h.applies(o)),
+            ),
+            Credential::ApiKey { base_url, .. } => ("api-key", None, None, base_url.clone(), false),
         };
         let mut out = serde_json::json!({
             "id": self.id,
@@ -1403,6 +1907,7 @@ impl Account {
             "quota": st.quota,
             "banked_resets": st.banked_resets,
             "google_hold": st.google_hold,
+            "account_on_hold": account_on_hold,
             "window_starter": st.window_starter,
             "models": self.public_models(),
             // The configured upstream-name/alias pairs, for editing an API key's model list.
@@ -1426,6 +1931,11 @@ impl Account {
             && let Some(name) = self.meta_plan_name(&st.quota)
         {
             out["quota"]["plan_name"] = name.into();
+        }
+        drop(st);
+        // Only Codex sign-ins with Sign in with ChatGPT get the entry; never a token.
+        if let Some(siwc) = crate::siwc::snapshot(self) {
+            out["siwc"] = siwc;
         }
         out
     }
@@ -1463,7 +1973,7 @@ impl Account {
 
 // --------------------------------------------------------------------- loading
 
-fn parse_time(v: &Value) -> Option<DateTime<Utc>> {
+pub(crate) fn parse_time(v: &Value) -> Option<DateTime<Utc>> {
     match v {
         Value::String(s) => DateTime::parse_from_rfc3339(s).ok().map(|t| t.with_timezone(&Utc)),
         Value::Number(n) => {
@@ -1699,7 +2209,7 @@ pub fn write_oauth_file(path: &Path, provider: Provider, o: &OAuth, extra: &[(&s
 
 /// Credential files are replaced atomically and are never readable by others, not
 /// even while they are being written.
-fn write_credential(path: &Path, map: &Map<String, Value>) -> std::io::Result<()> {
+pub(crate) fn write_credential(path: &Path, map: &Map<String, Value>) -> std::io::Result<()> {
     let bytes = serde_json::to_vec_pretty(map)?;
     crate::files::write_private_via(path, &path.with_extension("json.tmp"), &bytes).map_err(std::io::Error::other)
 }
@@ -1768,6 +2278,7 @@ struct Spec {
     /// The collector a watch-only account takes its quota from.
     watch: Option<String>,
     watch_account: Option<String>,
+    max_concurrent: Option<usize>,
 }
 
 /// Config sections keyed by provider name (`claude`, `codex`, `aistudio`, ...).
@@ -1838,8 +2349,11 @@ fn collect(cfg: &Config) -> (Vec<Spec>, Option<std::io::Error>) {
         let problem = problem.or(watch_problem);
         let priority =
             map.get("priority").and_then(Value::as_i64).map(|p| p.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
+        let max_concurrent =
+            map.get("max_concurrent").and_then(Value::as_u64).map(|n| n.min(usize::MAX as u64) as usize);
         let is_watch = watch.is_some();
         specs.push(Spec {
+            max_concurrent,
             prefix,
             excluded,
             aliases,
@@ -1909,6 +2423,7 @@ fn collect(cfg: &Config) -> (Vec<Spec>, Option<std::io::Error>) {
                 problem: None,
                 watch: None,
                 watch_account: None,
+                max_concurrent: e.max_concurrent,
             });
         }
     }
@@ -1935,6 +2450,7 @@ fn collect(cfg: &Config) -> (Vec<Spec>, Option<std::io::Error>) {
                 problem: None,
                 watch: None,
                 watch_account: None,
+                max_concurrent: c.max_concurrent,
             });
         }
         // Keyless local endpoints (Ollama, LM Studio, ...)
@@ -1960,6 +2476,7 @@ fn collect(cfg: &Config) -> (Vec<Spec>, Option<std::io::Error>) {
                 problem: None,
                 watch: None,
                 watch_account: None,
+                max_concurrent: c.max_concurrent,
             });
         }
     }
@@ -2059,14 +2576,20 @@ impl Pool {
     /// Resolve a pinned account without replacing it with a different provider.
     /// Whether an account other than `except` could take `model` now: switched on, not
     /// held out for a sign-in, and not paused for it.
+    #[cfg(test)]
     pub fn another_can_serve(&self, model: &str, except: &str, only: Option<&Only>) -> bool {
+        self.another_can_serve_for(model, except, only, true)
+    }
+
+    /// [`Self::another_can_serve`] for one caller (see [`Account::held_out_for`]).
+    pub fn another_can_serve_for(&self, model: &str, except: &str, only: Option<&Only>, codex_client: bool) -> bool {
         self.all().iter().any(|a| {
             if a.id == except {
                 return false;
             }
             let disabled = a.state.lock().disabled;
             !disabled
-                && !a.held_out()
+                && !a.held_out_for(codex_client)
                 && self.resolve_account(a, model, only).is_some()
                 && a.cooling_until(model).is_none()
         })
@@ -2176,7 +2699,26 @@ impl Pool {
                         _ => false,
                     };
                 if !identity_changed && ((guard.is_ok() && pending.is_none()) || s.watch.is_some()) {
-                    *prev.cred.write() = s.cred.clone();
+                    let mut st = prev.state.lock();
+                    // A renewed Sign in with ChatGPT grant not saved yet is newer than the file's.
+                    let siwc_pending = st.siwc.pending_save.is_some();
+                    let mut cred = prev.cred.write();
+                    if let Credential::OAuth(o) = &mut s.cred {
+                        crate::siwc::carry(&cred, o, false, siwc_pending);
+                    }
+                    let siwc_changed = crate::siwc::differs(&cred, &s.cred);
+                    *cred = s.cred.clone();
+                    if st.refresh_hold.as_ref().is_some_and(|h| match &*cred {
+                        Credential::OAuth(o) => !h.applies(o),
+                        Credential::ApiKey { .. } => true,
+                    }) && let Some(id) = st.refresh_hold.take().and_then(|h| h.error_id)
+                    {
+                        st.clear_error_if(&id);
+                    }
+                    drop(cred);
+                    if siwc_changed {
+                        st.siwc_generation += 1;
+                    }
                 }
                 if signed_in {
                     // The failure, strikes and rate-limit pauses described the old token.
@@ -2206,7 +2748,8 @@ impl Pool {
                     && prev.priority == s.priority
                     && prev.billing == s.billing
                     && prev.watch == s.watch
-                    && prev.watch_account == s.watch_account;
+                    && prev.watch_account == s.watch_account
+                    && prev.max_concurrent == s.max_concurrent;
                 if same_shape {
                     let mut st = prev.state.lock();
                     // Watch-only accounts never route: out of rotation like a disabled one.
@@ -2228,6 +2771,7 @@ impl Pool {
                     let st = p.state.lock();
                     AccountState {
                         active_requests: st.active_requests.clone(),
+                        concurrency: st.concurrency.clone(),
                         cooldowns: st.cooldowns.clone(),
                         quota_cooldowns: st.quota_cooldowns.clone(),
                         quota_epoch: st.quota_epoch,
@@ -2315,6 +2859,7 @@ impl Pool {
                 billing: s.billing,
                 watch: s.watch,
                 watch_account: s.watch_account,
+                max_concurrent: s.max_concurrent,
             }));
         }
         // Another program (CLIProxyAPI itself) may be rewriting a credential file
@@ -2347,21 +2892,36 @@ impl Pool {
             .filter(|a| !a.state.lock().disabled)
             .collect();
         // A listed model beats one that only matches a family (`gpt-*` takes anything).
+        let is_aggregator = |a: &&Arc<Account>| matches!(a.provider, Provider::Antigravity | Provider::Devin);
         let known = |m: &str| usable.iter().any(|a| a.lists(m));
         let forced = matches!(only, Some(Only::Provider(_)));
         let served = |m: &str| usable.iter().any(|a| a.resolve_with(m, forced).is_some());
+        let vendor_served = |m: &str| usable.iter().any(|a| !is_aggregator(a) && a.resolve_with(m, forced).is_some());
         if known(model) {
             return model.to_string();
         }
+        // A configured dotted alias wins above. Otherwise use Anthropic's API spelling.
+        let model = if model.eq_ignore_ascii_case("claude-opus-5.6") {
+            crate::formats::claude::OPUS_5_6
+        } else if model.eq_ignore_ascii_case("claude-sonnet-5.6") {
+            crate::formats::claude::SONNET_5_6
+        } else {
+            model
+        };
         let mut bases = vec![model.to_ascii_lowercase()];
         for strip in ["google-", "google/", "models/", "anthropic/", "openai/"] {
             if let Some(rest) = bases[0].strip_prefix(strip) {
                 bases.push(rest.to_string());
             }
         }
-        for b in bases.clone() {
-            bases.push(dot_versions(&b));
+        let mut dotted = Vec::new();
+        for b in &bases {
+            let d = dot_versions(b);
+            if d != *b {
+                dotted.push(d);
+            }
         }
+        bases.extend(dotted);
         for b in bases.clone() {
             if let Some(rest) = b.strip_suffix("-preview") {
                 bases.push(rest.to_string());
@@ -2372,10 +2932,21 @@ impl Pool {
         if let Some(c) = candidates.iter().find(|c| known(c)) {
             return c.clone();
         }
+        if vendor_served(model) {
+            return model.to_string();
+        }
+        // First-party vendor family fallback runs before aggregator fallback so prefixed vendor
+        // names (`models/gemini-3.5-flash`) stay on the vendor rather than Devin. Never synthesize
+        // effort suffixes or dot-rewrite Claude names.
+        let orig_lower = model.to_ascii_lowercase();
+        let valid_family_candidate = |c: &String| !(c != &orig_lower && c.starts_with("claude-") && c.contains('.'));
+        if let Some(c) = bases.iter().find(|c| valid_family_candidate(c) && vendor_served(c)) {
+            return c.clone();
+        }
         if served(model) {
             return model.to_string();
         }
-        candidates.into_iter().find(|c| served(c)).unwrap_or_else(|| model.to_string())
+        bases.into_iter().find(|c| valid_family_candidate(c) && served(c)).unwrap_or_else(|| model.to_string())
     }
 
     pub fn all(&self) -> Vec<Arc<Account>> {
@@ -2385,8 +2956,13 @@ impl Pool {
     /// True when this release or a provider's own model list already has `model`,
     /// so an `extra-models` entry for it is no longer needed.
     pub fn knows(&self, provider: Provider, model: &str) -> bool {
-        let same =
-            |m: &str| m.eq_ignore_ascii_case(model) || dot_versions(m).eq_ignore_ascii_case(&dot_versions(model));
+        // Aggregators (Devin, Antigravity) serve only exact catalog names — never a family
+        // wildcard — so a hyphenated Devin builtin (`gpt-5-5`) must not prune an explicit
+        // dotted `extra-models` entry (`gpt-5.5`) used for vendor overflow or dotted clients.
+        let exact_only = matches!(provider, Provider::Devin | Provider::Antigravity);
+        let same = |m: &str| {
+            m.eq_ignore_ascii_case(model) || (!exact_only && dot_versions(m).eq_ignore_ascii_case(&dot_versions(model)))
+        };
         let builtin = provider.builtin_models().iter().any(|m| same(m));
         let accounts = self.accounts.read();
         let mut mine = accounts.iter().filter(|a| a.provider == provider).peekable();
@@ -2459,6 +3035,7 @@ impl Pool {
         (None, model.to_string())
     }
 
+    #[cfg(test)]
     pub fn pick(
         &self,
         model: &str,
@@ -2471,6 +3048,7 @@ impl Pool {
         self.pick_with_context(model, exclude, cfg, pinned, only, session_load, None)
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn pick_with_context(
         &self,
@@ -2482,6 +3060,24 @@ impl Pool {
         session_load: &HashMap<String, usize>,
         context: Option<&crate::latency::Context>,
     ) -> Pick {
+        self.pick_for_caller(model, exclude, cfg, pinned, only, session_load, context, true)
+    }
+
+    /// [`Self::pick_with_context`] for one caller: whether it is a native Codex client
+    /// decides which of a Sign in with ChatGPT account's holds keep it away
+    /// (see [`Account::held_out_for`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn pick_for_caller(
+        &self,
+        model: &str,
+        exclude: &[String],
+        cfg: &Config,
+        pinned: Option<&str>,
+        only: Option<&Only>,
+        session_load: &HashMap<String, usize>,
+        context: Option<&crate::latency::Context>,
+        codex_client: bool,
+    ) -> Pick {
         let force = self.force_prefix.load(std::sync::atomic::Ordering::Relaxed);
         let accounts = self.accounts.read();
         let mut candidates: Vec<(&Arc<Account>, String)> = Vec::new();
@@ -2492,7 +3088,7 @@ impl Pool {
                 Some(Only::Prefix(x)) => a.prefix.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(x)),
                 None => !(force && a.prefix.is_some()),
             };
-            if !allowed || exclude.contains(&a.id) || a.state.lock().disabled || a.held_out() {
+            if !allowed || exclude.contains(&a.id) || a.state.lock().disabled || a.held_out_for(codex_client) {
                 continue;
             }
             let forced = matches!(only, Some(Only::Provider(_)));
@@ -2510,6 +3106,15 @@ impl Pool {
             && let Some((a, m)) = candidates.iter().find(|(a, _)| a.id == pin)
         {
             return Pick::Ok((*a).clone(), m.clone());
+        }
+        // An account with every request slot taken would make this request wait: another
+        // with a free slot goes first, whatever its priority. With all full, it waits.
+        if candidates.len() > 1 {
+            let full: Vec<bool> = candidates.iter().map(|(a, _)| a.at_capacity(cfg)).collect();
+            if full.contains(&true) && full.contains(&false) {
+                let mut full = full.into_iter();
+                candidates.retain(|_| !full.next().unwrap_or(false));
+            }
         }
         // Higher priorities go first; lower ones only take over when none of them is ready.
         let top = candidates.iter().map(|(a, _)| a.priority).max().unwrap_or(0);
@@ -2623,6 +3228,18 @@ impl Pool {
         only: Option<&Only>,
         session_load: &HashMap<String, usize>,
     ) -> Vec<RouteStep> {
+        self.route_order_for(model, cfg, only, session_load, true)
+    }
+
+    /// [`Self::route_order`] for one caller (see [`Account::held_out_for`]).
+    pub fn route_order_for(
+        &self,
+        model: &str,
+        cfg: &Config,
+        only: Option<&Only>,
+        session_load: &HashMap<String, usize>,
+        codex_client: bool,
+    ) -> Vec<RouteStep> {
         let accounts = self.accounts.read();
         let mut ready: Vec<(&Arc<Account>, String)> = Vec::new();
         let mut rest: Vec<RouteStep> = Vec::new();
@@ -2632,7 +3249,9 @@ impl Pool {
                 rest.push(RouteStep::new(a, upstream, "disabled", None));
             } else if a.google_hold().is_some() {
                 rest.push(RouteStep::new(a, upstream, "held", None));
-            } else if a.held_out() {
+            } else if a.is_account_on_hold() {
+                rest.push(RouteStep::new(a, upstream, "account_on_hold", None));
+            } else if a.held_out_for(codex_client) {
                 rest.push(RouteStep::new(a, upstream, "signin", None));
             } else if let Some(until) = a.cooling_until(model) {
                 rest.push(RouteStep::new(a, upstream, "cooling", Some(until)));
@@ -2690,7 +3309,9 @@ impl Pool {
             step.fallback = true;
             steps.push(step);
         }
-        rest.sort_by_key(|s| (s.state == "disabled", s.state == "signin" || s.state == "held", s.until));
+        rest.sort_by_key(|s| {
+            (s.state == "disabled", matches!(s.state, "signin" | "held" | "account_on_hold"), s.until)
+        });
         steps.extend(rest);
         steps
     }
@@ -2852,8 +3473,8 @@ impl Pool {
 pub struct RouteStep {
     pub account: String,
     pub upstream: String,
-    /// "ready", "cooling", "signin" (held out until a sign-in), "held" (Google holds the
-    /// account out) or "disabled".
+    /// "ready", "cooling", "signin" (held out until a sign-in), "account_on_hold" (Anthropic
+    /// holds the account out), "held" (Google holds the account out) or "disabled".
     pub state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub until: Option<DateTime<Utc>>,
@@ -2915,6 +3536,84 @@ fn least_used_score(a: &Account, model: &str) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn concurrency_slots_queue_release_when_dropped_and_time_out() {
+        use std::time::Duration;
+        let gate = Arc::new(ConcurrencyGate::default());
+        let first = gate.try_acquire(2).unwrap();
+        let second = gate.try_acquire(2).unwrap();
+        assert!(gate.try_acquire(2).is_none());
+        // Unlimited still counts, so a limit set later sees the requests already running.
+        let unlimited = gate.try_acquire(0).unwrap();
+        assert_eq!(gate.active(), 3);
+        drop(unlimited);
+        // A waiting request takes the first slot given back.
+        let waiter = tokio::spawn({
+            let gate = gate.clone();
+            async move { gate.acquire(2, Duration::from_secs(10)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiter.is_finished());
+        drop(first);
+        let third = tokio::time::timeout(Duration::from_secs(5), waiter).await.unwrap().unwrap().expect("a slot");
+        assert_eq!(gate.active(), 2);
+        // With none given back, the wait ends without one.
+        let started = tokio::time::Instant::now();
+        assert!(gate.acquire(2, Duration::from_millis(50)).await.is_none());
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        // A client that leaves gives up its place and takes nothing.
+        let abandoned = tokio::spawn({
+            let gate = gate.clone();
+            async move { gate.acquire(2, Duration::from_secs(30)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        abandoned.abort();
+        assert!(matches!(abandoned.await, Err(e) if e.is_cancelled()));
+        assert_eq!(gate.active(), 2);
+        drop((second, third));
+        assert_eq!(gate.active(), 0);
+        // Many waiters for one slot each get it in turn.
+        let held = gate.try_acquire(1).unwrap();
+        let waiters: Vec<_> = (0..4)
+            .map(|_| {
+                let gate = gate.clone();
+                tokio::spawn(async move {
+                    let slot = gate.acquire(1, Duration::from_secs(10)).await.expect("a slot");
+                    assert_eq!(gate.active(), 1);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    drop(slot);
+                })
+            })
+            .collect();
+        drop(held);
+        for waiter in waiters {
+            tokio::time::timeout(Duration::from_secs(5), waiter).await.unwrap().unwrap();
+        }
+        assert_eq!(gate.active(), 0);
+    }
+
+    #[test]
+    fn credential_files_set_their_own_concurrency_limit() {
+        let dir = std::env::temp_dir().join(format!("fusebox-max-concurrent-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |limit: Option<u64>| {
+            let mut value = serde_json::json!({"type": "codex", "access_token": "t", "email": "c@example.invalid"});
+            if let Some(limit) = limit {
+                value["max_concurrent"] = limit.into();
+            }
+            value.to_string()
+        };
+        std::fs::write(dir.join("codex-a.json"), file(Some(2))).unwrap();
+        std::fs::write(dir.join("codex-b.json"), file(None)).unwrap();
+        let cfg =
+            Config { auth_dir: dir.to_string_lossy().into(), max_concurrent_per_account: 6, ..Default::default() };
+        let pool = Pool::default();
+        pool.reload(&cfg);
+        let _ = std::fs::remove_dir_all(&dir);
+        let limit = |id: &str| pool.get(id).unwrap().concurrency_limit(&cfg);
+        assert_eq!((limit("file:codex-a.json"), limit("file:codex-b.json")), (2, 6));
+    }
 
     struct AuthDirectory(PathBuf);
 
@@ -3548,6 +4247,10 @@ mod tests {
         assert!(Provider::Devin.serves("gpt-5-6-sol"));
         // Shared names belong to the vendor first.
         assert!(Provider::Claude.serves("claude-sonnet-4-6"));
+        assert!(
+            Provider::Claude.serves("claude-haiku-4-5"),
+            "Anthropic's alias of its dated snapshot, though Kiro lists it"
+        );
         assert!(!Provider::Antigravity.first_party("claude-sonnet-4-6"));
         assert!(Provider::Antigravity.first_party("gemini-3.8-flash-high"));
         assert!(Provider::Kimi.serves("kimi-k3") && !Provider::Devin.first_party("kimi-k3"));
@@ -3808,11 +4511,54 @@ oauth-model-alias:
     }
 
     #[test]
+    fn claude_5_6_is_listed_once_and_effort_variants_stay_on_antigravity() {
+        let dir = std::env::temp_dir().join(format!("fusebox-opus-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cred = serde_json::json!({"type":"antigravity","access_token":"t","project_id":"p"});
+        std::fs::write(dir.join("antigravity-a.json"), cred.to_string()).unwrap();
+        let cfg = Config {
+            auth_dir: dir.to_string_lossy().into(),
+            claude_api_key: vec![crate::config::KeyEntry { api_key: "k".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let pool = Pool::default();
+        pool.reload(&cfg);
+        std::fs::remove_dir_all(dir).unwrap();
+        for (base, dotted, high) in [
+            ("claude-opus-5-6", "claude-opus-5.6", "claude-opus-5-6-high"),
+            ("claude-sonnet-5-6", "claude-sonnet-5.6", "claude-sonnet-5-6-high"),
+        ] {
+            let claude = pool.all().into_iter().find(|a| a.provider == Provider::Claude).unwrap();
+            let google = pool.get("file:antigravity-a.json").unwrap();
+            assert!(pool.models().contains(&(base.into(), Provider::Claude)));
+            assert!(!pool.models().iter().any(|(id, _)| id == high));
+            assert_eq!(claude.resolve(base).as_deref(), Some(base));
+            assert!(claude.resolve(high).is_none());
+            assert!(google.resolve(high).is_none());
+            google.discovered.write().push(high.into());
+            assert_eq!(pool.canonical(base, None), base);
+            assert_eq!(pool.canonical(dotted, None), base);
+            assert_eq!(pool.canonical(base, Some(&Only::Provider(Provider::Antigravity))), high);
+            assert_eq!(google.resolve(high).as_deref(), Some(high));
+            claude.discovered.write().push(base.into());
+            assert_eq!(claude.public_models().iter().filter(|id| *id == base).count(), 1);
+        }
+    }
+
+    #[test]
     fn close_model_names_resolve() {
         assert_eq!(dot_versions("gemini-3-8-flash"), "gemini-3.8-flash");
         assert_eq!(dot_versions("gpt-6-1-sol"), "gpt-6.1-sol");
         assert_eq!(dot_versions("claude-haiku-4-5-20251001"), "claude-haiku-4.5-20251001");
+        assert_eq!(dot_versions("claude-opus-4-6-1m"), "claude-opus-4.6-1m");
+        assert_eq!(dot_versions("kimi-k3-1-pro"), "kimi-k3.1-pro");
+        assert_eq!(dot_versions("kimi-k2-6"), "kimi-k2.6");
+        assert_eq!(dot_versions("deepseek-v4-1-flash-1017"), "deepseek-v4.1-flash-1017");
         assert_eq!(dot_versions("gpt-5.5"), "gpt-5.5");
+        assert_eq!(hyphen_versions("gpt-5.5"), "gpt-5-5");
+        assert_eq!(hyphen_versions("kimi-k3.1-pro"), "kimi-k3-1-pro");
+        assert_eq!(hyphen_versions("claude-opus-4.6"), "claude-opus-4-6");
+        assert_eq!(hyphen_versions("muse-wonder-1.0"), "muse-wonder-1-0");
         let cfg = Config {
             auth_dir: "/nonexistent".into(),
             codex_api_key: vec![crate::config::KeyEntry { api_key: "k".into(), ..Default::default() }],
@@ -3868,8 +4614,12 @@ oauth-model-alias:
             (Provider::Codex, "gpt-6.3-astra"),
             (Provider::Codex, "gpt-6.2-astra"),
             (Provider::Codex, "gpt-6.2-sol"),
+            (Provider::Codex, "gpt-image-2.5"),
             (Provider::Codex, "gpt-image-2.5-sunburst"),
             (Provider::Codex, "gpt-image-2.5-flare"),
+            (Provider::Codex, "gpt-image-2.6"),
+            (Provider::Codex, "gpt-image-2.6-sunburst"),
+            (Provider::Codex, "gpt-image-2.6-flare"),
             (Provider::Claude, "claude-haiku-5-5"),
             (Provider::Gemini, "gemini-4-argon"),
             (Provider::Vertex, "gemini-4-argon"),
@@ -3879,11 +4629,30 @@ oauth-model-alias:
             (Provider::Vertex, "gemini-4-neon"),
             (Provider::Vertex, "gemini-4-carbon"),
             (Provider::Vertex, "gemini-4-hydrogen"),
+            (Provider::Gemini, "gemini-nano-banana-3"),
+            (Provider::Vertex, "gemini-nano-banana-3"),
+            (Provider::Meta, "muse-ember-1.1"),
             (Provider::Kimi, "kimi-k3.1-pro"),
             (Provider::Kimi, "kimi-k3.1-pro-highspeed"),
             (Provider::Xai, "grok-imagine-video-1.5-lite"),
             (Provider::Devin, "gpt-6-1-sol"),
+            (Provider::Devin, "gpt-6-3-astra"),
+            (Provider::Devin, "gpt-6-2-astra"),
+            (Provider::Devin, "gpt-6-2-sol"),
+            (Provider::Devin, "gpt-6-1-terra"),
             (Provider::Devin, "claude-haiku-5-5"),
+            (Provider::Devin, "claude-fable-5-2"),
+            (Provider::Devin, "claude-opus-4-6-1m"),
+            (Provider::Devin, "gemini-4-neon"),
+            (Provider::Devin, "gemini-4-carbon"),
+            (Provider::Devin, "kimi-k3-1-pro"),
+            (Provider::Devin, "muse-wonder-1-0"),
+            (Provider::Devin, "ergo-1-0"),
+            (Provider::Devin, "swe-2-1"),
+            (Provider::Devin, "swe-2-1-lightning"),
+            (Provider::Devin, "swe-2-1-priority"),
+            (Provider::Devin, "nemotron-3-5-lightning"),
+            (Provider::Devin, "deepseek-v4-1-flash-1017"),
             (Provider::Antigravity, "gemini-4-argon-high"),
             (Provider::Antigravity, "claude-sonnet-5-5-high"),
             (Provider::Antigravity, "gemini-3.8-flash-low"),
@@ -3894,6 +4663,10 @@ oauth-model-alias:
             assert!(provider.serves(model), "{} serves {model}", provider.as_str());
         }
         assert!(!Provider::Codex.serves("gpt-6-1-sol"));
+        assert!(!Provider::Codex.serves("gpt-6-3-astra"));
+        assert!(!Provider::Kimi.serves("kimi-k3-1-pro"));
+        assert!(!Provider::Meta.serves("muse-wonder-1-0"));
+        assert!(!Provider::Claude.serves("claude-opus-4-6-1m"));
         assert!(!Provider::Codex.serves("gemini-4-argon-high"));
         assert!(!Provider::Gemini.serves("gemini-4-argon-high"));
         assert!(!Provider::Gemini.serves("gemini-4-neon-xhigh"));
@@ -3904,6 +4677,167 @@ oauth-model-alias:
         assert!(!Provider::Antigravity.family("gpt-6.1-terra"));
         assert!(!Provider::Devin.family("gpt-6.1-terra"));
         assert!(!Provider::Devin.first_party("claude-haiku-5-5"));
+        assert!(!Provider::Devin.first_party("claude-fable-5-2"));
+        assert!(!Provider::Devin.first_party("gemini-4-neon"));
+        assert!(Provider::Devin.first_party("swe-2-1"));
+        assert!(Provider::Devin.first_party("ergo-1-0"));
+        assert!(Provider::Devin.first_party("gpt-6-3-astra"));
+        assert!(Provider::Devin.first_party("muse-wonder-1-0"));
+        assert!(!Provider::Gemini.builtin_models().contains(&"gemini-omni-1.2-flash"));
+        assert!(!Provider::Vertex.builtin_models().contains(&"gemini-omni-1.2-flash"));
+    }
+
+    #[test]
+    fn canonical_handles_devin_dotted_spellings_kimi_hyphens_and_never_invents_effort_suffixes() {
+        use crate::config::KeyEntry;
+        // 1. Codex-only pool: hyphenated `gpt-5-4` maps to `gpt-5.4`, never `gpt-5-4-high`.
+        let codex_cfg = Config {
+            auth_dir: "/nonexistent".into(),
+            codex_api_key: vec![KeyEntry { api_key: "k".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let codex_pool = Pool::default();
+        codex_pool.reload(&codex_cfg);
+        assert_eq!(codex_pool.canonical("gpt-5-4", None), "gpt-5.4");
+        assert_eq!(codex_pool.canonical("gpt-5-4-mini", None), "gpt-5.4-mini");
+
+        // 2. Kimi-only pool: hyphenated Kimi IDs canonicalize to dotted Kimi listings.
+        let kimi_cfg = Config {
+            auth_dir: "/nonexistent".into(),
+            kimi_api_key: vec![KeyEntry { api_key: "k".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let kimi_pool = Pool::default();
+        kimi_pool.reload(&kimi_cfg);
+        assert_eq!(kimi_pool.canonical("kimi-k3-1-pro", None), "kimi-k3.1-pro");
+        assert_eq!(kimi_pool.canonical("kimi-k3-1-pro", Some(&Only::Provider(Provider::Kimi))), "kimi-k3.1-pro");
+        assert_eq!(kimi_pool.canonical("kimi-k2-6", None), "kimi-k2.6");
+        assert!(kimi_pool.knows(Provider::Kimi, "kimi-k3-1-pro"));
+
+        // 3. Claude-only pool: Devin-only `claude-opus-4-6-1m` and its dotted spelling
+        //    `claude-opus-4.6-1m` both stay unroutable (no synthetic `-high` or `.6`).
+        let claude_cfg = Config {
+            auth_dir: "/nonexistent".into(),
+            claude_api_key: vec![KeyEntry { api_key: "k".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let claude_pool = Pool::default();
+        claude_pool.reload(&claude_cfg);
+        assert_eq!(claude_pool.canonical("claude-opus-4-6-1m", None), "claude-opus-4-6-1m");
+        assert!(claude_pool.all()[0].resolve("claude-opus-4-6-1m").is_none());
+        assert_eq!(claude_pool.canonical("claude-opus-4.6-1m", None), "claude-opus-4.6-1m");
+        assert!(claude_pool.all()[0].resolve("claude-opus-4.6-1m").is_none());
+
+        // 4. Devin-only pool: `knows(Devin, ...)` matches exact catalog names so explicit
+        //    dotted `extra-models` entries are never pruned away, and per-account exclusions
+        //    and non-fork aliases are enforced per candidate during selection.
+        let dir = std::env::temp_dir().join(format!("fusebox-devin-canon-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("devin-a.json"),
+            r#"{"type":"devin","session_token":"tok","email":"a@example.invalid"}"#,
+        )
+        .unwrap();
+        let mut devin_cfg = Config { auth_dir: dir.to_string_lossy().into(), ..Default::default() };
+        devin_cfg.extra_models.insert("devin".into(), vec!["gpt-5.5".into()]);
+        let devin_pool = Pool::default();
+        devin_pool.reload(&devin_cfg);
+        assert!(devin_pool.knows(Provider::Devin, "gpt-5-5"));
+        assert!(devin_pool.knows(Provider::Devin, "kimi-k3-1-pro"));
+        assert!(!devin_pool.knows(Provider::Devin, "gpt-5.5"));
+        assert!(!devin_pool.knows(Provider::Devin, "kimi-k3.1-pro"));
+        assert_eq!(devin_pool.canonical("gpt-5.5", None), "gpt-5.5");
+        assert!(matches!(devin_pool.pick("gpt-5.5", &[], &devin_cfg, None, None, &HashMap::new()), Pick::Ok(..)));
+
+        // Two Devin accounts with `extra-models: {devin: [gpt-5.5]}` where `devin-b` excludes
+        // `gpt-5.5`: `pick()` selects `devin-a` and never selects `devin-b`.
+        let dir2 = std::env::temp_dir().join(format!("fusebox-devin-two-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir2).unwrap();
+        std::fs::write(
+            dir2.join("devin-a.json"),
+            r#"{"type":"devin","session_token":"tok-a","email":"a@example.invalid"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir2.join("devin-b.json"),
+            r#"{"type":"devin","session_token":"tok-b","email":"b@example.invalid","excluded_models":["gpt-5.5"]}"#,
+        )
+        .unwrap();
+        let mut two_cfg = Config { auth_dir: dir2.to_string_lossy().into(), ..Default::default() };
+        two_cfg.extra_models.insert("devin".into(), vec!["gpt-5.5".into()]);
+        let two_pool = Pool::default();
+        two_pool.reload(&two_cfg);
+        let _ = std::fs::remove_dir_all(&dir2);
+        assert_eq!(two_pool.canonical("gpt-5.5", None), "gpt-5.5");
+        let Pick::Ok(picked_a, picked_model) = two_pool.pick("gpt-5.5", &[], &two_cfg, None, None, &HashMap::new())
+        else {
+            panic!("expected permitted Devin account devin-a to serve gpt-5.5");
+        };
+        assert_eq!((picked_a.id.as_str(), picked_model.as_str()), ("file:devin-a.json", "gpt-5.5"));
+        assert!(matches!(
+            two_pool.pick("gpt-5.5", std::slice::from_ref(&picked_a.id), &two_cfg, None, None, &HashMap::new()),
+            Pick::None
+        ));
+
+        // 5. Codex + Claude + Gemini + Devin pool:
+        //    - dotted `gpt-5.4` routes to Codex; `models/gemini-3.5-flash` routes to Gemini.
+        //    - dotted `claude-opus-4.6-1m` stays off Anthropic.
+        //    - explicit `devin/gpt-5.5` stays on Devin (and `devin::model_uid` maps dots to hyphens).
+        //    - without `extra-models`, Devin never shadows Codex's dotted models.
+        //    - with `extra-models: {devin: [gpt-5.5]}`, pruning keeps it and Devin takes overflow
+        //      when Codex cools down, while sharing cooldowns across `gpt-5-5` and `gpt-5.5`.
+        let both_cfg = Config {
+            auth_dir: dir.to_string_lossy().into(),
+            codex_api_key: vec![KeyEntry { api_key: "k-codex".into(), ..Default::default() }],
+            claude_api_key: vec![KeyEntry { api_key: "k-claude".into(), ..Default::default() }],
+            gemini_api_key: vec![KeyEntry { api_key: "k-gemini".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let both_pool = Pool::default();
+        both_pool.reload(&both_cfg);
+        assert_eq!(both_pool.canonical("gpt-5.4", None), "gpt-5.4");
+        assert_eq!(both_pool.canonical("models/gemini-3.5-flash", None), "gemini-3.5-flash");
+        assert_eq!(both_pool.canonical("claude-opus-4.6-1m", None), "claude-opus-4.6-1m");
+        assert!(matches!(
+            both_pool.pick("claude-opus-4.6-1m", &[], &both_cfg, None, None, &HashMap::new()),
+            Pick::None
+        ));
+        assert_eq!(both_pool.canonical("gpt-5.5", Some(&Only::Provider(Provider::Devin))), "gpt-5.5");
+        let devin_acct = both_pool.all().into_iter().find(|a| a.provider == Provider::Devin).unwrap();
+        assert!(devin_acct.resolve("gpt-5.5").is_none());
+        assert!(devin_acct.resolve("gpt-6.3-astra").is_none());
+
+        let mut overflow_cfg = both_cfg;
+        overflow_cfg.extra_models.insert("devin".into(), vec!["gpt-5.5".into()]);
+        let overflow_pool = Pool::default();
+        overflow_pool.reload(&overflow_cfg);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!overflow_pool.knows(Provider::Devin, "gpt-5.5"));
+        let Pick::Ok(first, first_model) =
+            overflow_pool.pick("gpt-5.5", &[], &overflow_cfg, None, None, &HashMap::new())
+        else {
+            panic!("expected Codex for gpt-5.5");
+        };
+        assert_eq!((first.provider, first_model.as_str()), (Provider::Codex, "gpt-5.5"));
+        first.cool(Some("gpt-5.5"), Utc::now() + chrono::Duration::minutes(5), "429");
+        let Pick::Ok(fallback, fallback_model) =
+            overflow_pool.pick("gpt-5.5", &[], &overflow_cfg, None, None, &HashMap::new())
+        else {
+            panic!("expected Devin overflow when Codex is cooling down");
+        };
+        assert_eq!((fallback.provider, fallback_model.as_str()), (Provider::Devin, "gpt-5.5"));
+
+        // Equivalent Devin spellings (`gpt-5-5` and `gpt-5.5`) share cooldowns and rate-limit state.
+        let until = Utc::now() + chrono::Duration::minutes(5);
+        fallback.rate_limit("gpt-5-5", until, "429");
+        assert_eq!(fallback.cooling_until("gpt-5.5"), Some(until));
+        assert!(fallback.paused_by_limit("gpt-5.5"));
+        assert!(matches!(
+            overflow_pool.pick("gpt-5.5", &[], &overflow_cfg, None, None, &HashMap::new()),
+            Pick::Cooling(_)
+        ));
+        fallback.exhaust("gpt-5-5", until, "quota");
+        assert_eq!(fallback.exhausted_until("gpt-5.5"), Some(until));
     }
 
     #[test]
@@ -4035,6 +4969,7 @@ claude-api-key:
             billing: None,
             watch: None,
             watch_account: None,
+            max_concurrent: None,
         };
         let renamed = acct(vec![a(false)]);
         assert_eq!(renamed.resolve("opus").as_deref(), Some("claude-opus-5-5"));
@@ -4042,5 +4977,289 @@ claude-api-key:
         assert!(renamed.public_models().contains(&"opus".to_string()));
         let forked = acct(vec![a(true)]);
         assert_eq!(forked.resolve("claude-opus-5-5").as_deref(), Some("claude-opus-5-5"));
+    }
+
+    #[test]
+    fn handle_auth_failure_atomically_guards_stale_tokens_holds_and_cooldowns() {
+        let make_oauth = |access: &str, refresh: &str| Account {
+            id: "oauth-1".into(),
+            provider: Provider::Codex,
+            label: "oauth".into(),
+            path: None,
+            group: None,
+            models: vec![],
+            headers: BTreeMap::new(),
+            proxy_url: None,
+            cred: Arc::new(RwLock::new(Credential::OAuth(OAuth {
+                access_token: access.into(),
+                refresh_token: refresh.into(),
+                ..Default::default()
+            }))),
+            state: Arc::new(Mutex::new(AccountState::default())),
+            refresh_lock: Arc::default(),
+            pending_oauth_save: Arc::default(),
+            device_id: String::new(),
+            session_id: String::new(),
+            discovered: RwLock::new(vec![]),
+            unoffered: RwLock::default(),
+            extra: vec![],
+            prefix: None,
+            excluded: vec![],
+            aliases: vec![],
+            priority: 0,
+            billing: None,
+            watch: None,
+            watch_account: None,
+            max_concurrent: None,
+        };
+        let until = Utc::now() + chrono::Duration::minutes(10);
+
+        // 1. Stale 401 after rotation: neither cooled nor held out.
+        let a = make_oauth("tok-new", "ref-1");
+        a.state.lock().refresh_hold = Some(RefreshHold::new("ref-1", "invalid_grant".into()));
+        a.handle_auth_failure(401, Some("tok-old"), until, "401: stale", true);
+        assert!(a.cooling_until("gpt-6-astra").is_none());
+        assert!(!a.held_out());
+
+        // 2. Current-token 401 with refresh hold and allow_refuse=true: held out, not cooled.
+        a.handle_auth_failure(401, Some("tok-new"), until, "401: revoked", true);
+        assert!(a.held_out());
+        assert!(a.cooling_until("gpt-6-astra").is_none());
+
+        // 3. Current-token 401 with refresh hold and allow_refuse=false: cooled, not held out.
+        let b = make_oauth("tok-cur", "ref-1");
+        b.state.lock().refresh_hold = Some(RefreshHold::new("ref-1", "invalid_grant".into()));
+        b.handle_auth_failure(401, Some("tok-cur"), until, "401: revoked", false);
+        assert!(!b.held_out());
+        assert!(b.cooling_until("gpt-6-astra").is_some());
+
+        // 4. Current-token 403: cooled.
+        let c = make_oauth("tok-cur", "ref-1");
+        c.handle_auth_failure(403, Some("tok-cur"), until, "403: forbidden", true);
+        assert!(c.cooling_until("gpt-6-astra").is_some());
+
+        // 5. API-key account: cooled on 401.
+        let api = make_oauth("unused", "");
+        *api.cred.write() = Credential::ApiKey { key: "k".into(), base_url: None };
+        api.handle_auth_failure(401, None, until, "401: bad key", true);
+        assert!(api.cooling_until("gpt-6-astra").is_some());
+
+        // 6. Active `account_on_hold`: concurrent errors (403, quota exhaust, rate limit,
+        //    refusal, stall, streaming errors) neither cool nor overwrite the restriction error.
+        let held = make_oauth("tok-cur", "ref-1");
+        let hold = RefreshHold::new_account_on_hold(
+            "ref-1",
+            "tok-cur",
+            "OAuth endpoint returned HTTP 400 (account_on_hold)".into(),
+        );
+        let original_err = hold.error_text();
+        {
+            let mut st = held.state.lock();
+            st.set_error(original_err.clone());
+            st.refresh_hold = Some(hold);
+        }
+        held.handle_auth_failure(403, Some("tok-cur"), until, "403: permission_error", true);
+        held.exhaust("claude-fable-5-2", until, "Fable weekly limit reached");
+        held.rate_limit("claude-opus-5-5", until, "429: limited");
+        held.cool(Some("claude-opus-5-5"), until, "500: error");
+        held.stall("claude-opus-5-5", until, "stalled");
+        held.refuse(until, "credit", 402, "credit");
+        held.state.lock().set_temporary_error("502: stream failed", until);
+        held.state.lock().set_error("500: stream failed");
+        assert!(held.is_account_on_hold());
+        assert!(held.held_out());
+        assert!(held.cooling_until("claude-opus-5-5").is_none());
+        assert!(held.cooling_until("claude-fable-5-2").is_none());
+        assert!(held.refusal().is_none());
+        assert_eq!(held.state.lock().last_error(Utc::now()), Some(original_err.as_str()));
+
+        // 7. Same-account file reload with a rotated refresh token clears the stale hold
+        //    and its error atomically, allowing subsequent errors (like an invalid proxy URL) to show.
+        let dir = std::env::temp_dir().join(format!("fusebox-reload-hold-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("claude-reload.json");
+        let write = |refresh: &str, proxy: Option<&str>| {
+            let mut body = serde_json::json!({
+                "type": "claude",
+                "email": "reload@example.com",
+                "access_token": "tok-1",
+                "refresh_token": refresh,
+                "expired": (Utc::now() + chrono::Duration::hours(2)).to_rfc3339()
+            });
+            if let Some(p) = proxy {
+                body["proxy_url"] = p.into();
+            }
+            std::fs::write(&file, body.to_string()).unwrap();
+        };
+        write("ref-1", None);
+        let cfg = Config { auth_dir: dir.to_string_lossy().into(), ..Default::default() };
+        let pool = Pool::default();
+        pool.reload(&cfg);
+        let acct = pool.all().pop().unwrap();
+        let mut hold = RefreshHold::new_account_on_hold(
+            "ref-1",
+            "tok-1",
+            "OAuth endpoint returned HTTP 400 (account_on_hold)".into(),
+        );
+        {
+            let mut st = acct.state.lock();
+            st.set_error(hold.error_text());
+            hold.error_id = st.last_error_id(Utc::now()).map(String::from);
+            st.refresh_hold = Some(hold);
+        }
+        assert!(acct.is_account_on_hold());
+        // Rotate refresh token on disk (same email/identity) with an invalid proxy_url.
+        write("ref-2", Some("not a valid proxy url"));
+        pool.reload(&cfg);
+        let reloaded = pool.all().pop().unwrap();
+        assert!(!reloaded.is_account_on_hold(), "reload must clear stale hold");
+        assert!(reloaded.state.lock().refresh_hold.is_none());
+        assert!(
+            reloaded.state.lock().last_error(Utc::now()).is_some_and(|e| !e.contains("account_on_hold")),
+            "reload must allow new config/proxy errors to be displayed: {:?}",
+            reloaded.state.lock().last_error(Utc::now())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn has_available_model_tracks_models_pauses_unoffered_and_model_scoped_quota() {
+        let dir = std::env::temp_dir().join(format!("fusebox-avail-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let until = Utc::now() + chrono::Duration::minutes(10);
+
+        // 1. Compat account with no models is never ready.
+        let pool = Pool::default();
+        pool.reload(&Config {
+            auth_dir: dir.to_string_lossy().into(),
+            openai_compatibility: vec![crate::config::CompatEntry {
+                name: "empty".into(),
+                base_url: "http://127.0.0.1:9/v1".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert!(pool.all()[0].availability() != Availability::Ready);
+
+        // 2. Two models: pausing one keeps it ready; pausing both makes it unready; unpausing one restores it.
+        pool.reload(&Config {
+            auth_dir: dir.to_string_lossy().into(),
+            openai_compatibility: vec![crate::config::CompatEntry {
+                name: "pair".into(),
+                base_url: "http://127.0.0.1:9/v1".into(),
+                models: vec![
+                    ModelAlias { name: "m-a".into(), alias: None },
+                    ModelAlias { name: "m-b".into(), alias: None },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let compat = pool.all().pop().unwrap();
+        assert!(compat.availability() == Availability::Ready);
+        compat.rate_limit("m-a", until, "429");
+        assert!(compat.availability() == Availability::Ready, "m-b is still routable");
+        compat.rate_limit("m-b", until, "429");
+        assert!(compat.availability() != Availability::Ready, "all models paused means not ready");
+        compat.state.lock().cooldowns.remove("m-a");
+        assert!(compat.availability() == Availability::Ready, "unpausing one model restores readiness");
+
+        // 3. Marking all public models unoffered (404) makes it unready until offers_again().
+        compat.not_offered("m-a", until, "404");
+        compat.not_offered("m-b", until, "404");
+        assert!(compat.availability() != Availability::Ready);
+        compat.offers_again();
+        assert!(compat.availability() == Availability::Ready);
+
+        // 4. Disabled and full-account pause ("*") make it unready.
+        compat.state.lock().disabled = true;
+        assert!(compat.availability() != Availability::Ready);
+        compat.state.lock().disabled = false;
+        compat.cool(None, until, "403");
+        assert!(compat.availability() != Availability::Ready);
+        compat.state.lock().cooldowns.clear();
+        assert!(compat.availability() == Availability::Ready);
+
+        // 5. Model-scoped quota window exhausting the only served model family makes it unready.
+        pool.reload(&Config {
+            auth_dir: dir.to_string_lossy().into(),
+            claude_api_key: vec![crate::config::KeyEntry {
+                api_key: "claude-opus-only".into(),
+                models: vec![ModelAlias { name: "claude-opus-5-5".into(), alias: None }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let claude = pool.all().pop().unwrap();
+        assert!(claude.availability() == Availability::Ready);
+        claude.state.lock().set_quota(
+            vec![crate::quota::Window {
+                name: "week".into(),
+                used: 100.0,
+                resets_at: Some(until),
+                model: Some("sonnet".into()),
+            }],
+            None,
+        );
+        assert!(claude.availability() == Availability::Ready, "sonnet window does not block opus model");
+        claude.state.lock().set_quota(
+            vec![crate::quota::Window {
+                name: "week".into(),
+                used: 100.0,
+                resets_at: Some(until),
+                model: Some("opus".into()),
+            }],
+            None,
+        );
+        assert!(claude.availability() != Availability::Ready, "exhausted opus window blocks opus-only account");
+        claude.state.lock().set_quota(
+            vec![crate::quota::Window {
+                name: "week".into(),
+                used: 50.0,
+                resets_at: Some(until),
+                model: Some("opus".into()),
+            }],
+            None,
+        );
+        assert!(claude.availability() == Availability::Ready, "clearing opus exhaustion restores availability");
+
+        // 6. Antigravity family quota cooldowns and model-family Limits respect resolved families.
+        std::fs::write(
+            dir.join("antigravity-a.json"),
+            serde_json::json!({
+                "type": "antigravity",
+                "access_token": "tok",
+                "refresh_token": "ref",
+                "project_id": "p"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        pool.reload(&Config { auth_dir: dir.to_string_lossy().into(), ..Default::default() });
+        let ag = pool.get("file:antigravity-a.json").unwrap();
+        *ag.discovered.write() = vec!["gemini-4-neon-high".into(), "gemini-4-neon-low".into()];
+        assert!(ag.availability() == Availability::Ready);
+        ag.exhaust_antigravity_family("gemini-4-neon-high", until, "quota spent");
+        assert!(ag.availability() != Availability::Ready, "family quota cooldown covers sibling gemini-4-neon-low");
+        // Adding a model in another quota family makes the account routable again.
+        ag.discovered.write().push("claude-opus-5-5-high".into());
+        assert!(ag.availability() == Availability::Ready);
+        // Exhausting that family via a scoped Limit makes the whole account unready again.
+        ag.state.lock().quota.limits.push(crate::quota::Limit {
+            id: "antigravity:3p".into(),
+            name: "Claude and GPT · week".into(),
+            scope: crate::quota::Scope::ModelFamilies(vec!["claude-".into()]),
+            used_percent: Some(100.0),
+            used: None,
+            limit: None,
+            remaining: None,
+            unit: None,
+            unlimited: None,
+            enabled: Some(true),
+            resets_at: Some(until),
+        });
+        assert!(ag.availability() != Availability::Ready);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

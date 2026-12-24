@@ -86,47 +86,130 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
             }
             let inline = g(p, "inlineData", "inline_data");
             if inline.is_object() {
-                parts.push(Part::Image(Image::Base64 {
-                    mime: g(inline, "mimeType", "mime_type").as_str().unwrap_or("image/png").to_string(),
-                    data: inline["data"].as_str().unwrap_or_default().to_string(),
-                }));
+                if p["thought"].as_bool() == Some(true) {
+                    if let Some(sig) = sig {
+                        parts.push(Part::Reasoning { text: String::new(), sig: Some(sig) });
+                    }
+                    continue;
+                }
+                let mime = g(inline, "mimeType", "mime_type")
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("image/png")
+                    .to_string();
+                let data = inline["data"].as_str().unwrap_or_default().to_string();
+                let mime_lower = mime.to_ascii_lowercase();
+                if mime_lower.starts_with("image/") {
+                    if !data.is_empty() {
+                        parts.push(Part::Image(Image::Base64 { mime, data }));
+                    }
+                } else if mime_lower.starts_with("audio/") {
+                    if !data.is_empty() {
+                        parts.push(Part::Audio(Audio::Base64 { format: Audio::format_for_mime(&mime), data }));
+                    }
+                } else if !data.is_empty() {
+                    parts.push(Part::Document(Document::Base64 {
+                        mime,
+                        data,
+                        filename: None,
+                        title: None,
+                        context: None,
+                    }));
+                }
                 continue;
             }
             let file = g(p, "fileData", "file_data");
             if let Some(uri) = g(file, "fileUri", "file_uri").as_str() {
-                parts.push(Part::Image(Image::Url(uri.to_string())));
+                let mime = g(file, "mimeType", "mime_type").as_str().filter(|s| !s.is_empty()).map(String::from);
+                if mime.as_deref().is_some_and(|m| !m.to_ascii_lowercase().starts_with("image/")) {
+                    parts.push(Part::Document(Document::Url {
+                        url: uri.to_string(),
+                        mime,
+                        title: None,
+                        context: None,
+                    }));
+                } else {
+                    parts.push(Part::Image(Image::Url(uri.to_string())));
+                }
                 continue;
             }
             let fc = g(p, "functionCall", "function_call");
             if fc.is_object() {
                 let name = fc["name"].as_str().unwrap_or_default().to_string();
-                let id = fc["id"].as_str().map(String::from).unwrap_or_else(|| {
+                let id = fc["id"].as_str().filter(|s| !s.is_empty()).map(String::from).unwrap_or_else(|| {
                     counter += 1;
                     format!("call_{name}_{counter}")
                 });
                 pending.entry(name.clone()).or_default().push_back(id.clone());
-                parts.push(Part::ToolCall { id, name, args: fc["args"].to_string(), sig });
+                let args = if fc["args"].is_object() { fc["args"].to_string() } else { "{}".into() };
+                parts.push(Part::ToolCall { id, name, args, sig });
                 continue;
             }
             let fr = g(p, "functionResponse", "function_response");
             if fr.is_object() {
                 let name = fr["name"].as_str().unwrap_or_default().to_string();
-                let id = fr["id"]
-                    .as_str()
-                    .map(String::from)
-                    .or_else(|| pending.get_mut(&name).and_then(|q| q.pop_front()))
-                    .unwrap_or_else(|| format!("call_{name}"));
+                let id = if let Some(explicit) = fr["id"].as_str().filter(|s| !s.is_empty()) {
+                    if let Some(q) = pending.get_mut(&name)
+                        && let Some(pos) = q.iter().position(|x| x == explicit)
+                    {
+                        q.remove(pos);
+                    }
+                    explicit.to_string()
+                } else {
+                    pending.get_mut(&name).and_then(|q| q.pop_front()).unwrap_or_else(|| format!("call_{name}"))
+                };
                 let resp = &fr["response"];
                 let text = match resp.get("result").or_else(|| resp.get("output")).or_else(|| resp.get("content")) {
                     Some(Value::String(s)) => s.clone(),
                     _ => resp.to_string(),
                 };
-                parts.push(Part::ToolResult {
-                    id,
-                    name: Some(name),
-                    content: vec![Part::Text(text)],
-                    is_error: resp.get("error").is_some(),
-                });
+                let mut content = vec![Part::Text(text)];
+                for mp in fr["parts"].as_array().into_iter().flatten() {
+                    let inline = g(mp, "inlineData", "inline_data");
+                    if inline.is_object() {
+                        let mime = g(inline, "mimeType", "mime_type")
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("image/png")
+                            .to_string();
+                        let data = inline["data"].as_str().unwrap_or_default().to_string();
+                        let mime_lower = mime.to_ascii_lowercase();
+                        if mime_lower.starts_with("image/") {
+                            if !data.is_empty() {
+                                content.push(Part::Image(Image::Base64 { mime, data }));
+                            }
+                        } else if mime_lower.starts_with("audio/") {
+                            if !data.is_empty() {
+                                content
+                                    .push(Part::Audio(Audio::Base64 { format: Audio::format_for_mime(&mime), data }));
+                            }
+                        } else if !data.is_empty() {
+                            content.push(Part::Document(Document::Base64 {
+                                mime,
+                                data,
+                                filename: None,
+                                title: None,
+                                context: None,
+                            }));
+                        }
+                    } else if let Some(uri) = g(g(mp, "fileData", "file_data"), "fileUri", "file_uri").as_str() {
+                        let fd = g(mp, "fileData", "file_data");
+                        let mime = g(fd, "mimeType", "mime_type").as_str().filter(|s| !s.is_empty()).map(String::from);
+                        if mime.as_deref().is_some_and(|m| !m.to_ascii_lowercase().starts_with("image/")) {
+                            content.push(Part::Document(Document::Url {
+                                url: uri.to_string(),
+                                mime,
+                                title: None,
+                                context: None,
+                            }));
+                        } else {
+                            content.push(Part::Image(Image::Url(uri.to_string())));
+                        }
+                    } else if let Some(t) = mp["text"].as_str().filter(|t| !t.is_empty()) {
+                        content.push(Part::Text(t.to_string()));
+                    }
+                }
+                parts.push(Part::ToolResult { id, name: Some(name), content, is_error: resp.get("error").is_some() });
             }
         }
         req.messages.push(Message { role, parts });
@@ -144,14 +227,25 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
     }
     let fcc = &g(v, "toolConfig", "tool_config");
     let fcc = g(fcc, "functionCallingConfig", "function_calling_config");
+    // In Gemini proto3, an omitted or genuinely empty `allowedFunctionNames: []` means
+    // unrestricted, while a non-empty array with only invalid/blank entries fails closed.
+    let raw_allowed = g(fcc, "allowedFunctionNames", "allowed_function_names").as_array();
+    let allowed_names: Option<Vec<String>> = raw_allowed
+        .filter(|a| !a.is_empty())
+        .map(|a| a.iter().filter_map(|v| v.as_str().filter(|s| !s.is_empty()).map(String::from)).collect::<Vec<_>>());
     req.tool_choice = match fcc["mode"].as_str() {
         Some("NONE") => ToolChoice::None,
-        Some("ANY") => {
-            match g(fcc, "allowedFunctionNames", "allowed_function_names").as_array().map(|a| a.as_slice()) {
-                Some([one]) => ToolChoice::Tool(one.as_str().unwrap_or_default().to_string()),
-                _ => ToolChoice::Required,
-            }
-        }
+        Some("ANY") => match allowed_names {
+            Some(names) if names.is_empty() => ToolChoice::None,
+            Some(mut names) if names.len() == 1 => ToolChoice::Tool(names.pop().unwrap()),
+            Some(names) => ToolChoice::Allowed { required: true, tools: names },
+            None => ToolChoice::Required,
+        },
+        Some("AUTO" | "VALIDATED") => match allowed_names {
+            Some(names) if names.is_empty() => ToolChoice::None,
+            Some(names) => ToolChoice::Allowed { required: false, tools: names },
+            None => ToolChoice::Auto,
+        },
         _ => ToolChoice::Auto,
     };
     Ok(req)
@@ -208,9 +302,32 @@ fn strip_schema(v: &Value) -> Value {
     }
 }
 
+fn normalize_model_name(model: &str) -> String {
+    let lower = model.trim().to_ascii_lowercase();
+    lower.strip_prefix("models/").unwrap_or(&lower).to_string()
+}
+
+pub(crate) fn is_nano_banana_3(model: &str) -> bool {
+    normalize_model_name(model) == "gemini-nano-banana-3"
+}
+
 /// Share effort and budget normalization between translated requests and native
 /// model suffixes, so `none` and `medium` cannot turn into high effort in one path.
 pub fn thinking_config(reasoning: Option<&Reasoning>, model: &str) -> Value {
+    if is_nano_banana_3(model) {
+        return match reasoning {
+            Some(r) if r.disabled => json!({ "thinkingLevel": "minimal" }),
+            Some(r) => {
+                let level = match r.effort_level().map(|e| e.to_ascii_lowercase()).as_deref() {
+                    Some("none") | Some("minimal") | Some("low") => "minimal",
+                    Some("medium") => "medium",
+                    _ => "high",
+                };
+                json!({ "includeThoughts": true, "thinkingLevel": level })
+            }
+            None => json!({ "includeThoughts": true }),
+        };
+    }
     let uses_levels = model.starts_with("gemini-3") || model.starts_with("gemini-4");
     // Only Neon and Hydrogen go above `high` (Antigravity calls it "Extra").
     let has_xhigh = model.starts_with("gemini-4-neon") || model.starts_with("gemini-4-hydrogen");
@@ -256,7 +373,8 @@ pub fn drop_empty_system_parts(body: &mut Value) {
 }
 
 fn image_model(model: &str) -> bool {
-    model.contains("-image") || model.starts_with("gemini-nano-banana-")
+    let m = normalize_model_name(model);
+    m.contains("-image") || m.starts_with("gemini-nano-banana-")
 }
 
 pub fn apply_native_reasoning(body: &mut Value, reasoning: &Reasoning, model: &str) {
@@ -277,31 +395,96 @@ pub fn apply_native_reasoning(body: &mut Value, reasoning: &Reasoning, model: &s
     }
     let config = config.as_object_mut().unwrap();
     config.remove("thinking_config");
-    if image_model(model) {
+    if image_model(model) && !is_nano_banana_3(model) {
         config.remove("thinkingConfig");
     } else {
         config.insert("thinkingConfig".into(), thinking);
     }
 }
 
+/// Multimodal `functionResponse.parts` is supported on Gemini 3+ and Gemini 4+ models;
+/// older Gemini 2.x and Antigravity third-party models (Claude/Fable) fall back to text placeholders.
+fn supports_multimodal_function_response(model: &str) -> bool {
+    let m = model.to_ascii_lowercase();
+    m.contains("gemini-3") || m.contains("gemini-4")
+}
+
+/// Reorders `functionResponse` parts in a user turn to match the preceding model
+/// turn's parallel `functionCall` order by IR tool ID, keeping non-response parts
+/// in place and retaining any unmatched responses in their original relative order.
+fn align_function_responses(parts: &mut [Value], response_slots: &[(usize, &str)], pending_call_ids: &[&str]) {
+    let n = response_slots.len();
+    let mut used = vec![false; n];
+    let mut order = Vec::with_capacity(n);
+    for call_id in pending_call_ids {
+        if let Some(pos) = (0..n).find(|&i| !used[i] && response_slots[i].1 == *call_id) {
+            used[pos] = true;
+            order.push(pos);
+        }
+    }
+    for (i, was_used) in used.iter().enumerate() {
+        if !was_used {
+            order.push(i);
+        }
+    }
+    if order.iter().enumerate().all(|(i, &src)| i == src) {
+        return;
+    }
+    let mut originals: Vec<Option<Value>> =
+        response_slots.iter().map(|&(slot, _)| Some(std::mem::take(&mut parts[slot]))).collect();
+    for (dst, &src) in order.iter().enumerate() {
+        parts[response_slots[dst].0] = originals[src].take().expect("each response slot used once");
+    }
+}
+
 pub fn build_request(req: &Request, model: &str) -> Value {
     let mut names: HashMap<String, String> = HashMap::new();
+    let multimodal_fr = supports_multimodal_function_response(model);
     let mut contents = Vec::new();
-    for m in super::alternating_messages(&req.messages).iter() {
+    let alternating = super::alternating_messages(&req.messages);
+    let mut pending_call_ids: Vec<&str> = Vec::new();
+    for m in alternating.iter() {
         let mut parts = Vec::new();
+        let mut call_ids: Vec<&str> = Vec::new();
+        let mut response_slots: Vec<(usize, &str)> = Vec::new();
         for p in &m.parts {
             match p {
-                Part::Text(t) if !t.is_empty() => parts.push(json!({ "text": t })),
-                Part::Image(Image::Base64 { mime, data }) => {
+                Part::Text(t) | Part::Commentary(t) if !t.is_empty() => parts.push(json!({ "text": t })),
+                Part::Image(Image::Base64 { mime, data }) if !data.is_empty() => {
                     parts.push(json!({ "inlineData": { "mimeType": mime, "data": data } }))
                 }
                 Part::Image(Image::Url(u)) => {
                     parts.push(json!({ "fileData": { "mimeType": "image/*", "fileUri": u } }))
                 }
+                Part::Audio(Audio::Base64 { format, data }) if !data.is_empty() => parts.push(json!({
+                    "inlineData": { "mimeType": Audio::mime_for_format(format), "data": data }
+                })),
+                Part::Audio(Audio::Url(u)) => {
+                    parts.push(json!({ "fileData": { "mimeType": "audio/*", "fileUri": u } }))
+                }
+                Part::Document(doc) => match doc {
+                    Document::Base64 { mime, data, .. }
+                        if !data.is_empty()
+                            && (mime.eq_ignore_ascii_case("application/pdf")
+                                || mime.eq_ignore_ascii_case("text/plain")) =>
+                    {
+                        parts.push(json!({ "inlineData": { "mimeType": mime, "data": data } }))
+                    }
+                    Document::Base64 { .. } => {
+                        parts.push(json!({ "text": format!("[document: {}]", doc.safe_label()) }))
+                    }
+                    Document::Url { url, mime, .. } => parts.push(json!({
+                        "fileData": {
+                            "mimeType": mime.as_deref().unwrap_or("application/pdf"),
+                            "fileUri": url
+                        }
+                    })),
+                },
                 Part::Reasoning { text, sig: Some(Sig::Gemini(s)) } if m.role == Role::Assistant => {
                     parts.push(json!({ "text": text, "thought": true, "thoughtSignature": s }))
                 }
                 Part::ToolCall { id, name, args, sig } => {
+                    call_ids.push(id.as_str());
                     names.insert(id.clone(), name.clone());
                     let s = match sig {
                         Some(Sig::Gemini(s)) => s.as_str(),
@@ -313,19 +496,69 @@ pub fn build_request(req: &Request, model: &str) -> Value {
                 }
                 Part::ToolResult { id, name, content, is_error } => {
                     let name = name.clone().or_else(|| names.get(id).cloned()).unwrap_or_else(|| id.clone());
-                    let text = parts_text(content);
+                    let mut text = parts_text(content);
+                    let mut media_parts: Vec<Value> = Vec::new();
+                    for c in content {
+                        match c {
+                            Part::Image(Image::Base64 { mime, data }) if multimodal_fr && !data.is_empty() => {
+                                media_parts.push(json!({ "inlineData": { "mimeType": mime, "data": data } }));
+                            }
+                            Part::Audio(Audio::Base64 { format, data }) if multimodal_fr && !data.is_empty() => {
+                                media_parts.push(json!({
+                                    "inlineData": { "mimeType": Audio::mime_for_format(format), "data": data }
+                                }));
+                            }
+                            Part::Document(doc @ Document::Base64 { mime, data, .. })
+                                if multimodal_fr
+                                    && !data.is_empty()
+                                    && (mime.eq_ignore_ascii_case("application/pdf")
+                                        || mime.eq_ignore_ascii_case("text/plain")) =>
+                            {
+                                media_parts.push(json!({
+                                    "inlineData": {
+                                        "mimeType": mime,
+                                        "data": data,
+                                        "displayName": doc.default_filename()
+                                    }
+                                }));
+                            }
+                            Part::Document(doc) => {
+                                if !text.is_empty() {
+                                    text.push('\n');
+                                }
+                                if let Some(plain) = doc.decode_plain_text() {
+                                    text.push_str(&plain);
+                                } else {
+                                    text.push_str(&format!("[document: {}]", doc.safe_label()));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     let key = if *is_error { "error" } else { "result" };
                     let response = super::object([(key, text.into())]);
-                    parts.push(super::object([(
-                        "functionResponse",
-                        super::object([("name", name.into()), ("response", response)]),
-                    )]));
+                    let mut fr = Map::with_capacity(3);
+                    fr.insert("name".into(), name.into());
+                    fr.insert("response".into(), response);
+                    if !media_parts.is_empty() {
+                        fr.insert("parts".into(), Value::Array(media_parts));
+                    }
+                    response_slots.push((parts.len(), id.as_str()));
+                    parts.push(super::object([("functionResponse", Value::Object(fr))]));
                 }
                 _ => {}
             }
         }
         if parts.is_empty() {
             continue;
+        }
+        if m.role == Role::Assistant {
+            pending_call_ids = if call_ids.len() > 1 && response_slots.is_empty() { call_ids } else { Vec::new() };
+        } else {
+            if response_slots.len() > 1 && !pending_call_ids.is_empty() {
+                align_function_responses(&mut parts, &response_slots, &pending_call_ids);
+            }
+            pending_call_ids.clear();
         }
         let role = if m.role == Role::Assistant { "model" } else { "user" };
         contents.push(super::object([("role", role.into()), ("parts", Value::Array(parts))]));
@@ -337,18 +570,35 @@ pub fn build_request(req: &Request, model: &str) -> Value {
         o.insert("systemInstruction".into(), json!({ "parts": [{ "text": req.system.join("\n\n") }] }));
     }
     if !req.tools.is_empty() {
-        let decls: Vec<Value> = req
-            .tools
-            .iter()
-            .map(|t| json!({ "name": t.name, "description": t.description, "parametersJsonSchema": strip_schema(&t.parameters) }))
-            .collect();
-        let declarations = super::object([("functionDeclarations", Value::Array(decls))]);
-        o.insert("tools".into(), Value::Array(vec![declarations]));
+        let permitted = match &req.tool_choice {
+            ToolChoice::Allowed { .. } => req.permitted_tools(),
+            _ => req.tools.iter().collect(),
+        };
+        if !permitted.is_empty() {
+            let decls: Vec<Value> = permitted
+                .iter()
+                .map(|t| json!({ "name": t.name, "description": t.description, "parametersJsonSchema": strip_schema(&t.parameters) }))
+                .collect();
+            let declarations = super::object([("functionDeclarations", Value::Array(decls))]);
+            o.insert("tools".into(), Value::Array(vec![declarations]));
+        }
         let cfg = match &req.tool_choice {
             ToolChoice::Auto => json!({ "mode": "AUTO" }),
             ToolChoice::None => json!({ "mode": "NONE" }),
             ToolChoice::Required => json!({ "mode": "ANY" }),
             ToolChoice::Tool(n) => json!({ "mode": "ANY", "allowedFunctionNames": [n] }),
+            ToolChoice::Allowed { required, .. } => {
+                if permitted.is_empty() {
+                    json!({ "mode": "NONE" })
+                } else if *required {
+                    let names: Vec<&str> = permitted.iter().map(|t| t.name.as_str()).collect();
+                    json!({ "mode": "ANY", "allowedFunctionNames": names })
+                } else {
+                    // Gemini rejects allowedFunctionNames on AUTO; filtering functionDeclarations
+                    // enforces the exact allowlist.
+                    json!({ "mode": "AUTO" })
+                }
+            }
         };
         o.insert("toolConfig".into(), json!({ "functionCallingConfig": cfg }));
     }
@@ -357,18 +607,23 @@ pub fn build_request(req: &Request, model: &str) -> Value {
     if let Some(m) = req.max_tokens {
         gc.insert("maxOutputTokens".into(), m.into());
     }
-    if let Some(t) = req.temperature {
-        gc.insert("temperature".into(), t.into());
-    }
-    if let Some(t) = req.top_p {
-        gc.insert("topP".into(), t.into());
+    if !is_nano_banana_3(model) {
+        if let Some(t) = req.temperature {
+            gc.insert("temperature".into(), t.into());
+        }
+        if let Some(t) = req.top_p {
+            gc.insert("topP".into(), t.into());
+        }
     }
     if !req.stop.is_empty() {
         gc.insert("stopSequences".into(), req.stop.clone().into());
     }
     if image_model(model) {
-        // Image models answer with pictures and don't take thinking settings.
+        // Image models answer with pictures; Nano Banana 3 also accepts thinking levels when requested.
         gc.insert("responseModalities".into(), json!(["TEXT", "IMAGE"]));
+        if is_nano_banana_3(model) && req.reasoning.is_some() {
+            gc.insert("thinkingConfig".into(), thinking_config(req.reasoning.as_ref(), model));
+        }
     } else {
         gc.insert("thinkingConfig".into(), thinking_config(req.reasoning.as_ref(), model));
     }
@@ -423,7 +678,7 @@ impl Parser {
     fn chunk(&mut self, v: &Value, out: &mut Vec<Event>) {
         if let Some(e) = v.get("error") {
             out.push(Event::Error {
-                status: e["code"].as_u64().unwrap_or(500) as u16,
+                status: super::error_http_status(v).unwrap_or(500),
                 message: e["message"].as_str().unwrap_or("upstream error").to_string(),
             });
             return;
@@ -437,22 +692,38 @@ impl Parser {
         }
         let cand = &v["candidates"][0];
         for p in cand["content"]["parts"].as_array().into_iter().flatten() {
-            let sig = p["thoughtSignature"].as_str().filter(|s| !s.is_empty()).map(|s| Sig::Gemini(s.to_string()));
+            let sig = g(p, "thoughtSignature", "thought_signature")
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(|s| Sig::Gemini(s.to_string()));
             if let Some(fc) = p.get("functionCall") {
                 let key = self.tools;
                 self.tools += 1;
                 out.push(Event::ToolStart {
                     key,
-                    id: fc["id"].as_str().map(String::from).unwrap_or_else(|| new_id("call_")),
+                    id: fc["id"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .unwrap_or_else(|| new_id("call_")),
                     name: fc["name"].as_str().unwrap_or_default().to_string(),
                 });
-                out.push(Event::ToolArgs { key, delta: fc["args"].to_string() });
+                let args = if fc["args"].is_object() { fc["args"].to_string() } else { "{}".into() };
+                out.push(Event::ToolArgs { key, delta: args });
                 if let Some(s) = sig {
                     out.push(Event::ToolSig { key, sig: s });
                 }
             } else if let Some(img) = p.get("inlineData").or_else(|| p.get("inline_data")) {
-                if let Some(data) = img["data"].as_str() {
-                    let mime = g(img, "mimeType", "mime_type").as_str().unwrap_or("image/png").to_string();
+                if p["thought"].as_bool() == Some(true) {
+                    if let Some(s) = sig {
+                        out.push(Event::ReasoningSig(s));
+                    }
+                } else if let Some(data) = img["data"].as_str().filter(|d| !d.is_empty()) {
+                    let mime = g(img, "mimeType", "mime_type")
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("image/png")
+                        .to_string();
                     out.push(Event::Image { mime, data: data.to_string() });
                 }
             } else if let Some(t) = p["text"].as_str() {
@@ -471,7 +742,11 @@ impl Parser {
         if let Some(u) = usage_of(&v["usageMetadata"]) {
             out.push(Event::Usage(u));
         }
-        if let Some(f) = cand["finishReason"].as_str() {
+        if let Some(f) = g(cand, "finishReason", "finish_reason")
+            .as_str()
+            .map(str::trim)
+            .filter(|f| !f.is_empty() && !f.eq_ignore_ascii_case("FINISH_REASON_UNSPECIFIED"))
+        {
             out.push(Event::Finish(finish_of(f)));
         } else if g(g(v, "promptFeedback", "prompt_feedback"), "blockReason", "block_reason")
             .as_str()
@@ -486,7 +761,10 @@ impl Parser {
 impl StreamParser for Parser {
     fn feed_event(&mut self, _name: Option<&str>, _data: &str, v: Option<&Value>, out: &mut Vec<Event>) {
         if let Some(v) = v {
-            self.chunk(unwrapped_chunk(v), out);
+            match v {
+                Value::Array(chunks) => chunks.iter().for_each(|c| self.chunk(unwrapped_chunk(c), out)),
+                _ => self.chunk(unwrapped_chunk(v), out),
+            }
         }
     }
 }
@@ -518,6 +796,10 @@ pub struct Renderer {
     usage: Usage,
     finish: Option<Finish>,
     errored: bool,
+    in_text_run: bool,
+    text_trailing_newlines: u8,
+    pending_text_sep: bool,
+    last_text_commentary: Option<bool>,
 }
 
 impl Renderer {
@@ -529,7 +811,38 @@ impl Renderer {
             usage: Usage::default(),
             finish: None,
             errored: false,
+            in_text_run: false,
+            text_trailing_newlines: 0,
+            pending_text_sep: false,
+            last_text_commentary: None,
         }
+    }
+
+    fn reset_text_run(&mut self) {
+        self.in_text_run = false;
+        self.text_trailing_newlines = 0;
+        self.pending_text_sep = false;
+        self.last_text_commentary = None;
+    }
+
+    fn push_text(&mut self, t: &str, commentary: bool, out: &mut Vec<Frame>) {
+        if !t.is_empty()
+            && self.in_text_run
+            && (self.pending_text_sep || self.last_text_commentary.is_some_and(|was| was != commentary))
+        {
+            let sep = super::blank_line_separator(self.text_trailing_newlines, t);
+            if !sep.is_empty() {
+                self.text_trailing_newlines = super::update_trailing_newlines(self.text_trailing_newlines, sep);
+                out.push(self.chunk(vec![json!({ "text": sep })]));
+            }
+        }
+        if !t.is_empty() {
+            self.in_text_run = true;
+            self.pending_text_sep = false;
+            self.last_text_commentary = Some(commentary);
+            self.text_trailing_newlines = super::update_trailing_newlines(self.text_trailing_newlines, t);
+        }
+        out.push(self.chunk(vec![json!({ "text": t })]));
     }
 
     fn chunk(&self, parts: Vec<Value>) -> Frame {
@@ -593,6 +906,12 @@ impl StreamRenderer for Renderer {
             Event::Usage(u) => return self.usage.merge(u),
             Event::Finish(f) => return self.finish = Some(*f),
             Event::ReasoningStart => return,
+            Event::MessageBreak => {
+                if self.in_text_run {
+                    self.pending_text_sep = true;
+                }
+                return;
+            }
             Event::Error { status, message } => {
                 self.tool = None;
                 self.errored = true;
@@ -603,16 +922,23 @@ impl StreamRenderer for Renderer {
         }
         self.flush_tool(out);
         match ev {
-            Event::Text(t) => out.push(self.chunk(vec![json!({ "text": t })])),
-            Event::Reasoning(t) => out.push(self.chunk(vec![json!({ "text": t, "thought": true })])),
+            Event::Text(t) => self.push_text(t, false, out),
+            Event::Commentary(t) => self.push_text(t, true, out),
+            Event::Reasoning(t) => {
+                self.reset_text_run();
+                out.push(self.chunk(vec![json!({ "text": t, "thought": true })]));
+            }
             Event::Image { mime, data } => {
-                out.push(self.chunk(vec![json!({ "inlineData": { "mimeType": mime, "data": data } })]))
+                self.reset_text_run();
+                out.push(self.chunk(vec![json!({ "inlineData": { "mimeType": mime, "data": data } })]));
             }
             Event::ReasoningSig(Sig::Gemini(s)) => {
-                out.push(self.chunk(vec![json!({ "text": "", "thought": true, "thoughtSignature": s })]))
+                self.reset_text_run();
+                out.push(self.chunk(vec![json!({ "text": "", "thought": true, "thoughtSignature": s })]));
             }
             Event::ToolStart { key, id, name } => {
-                self.tool = Some((*key, id.clone(), name.clone(), String::new(), None))
+                self.reset_text_run();
+                self.tool = Some((*key, id.clone(), name.clone(), String::new(), None));
             }
             _ => {}
         }
@@ -638,10 +964,21 @@ impl StreamRenderer for Renderer {
 }
 
 pub fn render_full(agg: &Aggregate, model: &str) -> Value {
-    let mut parts = Vec::new();
+    let mut parts: Vec<Value> = Vec::new();
     for p in &agg.parts {
         match p {
-            Part::Text(t) => parts.push(json!({ "text": t })),
+            Part::Text(t) | Part::Commentary(t) => {
+                if let Some(last) = parts.last_mut()
+                    && last.get("thought").is_none()
+                    && let Some(prev) = last.get("text").and_then(Value::as_str)
+                {
+                    let mut joined = prev.to_string();
+                    super::push_separated(&mut joined, t);
+                    last["text"] = joined.into();
+                } else {
+                    parts.push(json!({ "text": t }));
+                }
+            }
             Part::Image(Image::Base64 { mime, data }) => {
                 parts.push(json!({ "inlineData": { "mimeType": mime, "data": data } }))
             }
@@ -729,6 +1066,7 @@ mod tests {
                     cache_key: None,
                     provider_session: None,
                     cache_defaults: false,
+                    siwc: None,
                 };
                 let out = crate::upstream::prepare(&target, body.clone()).body;
                 if acct.provider == Provider::Antigravity { out["request"].clone() } else { out }
@@ -804,5 +1142,84 @@ mod tests {
             panic!("no schema")
         };
         assert_eq!(schema["properties"]["n"]["maxLength"], "4");
+    }
+
+    #[test]
+    fn nano_banana_3_supports_thinking_levels_and_skips_thought_draft_images() {
+        for model in ["gemini-nano-banana-3", "GEMINI-NANO-BANANA-3", "models/gemini-nano-banana-3"] {
+            let bare =
+                build_request(&Request { temperature: Some(0.7), top_p: Some(0.9), ..Default::default() }, model);
+            assert_eq!(bare["generationConfig"]["responseModalities"], json!(["TEXT", "IMAGE"]), "{model}");
+            assert!(bare["generationConfig"].get("thinkingConfig").is_none(), "{model}");
+            assert!(bare["generationConfig"].get("temperature").is_none(), "{model}");
+            assert!(bare["generationConfig"].get("topP").is_none(), "{model}");
+        }
+        let mut nb21 = json!({ "generationConfig": { "thinkingConfig": { "thinkingLevel": "high" } } });
+        apply_native_reasoning(&mut nb21, &Reasoning::default(), "GEMINI-NANO-BANANA-2.1");
+        assert!(nb21["generationConfig"].get("thinkingConfig").is_none());
+
+        for (reasoning, expected) in [
+            (Reasoning { disabled: true, ..Default::default() }, "minimal"),
+            (Reasoning { effort: Some("low".into()), ..Default::default() }, "minimal"),
+            (Reasoning { effort: Some("medium".into()), ..Default::default() }, "medium"),
+            (Reasoning { effort: Some("high".into()), ..Default::default() }, "high"),
+            (Reasoning { effort: Some("xhigh".into()), ..Default::default() }, "high"),
+        ] {
+            let body = build_request(
+                &Request { reasoning: Some(reasoning.clone()), ..Default::default() },
+                "gemini-nano-banana-3",
+            );
+            assert_eq!(body["generationConfig"]["thinkingConfig"]["thinkingLevel"], expected);
+            let mut native = json!({ "generationConfig": {} });
+            apply_native_reasoning(&mut native, &reasoning, "gemini-nano-banana-3");
+            assert_eq!(native["generationConfig"]["thinkingConfig"]["thinkingLevel"], expected);
+        }
+
+        // Draft thought images must be skipped (supporting both camelCase and snake_case signatures)
+        // while final images are emitted.
+        let mut parser = Parser::default();
+        let mut out = Vec::new();
+        let chunk = json!({
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        { "thought": true, "thought_signature": "sig-draft", "inline_data": { "mime_type": "image/png", "data": "RFJBRlQ=" } },
+                        { "inlineData": { "mimeType": "image/png", "data": "RklOQUw=" } }
+                    ]
+                },
+                "finishReason": "STOP"
+            }]
+        });
+        parser.feed_event(None, "", Some(&chunk), &mut out);
+        assert!(out.iter().any(|e| matches!(e, Event::ReasoningSig(Sig::Gemini(s)) if s == "sig-draft")));
+        let images: Vec<&str> = out
+            .iter()
+            .filter_map(|e| match e {
+                Event::Image { data, .. } => Some(data.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(images, ["RklOQUw="]);
+
+        // Replaying Gemini history with a draft thought image omits the draft image from IR parts.
+        let replayed = parse_request(&json!({
+            "contents": [{
+                "role": "model",
+                "parts": [
+                    { "thought": true, "thoughtSignature": "sig-hist", "inlineData": { "mimeType": "image/png", "data": "RFJBRlQ=" } },
+                    { "inlineData": { "mimeType": "image/png", "data": "RklOQUw=" } }
+                ]
+            }]
+        }))
+        .unwrap();
+        assert_eq!(replayed.messages[0].parts.len(), 2);
+        assert!(matches!(
+            &replayed.messages[0].parts[0],
+            Part::Reasoning { text, sig: Some(Sig::Gemini(s)) } if text.is_empty() && s == "sig-hist"
+        ));
+        assert!(
+            matches!(&replayed.messages[0].parts[1], Part::Image(Image::Base64 { data, .. }) if data == "RklOQUw=")
+        );
     }
 }
