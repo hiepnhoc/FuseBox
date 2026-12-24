@@ -83,6 +83,26 @@ the Models page asks Claude, Codex, Antigravity and Kiro accounts for their list
 also do so by themselves every 6 hours. Tools that cache the list (Cline, Roo, OpenCode,
 Continue) need their own refresh button pressed afterwards.
 
+Each tool asks for the list its own way, and HiBox answers each:
+
+| Tool | Asks | Gets |
+|---|---|---|
+| OpenAI SDKs, Cursor, Continue, Cline and Roo Code as "OpenAI compatible" | `GET /v1/models` | ids, context and output size |
+| Claude Code, with `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1` | `GET /v1/models?limit=1000` | the same list; Claude Code keeps only ids with `claude` or `anthropic` in them |
+| Codex | `GET /v1/models?client_version=…` | Codex's own catalog |
+| Gemini CLI | `GET /v1beta/models` | Gemini's format |
+| Cline, Roo Code, Kilo Code, OpenCode's LiteLLM plugin, set up as **LiteLLM** | `GET /v1/model/info` | each model with context size, output size, price per token, images and tools yes or no |
+| Any of them, to check one id | `GET /v1/models/<id>` | that model, or `404` with `model_not_found` |
+
+For the LiteLLM setup give the tool `<host>/v1` as base URL and a client key. HiBox takes the
+paths these tools build from it (`/v1/model/info`, `/model/info`, `/v1/v1/model/info`) and the
+`x-litellm-api-key` header Cline sends. Prices are the list prices the Usage page counts with; a
+model without a known price has none, and a model group has none. A key with a `models` list
+sees only the models it may use, on every one of these.
+
+**Add all** in the model picker (Add an API key, and a key's page under Accounts) takes every
+model the server listed, or every one the filter shows; **Remove all** takes them out again.
+
 One name for several models, each taking over when the one before it is out:
 
 ```yaml

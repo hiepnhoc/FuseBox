@@ -117,7 +117,7 @@ impl std::fmt::Display for Every {
 
 impl Every {
     /// Its length in hours, to tell the longest of a client's limits.
-    fn hours(self) -> u32 {
+    pub fn hours(self) -> u32 {
         match self {
             Self::Hours(n) => n,
             Self::Day => 24,
@@ -519,6 +519,20 @@ fn spent(cap: &Cap, reading: &Reading, clock: &Clock) -> Denied {
     }
 }
 
+/// What Claude Code needs on a 429 to take it for a spent usage limit and not a server
+/// fault: it then says "You've hit your session limit · resets 3pm", stops trying, and
+/// tells the reset to whatever drives it. It knows two names for a limit; the short one
+/// stands here for a limit that is whole again within a day, the weekly one for the
+/// rest. The reset time is the true one either way.
+pub fn claude_rejected(resets_at: DateTime<Utc>) -> [(&'static str, String); 3] {
+    let claim = if resets_at - Utc::now() <= chrono::Duration::hours(24) { "five_hour" } else { "seven_day" };
+    [
+        ("anthropic-ratelimit-unified-status", "rejected".into()),
+        ("anthropic-ratelimit-unified-representative-claim", claim.into()),
+        ("anthropic-ratelimit-unified-reset", resets_at.timestamp().to_string()),
+    ]
+}
+
 /// A request running under a client's `max-parallel`; dropping it frees the place.
 pub struct Slot {
     counts: Arc<Mutex<HashMap<String, u32>>>,
@@ -664,6 +678,41 @@ impl Clients {
                 }
             })
             .collect()
+    }
+
+    /// The limits a client's answers tell it about in their headers: those for every
+    /// model, and only while their use is known.
+    pub fn headline(&self, client: &NamedClient) -> Vec<Window> {
+        let windows: Vec<Window> = self.windows(client).into_iter().filter(|w| w.models.is_empty()).collect();
+        if windows.is_empty() || self.windows_state() != AccountingState::Ready {
+            return Vec::new();
+        }
+        windows
+    }
+
+    /// A client's limits as one line of text, for a status line:
+    /// `$1.31/$2.00 5h 65% resets 12-25 15:30 · 12000/5000000 tokens day 0%`.
+    pub fn windows_line(&self, client: &NamedClient) -> String {
+        let clock = self.clock();
+        let parts: Vec<String> = self
+            .windows(client)
+            .iter()
+            .map(|w| {
+                let amount = match w.unit {
+                    Unit::Usd => format!("${:.2}/${:.2}", w.used, w.limit),
+                    Unit::Tokens => format!("{}/{} tokens", w.used as u64, w.limit as u64),
+                    Unit::Requests => format!("{}/{} requests", w.used as u64, w.limit as u64),
+                };
+                let on = if w.models.is_empty() { String::new() } else { format!(" {}", w.models.join(",")) };
+                let resets = w
+                    .resets_at
+                    .and_then(|at| clock.wall(at.timestamp_millis()))
+                    .map(|wall| format!(" resets {}", wall.format("%m-%d %H:%M")))
+                    .unwrap_or_default();
+                format!("{amount} {}{on} {}%{resets}", w.every, w.percent)
+            })
+            .collect();
+        parts.join(" \u{b7} ")
     }
 
     /// Takes a place under the client's `max-parallel`, or refuses when all are taken.

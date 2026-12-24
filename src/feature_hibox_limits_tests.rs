@@ -77,3 +77,127 @@ async fn a_limits_list_counts_answered_requests_and_refuses_the_one_over() {
     assert_eq!(ask(&s, "fbx_paced", "gpt-6-astra", &[]).await.0, 200);
     assert_eq!(ask(&s, "fbx_paced", "gpt-6-astra", &[]).await.0, 429);
 }
+
+/// One request on a path, with the key in the header the path's clients use.
+async fn send(s: &Setup, method: &str, path: &str, key: (&str, &str), body: Option<Value>) -> (u16, reqwest::header::HeaderMap, Value) {
+    let http = reqwest::Client::new();
+    let url = format!("{}{path}", s.proxy.url);
+    let mut rb = if method == "GET" { http.get(url) } else { http.post(url) };
+    if !key.1.is_empty() {
+        rb = rb.header(key.0, key.1);
+    }
+    if let Some(body) = body {
+        rb = rb.json(&body);
+    }
+    let resp = rb.send().await.unwrap();
+    let (status, headers) = (resp.status().as_u16(), resp.headers().clone());
+    let text = resp.text().await.unwrap();
+    (status, headers, serde_json::from_str(&text).unwrap_or(Value::String(text)))
+}
+
+#[tokio::test]
+async fn tools_find_the_models_and_a_key_reads_what_it_has_left() {
+    let s = setup(|cfg, _| {
+        cfg.usage.database = Some(format!("{}/usage.sqlite3", cfg.auth_dir));
+        cfg.named_clients = vec![
+            named("paced", Some(vec![line(None, Some(2), "5h", &[]), line(Some(50.0), None, "week", &[])])),
+            NamedClient { models: vec!["gpt-6-astra".into()], ..named("narrow", None) },
+        ];
+    })
+    .await;
+    crate::policy::refresh(&s.app).await;
+    let header = |headers: &reqwest::header::HeaderMap, name: &str| {
+        headers.get(name).and_then(|v| v.to_str().ok()).map(String::from)
+    };
+    let bearer = |key: &str| format!("Bearer {key}");
+
+    // LiteLLM's model list, on each path a tool asks and with the header Cline sends.
+    for path in ["/v1/model/info", "/model/info", "/v1/v1/model/info"] {
+        let (status, _, info) = send(&s, "GET", path, ("x-litellm-api-key", "fbx_paced"), None).await;
+        assert_eq!(status, 200, "{path}: {info}");
+        let data = info["data"].as_array().unwrap();
+        assert!(data.len() > 1, "{path}: {info}");
+        for entry in data {
+            // Roo Code drops an entry without any of the three.
+            let name = entry["model_name"].as_str().unwrap();
+            assert!(!name.is_empty() && entry["litellm_params"]["model"] == name && entry["model_info"].is_object());
+        }
+        let astra = &data.iter().find(|m| m["model_name"] == "gpt-6-astra").unwrap()["model_info"];
+        assert_eq!(astra["mode"], "chat");
+        let (input, output) = (astra["input_cost_per_token"].as_f64().unwrap(), astra["output_cost_per_token"].as_f64().unwrap());
+        assert!(input > 0.0 && input < 0.001 && output > input, "{path}: {astra}");
+    }
+    // A key sees the models it may use, nothing more.
+    let (_, _, info) = send(&s, "GET", "/v1/model/info", ("authorization", &bearer("fbx_narrow")), None).await;
+    assert_eq!(info["data"].as_array().unwrap().len(), 1, "{info}");
+    assert_eq!(send(&s, "GET", "/v1/model/info", ("authorization", ""), None).await.0, 401);
+
+    // One model by its id.
+    let narrow = ("authorization", bearer("fbx_narrow"));
+    let narrow = (narrow.0, narrow.1.as_str());
+    let (status, _, model) = send(&s, "GET", "/v1/models/gpt-6-astra", narrow, None).await;
+    assert_eq!((status, model["id"].as_str(), model["type"].as_str()), (200, Some("gpt-6-astra"), Some("model")));
+    let (_, _, all) = send(&s, "GET", "/v1/models", ("authorization", &bearer("fbx_paced")), None).await;
+    let other = all["data"].as_array().unwrap().iter().filter_map(|m| m["id"].as_str()).find(|id| *id != "gpt-6-astra");
+    for id in ["no-such-model", other.unwrap()] {
+        let (status, _, body) = send(&s, "GET", &format!("/v1/models/{id}"), narrow, None).await;
+        assert_eq!((status, body["error"]["code"].as_str()), (404, Some("model_not_found")), "{id}: {body}");
+    }
+
+    // An answer tells what is left of the key's limits, in OpenAI's headers.
+    let paced = ("authorization", bearer("fbx_paced"));
+    let paced = (paced.0, paced.1.as_str());
+    let chat = json!({"model": "gpt-6-astra", "messages": [{"role": "user", "content": "hello"}]});
+    let (status, headers, body) = send(&s, "POST", "/v1/chat/completions", paced, Some(chat)).await;
+    assert_eq!(status, 200, "{body}");
+    let quota = header(&headers, "x-hibox-quota").unwrap();
+    assert!(quota.starts_with("requests;w=5h;limit=2;used=1;reset=") && quota.contains(", usd;w=week;limit=50.00;used=0.00"), "{quota}");
+    assert_eq!(header(&headers, "x-ratelimit-limit-requests").as_deref(), Some("2"));
+    assert_eq!(header(&headers, "x-ratelimit-remaining-requests").as_deref(), Some("1"));
+    assert!(header(&headers, "x-ratelimit-reset-requests").unwrap().ends_with('s'));
+    assert!(header(&headers, "anthropic-ratelimit-unified-status").is_none());
+    // A key without limits gets none of them.
+    let (_, headers, _) = send(&s, "GET", "/v1/models", narrow, None).await;
+    assert!(header(&headers, "x-hibox-quota").is_none());
+
+    // The same over Anthropic's API, and as Claude Code reads its session and weekly limits.
+    let message = json!({"model": "gpt-6-astra", "max_tokens": 64, "messages": [{"role": "user", "content": "hello"}]});
+    let claude = ("x-api-key", "fbx_paced");
+    let (status, headers, body) = send(&s, "POST", "/v1/messages", claude, Some(message.clone())).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(header(&headers, "anthropic-ratelimit-requests-limit").as_deref(), Some("2"));
+    assert_eq!(header(&headers, "anthropic-ratelimit-requests-remaining").as_deref(), Some("0"));
+    assert_eq!(header(&headers, "anthropic-ratelimit-unified-5h-utilization").as_deref(), Some("1.0000"));
+    assert_eq!(header(&headers, "anthropic-ratelimit-unified-5h-status").as_deref(), Some("allowed_warning"));
+    assert_eq!(header(&headers, "anthropic-ratelimit-unified-7d-status").as_deref(), Some("allowed"));
+    assert_eq!(header(&headers, "anthropic-ratelimit-unified-status").as_deref(), Some("allowed_warning"));
+    assert_eq!(header(&headers, "anthropic-ratelimit-unified-representative-claim").as_deref(), Some("five_hour"));
+
+    // Spent: Claude Code is told which limit and when it is whole again, and not to retry.
+    let (status, headers, body) = send(&s, "POST", "/v1/messages", claude, Some(message)).await;
+    assert_eq!((status, body["error"]["type"].as_str()), (429, Some("rate_limit_error")), "{body}");
+    assert_eq!(header(&headers, "x-should-retry").as_deref(), Some("false"));
+    assert_eq!(header(&headers, "anthropic-ratelimit-unified-status").as_deref(), Some("rejected"));
+    assert_eq!(header(&headers, "anthropic-ratelimit-unified-representative-claim").as_deref(), Some("five_hour"));
+    let resets: i64 = header(&headers, "anthropic-ratelimit-unified-reset").unwrap().parse().unwrap();
+    let now = chrono::Utc::now().timestamp();
+    assert!(resets > now && resets <= now + 5 * 3600 + 15 * 60 + 5, "{resets}");
+    assert!(header(&headers, "x-hibox-quota").unwrap().starts_with("requests;w=5h;limit=2;used=2;"));
+    assert!(header(&headers, "anthropic-ratelimit-unified-5h-status").is_none(), "the refusal says it once");
+
+    // The key reads its own use, spent or not; nobody reads it without a key.
+    let (status, headers, usage) = send(&s, "GET", "/v1/hibox/usage", paced, None).await;
+    assert_eq!(status, 200, "{usage}");
+    assert_eq!(header(&headers, "cache-control").as_deref(), Some("no-store"));
+    assert_eq!((usage["client"].as_str(), usage["running"].as_u64()), (Some("paced"), Some(0)));
+    let windows = usage["windows"].as_array().unwrap();
+    assert_eq!((windows[0]["unit"].as_str(), windows[0]["used"].as_f64(), windows[0]["reached"].as_bool()), (Some("requests"), Some(2.0), Some(true)));
+    assert!(windows[1]["used"].as_f64().unwrap() > 0.0 && usage.get("windows_state").is_none(), "{usage}");
+    let (status, _, text) = send(&s, "GET", "/v1/hibox/usage?format=line", paced, None).await;
+    let text = text.as_str().unwrap();
+    assert!(status == 200 && text.starts_with("paced \u{b7} 2/2 requests 5h 100% resets ") && text.contains(" \u{b7} $0."), "{text}");
+    let (status, _, usage) = send(&s, "GET", "/v1/hibox/usage", ("authorization", "Bearer client"), None).await;
+    assert!(status == 200 && usage["note"].is_string() && usage.get("windows").is_none(), "{usage}");
+    assert_eq!(send(&s, "GET", "/v1/hibox/usage", ("authorization", ""), None).await.0, 401);
+    assert_eq!(send(&s, "GET", "/v1/hibox/usage", ("authorization", "Bearer wrong"), None).await.0, 401);
+}

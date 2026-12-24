@@ -23,6 +23,7 @@ use crate::proxy::{self, Call, FrameStream, Reply};
 use crate::state::App;
 
 mod assets;
+mod hibox;
 mod request_body;
 
 pub fn router(app: Arc<App>) -> Router {
@@ -41,6 +42,12 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/videos/{kind}", post(video_create).get(video_status))
         .route("/v1/models", get(models))
+        .route("/v1/models/{*id}", get(hibox::model))
+        // LiteLLM's model list. Cline asks with and without `/v1`; Roo Code adds
+        // `/v1/model/info` to a base URL that may itself end in `/v1`.
+        .route("/v1/model/info", get(hibox::model_info))
+        .route("/model/info", get(hibox::model_info))
+        .route("/v1/v1/model/info", get(hibox::model_info))
         .route("/backend-api/codex/models", get(codex_models_gateway))
         .route("/v1/codex/models.json", get(codex_models))
         .route("/v1beta/models", get(gemini_models))
@@ -89,6 +96,7 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(
             Router::new()
                 .route("/v1/fusebox/status", get(fusebox_status))
+                .route("/v1/hibox/usage", get(hibox::usage))
                 .layer(middleware::from_fn_with_state(app.clone(), status_auth)),
         )
         // The same reads as tools for coding agents; it signs callers in itself.
@@ -147,6 +155,8 @@ fn header_key(h: &HeaderMap) -> Option<String> {
         .and_then(|v| v.strip_prefix("Bearer ").map(|s| s.trim().to_string()))
         .or_else(|| get("x-api-key"))
         .or_else(|| get("x-goog-api-key"))
+        // What Cline sends first to a LiteLLM server, before it tries a Bearer.
+        .or_else(|| get("x-litellm-api-key"))
 }
 
 /// The credential a request carries, in the spellings clients use.
@@ -242,13 +252,15 @@ async fn client_auth(State(app): State<Arc<App>>, mut req: Request, next: Next) 
                 {
                     address_refused(&app, client, source);
                 }
-                return denied_response(format_for_path(req.uri().path()), &denied);
+                return hibox::refused(&app, client, format_for_path(req.uri().path()), &denied);
             }
         }
         // A WebSocket stays open across turns; `max-parallel` is about requests.
-        let slot = match named.filter(|_| !websocket).map(|client| app.clients.enter(client)) {
-            Some(Err(denied)) => return denied_response(format_for_path(req.uri().path()), &denied),
-            Some(Ok(slot)) => slot,
+        let slot = match named.filter(|_| !websocket).map(|client| (client, app.clients.enter(client))) {
+            Some((client, Err(denied))) => {
+                return hibox::refused(&app, client, format_for_path(req.uri().path()), &denied);
+            }
+            Some((_, Ok(slot))) => slot,
             None => None,
         };
         // Never trust an incoming internal scope header. Query-string credentials
@@ -280,7 +292,13 @@ async fn client_auth(State(app): State<Arc<App>>, mut req: Request, next: Next) 
             None => ClientAuth::Shared(provided.unwrap()),
         };
         req.extensions_mut().insert(auth);
-        return hold(next.run(req).await, slot);
+        let format = format_for_path(req.uri().path());
+        let mut resp = next.run(req).await;
+        // What is left of the key's limits, for the client to show or plan with.
+        if let Some(client) = named.filter(|_| !websocket) {
+            hibox::limit_headers(&app, client, format, false, resp.headers_mut());
+        }
+        return hold(resp, slot);
     }
     let format = format_for_path(req.uri().path());
     (StatusCode::UNAUTHORIZED, axum::Json(formats::error_body(format, 401, "invalid or missing API key")))
@@ -300,8 +318,16 @@ fn denied_response(format: Format, denied: &crate::policy::Denied) -> Response {
     }
     // A spent budget is no rate limit: trying again gets the same answer until it
     // resets, and the SDKs of both OpenAI and Anthropic heed this header.
-    if denied.resets_at.is_some() {
+    if let Some(at) = denied.resets_at {
         resp.headers_mut().insert("x-should-retry", HeaderValue::from_static("false"));
+        // Claude Code tells a spent limit from a server fault by these.
+        if format == Format::Claude {
+            for (name, value) in crate::policy::limits::claude_rejected(at) {
+                if let Ok(value) = HeaderValue::try_from(value) {
+                    resp.headers_mut().insert(name, value);
+                }
+            }
+        }
     }
     resp
 }
@@ -1133,28 +1159,11 @@ async fn models(
     if query.get("client_version").is_some_and(|v| !v.trim().is_empty()) {
         return codex_catalog(&app, &auth, &headers, &query, true);
     }
-    let created = app.started.timestamp();
     let cfg = app.cfg();
     let data: Vec<Value> = client_models(&app)
         .into_iter()
         .filter(|(id, _)| auth.named(&cfg).is_none_or(|client| crate::policy::model_allowed(client, id)))
-        .map(|(id, provider)| {
-            let caps = crate::model_catalog::capabilities(&app, &id);
-            let mut model = json!({
-                "id": id, "object": "model", "created": created, "owned_by": provider,
-                "type": "model", "display_name": id, "created_at": app.started.to_rfc3339(),
-                "capabilities": caps,
-            });
-            if let Some(n) = caps.context_window {
-                model["context_window"] = n.into();
-                model["max_input_tokens"] = n.into();
-            }
-            if let Some(n) = caps.max_output_tokens {
-                model["max_output_tokens"] = n.into();
-                model["max_tokens"] = n.into();
-            }
-            model
-        })
+        .map(|(id, provider)| hibox::model_object(&app, &id, provider))
         .collect();
     let first = data.first().and_then(|m| m["id"].as_str()).map(String::from);
     let last = data.last().and_then(|m| m["id"].as_str()).map(String::from);

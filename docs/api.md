@@ -72,10 +72,13 @@ curl http://127.0.0.1:8317/v1/messages \
 | `POST /v1/embeddings` | OpenAI embeddings, from OpenAI, OpenAI-compatible, Gemini and Vertex keys |
 | `GET /v1/models` · `GET /v1beta/models` | Model lists, model groups included (`?client_version=...` and `GET /backend-api/codex/models` return Codex's model catalog format) |
 | `GET /muse-code/models` · `GET /muse-code/config` · `POST /muse-code/search` | Muse Code's own catalog, settings and web search, passed to Meta with a Meta account's key |
+| `GET /v1/models/{id}` | One model from the list, or `404` `model_not_found` (HiBox) |
+| `GET /v1/model/info` · `GET /model/info` | The model list in LiteLLM's format, with sizes and prices, for Cline, Roo Code and others set up as LiteLLM (HiBox, see [hibox-connect.md](hibox-connect.md)) |
 | `GET /v1/fusebox/status` | Pool-level quota status for client keys (`?format=line` for one text line) |
+| `GET /v1/hibox/usage` | What the asking key has used and has left of its limits (`?format=line` for one text line; HiBox, see [hibox-client-limits.md](hibox-client-limits.md)) |
 | `GET /v1/usage/me` | Monthly USD list-price estimate and budget for opted-in named clients (Codex `usage_url`) |
 
-Clients authenticate with `Authorization: Bearer`, `x-api-key`, `x-goog-api-key` or `?key=` (`GET /v1/usage/me` accepts `Authorization: Bearer` only).
+Clients authenticate with `Authorization: Bearer`, `x-api-key`, `x-goog-api-key`, `x-litellm-api-key` or `?key=` (`GET /v1/usage/me` accepts `Authorization: Bearer` only).
 
 `GET /v1/fusebox/status` answers any client key (collector keys excluded) with pool-level status only — combined quota pools, ready/cooling account counts and next resets, with no account ids, labels or emails — so a status line or a coding agent can check how much quota is left before starting work. `?format=line` returns one text line such as `claude week 31% · 4/5 accounts ready`, ready for a Claude Code `statusLine` command: `curl -s -H "authorization: Bearer $FUSEBOX_KEY" "http://127.0.0.1:8317/v1/fusebox/status?format=line"`. A status read is not a request: it ignores model lists, programs, rates and budgets, and is never recorded in usage. A named client's expiry and address list still apply.
 
