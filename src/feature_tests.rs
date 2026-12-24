@@ -3372,3 +3372,6 @@ async fn client_keys_auth_agrees_with_client_keys_open_across_modes() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[path = "feature_hibox_limits_tests.rs"]
+mod hibox_limits;
