@@ -80,6 +80,39 @@ impl Zone {
             }
         }
     }
+
+    /// The instant (ms since the epoch) the wall clock here reads `wall`: two when the
+    /// clocks fall back across it, none when they spring forward over it.
+    pub fn instant(&self, wall: NaiveDateTime) -> LocalResult<i64> {
+        use chrono::Timelike;
+        let ms = wall.and_utc().timestamp_millis();
+        let date = wall.date();
+        let civil = i16::try_from(date.year_ce().1).ok().filter(|_| date.year_ce().0).and_then(|year| {
+            jiff::civil::DateTime::new(
+                year,
+                date.month0() as i8 + 1,
+                date.day0() as i8 + 1,
+                wall.hour() as i8,
+                wall.minute() as i8,
+                wall.second().min(59) as i8,
+                0,
+            )
+            .ok()
+        });
+        let Some(civil) = civil else {
+            // Beyond the database's years, the offset at its edge holds.
+            return LocalResult::Single(ms - self.offset_ms(ms));
+        };
+        let at = |offset: jiff::tz::Offset| ms - i64::from(offset.seconds()) * 1000;
+        match self.0.to_ambiguous_timestamp(civil).offset() {
+            AmbiguousOffset::Unambiguous { offset } => LocalResult::Single(at(offset)),
+            AmbiguousOffset::Gap { .. } => LocalResult::None,
+            AmbiguousOffset::Fold { before, after } => {
+                let (a, b) = (at(before), at(after));
+                LocalResult::Ambiguous(a.min(b), a.max(b))
+            }
+        }
+    }
 }
 
 /// The name, as the database spells it.

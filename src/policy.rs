@@ -17,6 +17,7 @@ use crate::accounts::wildcard;
 use crate::config::NamedClient;
 use crate::state::App;
 use crate::usage::{store::Store, types::Observation};
+use crate::zone::Zone;
 
 const REFRESH_EVERY: Duration = Duration::from_secs(30);
 const MAX_AGE: Duration = Duration::from_secs(90);
@@ -74,6 +75,72 @@ pub struct Clients {
     /// named client's id or a shared key's hash. Only accepted keys get here.
     seen: Arc<Mutex<HashMap<String, DateTime<Utc>>>>,
     store: Option<Store>,
+    /// `client-limits` as configured. Without it, days and months turn in the server's
+    /// zone and a gap in the accounting blocks a budget.
+    rules: Arc<Mutex<Rules>>,
+}
+
+#[derive(Default)]
+struct Rules {
+    /// The zone's name as configured, to tell a change from a reload.
+    timezone: Option<String>,
+    zone: Option<Zone>,
+    /// A request without a price or a token count leaves its key's budget open.
+    lenient: bool,
+}
+
+/// Where client days and months turn: the configured zone, or the server's own.
+#[derive(Clone, Default)]
+struct Clock(Option<Zone>);
+
+/// A day in the clock's zone, with where it and its month began (UTC milliseconds).
+#[derive(Clone, Copy)]
+struct Moment {
+    today: NaiveDate,
+    day_ms: i64,
+    month_ms: i64,
+}
+
+impl From<DateTime<Local>> for Moment {
+    fn from(now: DateTime<Local>) -> Self {
+        let (day_ms, month_ms) = period_starts(now);
+        Self { today: now.date_naive(), day_ms, month_ms }
+    }
+}
+
+impl Clock {
+    fn today(&self) -> NaiveDate {
+        let now = Utc::now();
+        match &self.0 {
+            Some(zone) => zone.local(now).map_or_else(|| now.date_naive(), |wall| wall.date()),
+            None => now.with_timezone(&Local).date_naive(),
+        }
+    }
+
+    fn day_start_ms(&self, date: NaiveDate) -> Option<i64> {
+        match &self.0 {
+            Some(zone) => day_start_ms_with(date, |wall| zone.instant(wall)),
+            None => local_day_start_ms(date),
+        }
+    }
+
+    fn month_bounds(&self, date: NaiveDate) -> Option<(i64, i64)> {
+        match &self.0 {
+            Some(zone) => month_bounds_with(date, |wall| zone.instant(wall)),
+            None => local_month_bounds(date),
+        }
+    }
+
+    fn moment(&self) -> Moment {
+        let today = self.today();
+        let month = today.with_day(1).unwrap_or(today);
+        Moment { today, day_ms: self.day_start_ms(today).unwrap_or(0), month_ms: self.day_start_ms(month).unwrap_or(0) }
+    }
+
+    /// The zone as an error names it.
+    fn name(&self) -> String {
+        self.0.as_ref().map_or_else(|| "server time".into(), Zone::to_string)
+    }
 }
 
 #[derive(Default)]
@@ -131,10 +198,6 @@ struct Pending {
 
 impl Spends {
     /// A period change requires a fresh database snapshot before budget admission.
-    fn roll(&mut self) {
-        self.roll_at(Local::now().date_naive());
-    }
-
     fn roll_at(&mut self, today: NaiveDate) {
         match self.day {
             Some(day) if day == today => {}
@@ -219,10 +282,30 @@ pub struct Denied {
     pub status: u16,
     pub message: String,
     pub retry_after: Option<u64>,
+    /// Set for a spent budget: when it is whole again. Such a refusal is no rate limit
+    /// to wait out, so it carries no `retry_after`.
+    pub resets_at: Option<DateTime<Utc>>,
 }
 
 fn denied(status: u16, message: String) -> Denied {
-    Denied { status, message, retry_after: None }
+    Denied { status, message, retry_after: None, resets_at: None }
+}
+
+/// A spent budget in the client's dialect. OpenAI clients get `usage_limit_reached`
+/// with the reset time, as they do when the accounts' own limits are spent
+/// (`proxy::no_account_left`); the others read the reset time in the message.
+pub fn budget_body(format: crate::ir::Format, message: &str, resets_at: DateTime<Utc>) -> serde_json::Value {
+    use crate::ir::Format;
+    match format {
+        Format::Chat | Format::Responses => serde_json::json!({ "error": {
+            "type": "usage_limit_reached",
+            "code": "usage_limit_reached",
+            "message": message,
+            "resets_at": resets_at.timestamp(),
+            "resets_in_seconds": (resets_at - Utc::now()).num_seconds().max(0),
+        }}),
+        Format::Claude | Format::Gemini => crate::formats::error_body(format, 429, message),
+    }
 }
 
 /// Distinct actionable 503 errors for unavailable/refreshing/stale/disabled accounting.
@@ -233,21 +316,25 @@ fn accounting_denied(state: AccountingState) -> Denied {
             status: 503,
             message: "usage tracking is disabled (usage.enabled is false); this key's budget cannot be checked; enable usage tracking and restart Fusebox".into(),
             retry_after: None,
+            resets_at: None,
         },
         AccountingState::Unavailable => Denied {
             status: 503,
             message: "usage accounting is unavailable; check the usage database and logs".into(),
             retry_after: None,
+            resets_at: None,
         },
         AccountingState::Refreshing => Denied {
             status: 503,
             message: "usage totals are refreshing; try again shortly".into(),
             retry_after: Some(REFRESH_EVERY.as_secs()),
+            resets_at: None,
         },
         AccountingState::Stale => Denied {
             status: 503,
             message: "usage totals are stale; waiting for the next usage database refresh".into(),
             retry_after: Some(REFRESH_EVERY.as_secs()),
+            resets_at: None,
         },
         AccountingState::Ready => unreachable!("ready accounting is not denied"),
     }
@@ -280,7 +367,7 @@ fn incomplete_budget_denied(unknown_tokens: u64, unpriced: u64) -> Denied {
         }
         (false, false) => unreachable!("complete budget is not denied"),
     };
-    Denied { status: 503, message, retry_after: None }
+    Denied { status: 503, message, retry_after: None, resets_at: None }
 }
 
 /// Single shared monthly USD cap decision used by both admission and `/v1/usage/me`.
@@ -401,6 +488,38 @@ impl Clients {
         Self { store, ..Default::default() }
     }
 
+    /// Applies `client-limits`. A zone the database doesn't have was refused when the
+    /// config loaded; should one get here, the server's zone stands in.
+    pub fn configure(&self, limits: &crate::config::ClientLimits) {
+        let changed = {
+            let mut rules = self.rules.lock();
+            rules.lenient = !limits.strict;
+            let changed = rules.timezone != limits.timezone;
+            if changed {
+                rules.zone = limits.timezone.as_deref().and_then(|name| Zone::parse(name).ok());
+                rules.timezone = limits.timezone.clone();
+            }
+            changed
+        };
+        // The totals were counted from another midnight: wait for a fresh snapshot.
+        if changed {
+            self.spend.lock().available = false;
+        }
+    }
+
+    fn clock(&self) -> Clock {
+        Clock(self.rules.lock().zone.clone())
+    }
+
+    fn lenient(&self) -> bool {
+        self.rules.lock().lenient
+    }
+
+    /// Today where client limits reset and keys expire.
+    pub fn today(&self) -> NaiveDate {
+        self.clock().today()
+    }
+
     /// Synchronizes disabled/open-failure store status from `App` when no database
     /// store is attached.
     pub fn sync_app(&self, app: &App) {
@@ -440,7 +559,7 @@ impl Clients {
     /// inference, and a status read is not a request.
     pub fn admit_status(&self, client: &NamedClient, headers: &HeaderMap) -> Result<(), Denied> {
         if let Some(last) = client.expires
-            && Local::now().date_naive() > last
+            && self.today() > last
         {
             return Err(denied(401, format!("this key expired on {last}")));
         }
@@ -452,9 +571,10 @@ impl Clients {
     /// Checks made before the request body is read: expiry, programs, rate and budgets.
     /// `count` is false for a WebSocket's opening request, whose turns count instead.
     pub fn admit(&self, client: &NamedClient, headers: &HeaderMap, count: bool) -> Result<(), Denied> {
-        let now = Local::now();
+        let clock = self.clock();
+        let today = clock.today();
         if let Some(last) = client.expires
-            && now.date_naive() > last
+            && today > last
         {
             return Err(denied(401, format!("this key expired on {last}")));
         }
@@ -475,7 +595,7 @@ impl Clients {
         if client.tokens_per_day.is_some() || client.usd_per_month.is_some() {
             let (totals, accounting) = {
                 let mut s = self.spend.lock();
-                s.roll();
+                s.roll_at(today);
                 let accounting = self.accounting_state_locked(&s);
                 let totals = s.by_client.get(&client.id).copied().unwrap_or_default();
                 (totals, accounting)
@@ -485,18 +605,39 @@ impl Clients {
             }
             let unknown_tokens = if client.tokens_per_day.is_some() { totals.unknown_tokens } else { 0 };
             let unpriced = if client.usd_per_month.is_some() { totals.unpriced } else { 0 };
-            if unknown_tokens > 0 || unpriced > 0 {
+            // Unless the owner asks for it, a request nobody could price or count does not
+            // close the key: it would stay closed to the day's or the month's end.
+            if (unknown_tokens > 0 || unpriced > 0) && !self.lenient() {
                 return Err(incomplete_budget_denied(unknown_tokens, unpriced));
             }
             if let Some(limit) = client.tokens_per_day
                 && totals.tokens_today >= limit
             {
-                return Err(denied(429, format!("this key used its {limit} tokens for today; it resets at midnight")));
+                let tomorrow = today.succ_opt().unwrap_or(today);
+                return Err(Denied {
+                    status: 429,
+                    message: format!(
+                        "this key used its {limit} tokens for today; it resets at midnight ({tomorrow} 00:00, {})",
+                        clock.name()
+                    ),
+                    retry_after: None,
+                    resets_at: clock.day_start_ms(tomorrow).and_then(DateTime::from_timestamp_millis),
+                });
             }
             if let Some(limit) = client.usd_per_month
                 && monthly_budget_reached(totals.cost_nanos, limit)
             {
-                return Err(denied(429, format!("this key reached its ${limit} estimated budget for this month")));
+                let next = clock.month_bounds(today).and_then(|(_, end)| DateTime::from_timestamp(end, 0));
+                let on = next_month_first(today.with_day(1).unwrap_or(today)).unwrap_or(today);
+                return Err(Denied {
+                    status: 429,
+                    message: format!(
+                        "this key reached its ${limit} estimated budget for this month; it resets on {on} ({})",
+                        clock.name()
+                    ),
+                    retry_after: None,
+                    resets_at: next,
+                });
             }
         }
         if let Some(limit) = client.requests_per_minute.filter(|_| count) {
@@ -510,6 +651,7 @@ impl Clients {
                     status: 429,
                     message: format!("this key is limited to {limit} requests a minute"),
                     retry_after: Some(wait.max(1)),
+                    resets_at: None,
                 });
             }
             *count += 1;
@@ -518,8 +660,9 @@ impl Clients {
     }
 
     pub fn spend(&self, id: &str) -> Spend {
+        let today = self.today();
         let mut s = self.spend.lock();
-        s.roll();
+        s.roll_at(today);
         s.by_client.get(id).copied().unwrap_or_default().spend()
     }
 
@@ -527,16 +670,18 @@ impl Clients {
     /// using the exact same lock, period roll, and readiness check as admission.
     #[cfg(test)]
     pub fn usage(&self, id: &str) -> ClientUsage {
+        let today = self.today();
         let mut s = self.spend.lock();
-        s.roll();
+        s.roll_at(today);
         let accounting = self.accounting_state_locked(&s);
         s.by_client.get(id).copied().unwrap_or_default().usage(accounting)
     }
 
     /// Atomic snapshot for every listed named client under one lock and period roll.
     pub fn usages(&self, clients: &[NamedClient]) -> Vec<(String, ClientUsage)> {
+        let today = self.today();
         let mut s = self.spend.lock();
-        s.roll();
+        s.roll_at(today);
         let accounting = self.accounting_state_locked(&s);
         clients
             .iter()
@@ -547,7 +692,8 @@ impl Clients {
     /// Monthly USD budget snapshot for `GET /v1/usage/me`, using the same in-memory
     /// totals, freshness check, unpriced gate, and `reached` decision as admission.
     pub fn monthly_usage(&self, client: &NamedClient, limit: f64) -> Result<MonthlyUsageResponse, MonthlyUsageError> {
-        self.monthly_usage_with(client, limit, Local::now().date_naive(), local_month_bounds)
+        let clock = self.clock();
+        self.monthly_usage_with(client, limit, clock.today(), |date| clock.month_bounds(date))
     }
 
     pub(crate) fn monthly_usage_with(
@@ -569,7 +715,7 @@ impl Clients {
         if accounting != AccountingState::Ready {
             return Err(MonthlyUsageError::Accounting(accounting_denied(accounting)));
         }
-        if totals.unpriced > 0 {
+        if totals.unpriced > 0 && !self.lenient() {
             return Err(MonthlyUsageError::Accounting(incomplete_budget_denied(0, totals.unpriced)));
         }
         let current_amount =
@@ -617,9 +763,10 @@ impl Clients {
         let price = store.and_then(|s| s.price(o).cost_nanos).map(|n| n.max(0) as u64);
         // Read the period after acquiring the mutex: a completion can cross
         // midnight while waiting for another short publication/record.
+        let clock = self.clock();
         let mut s = self.spend.lock();
-        let now = Local::now();
-        let (day_ms, month_ms) = period_starts(now);
+        let now = clock.moment();
+        let (day_ms, month_ms) = (now.day_ms, now.month_ms);
         if o.event_at_ms < month_ms {
             return;
         }
@@ -633,7 +780,7 @@ impl Clients {
             ),
             unpriced: u64::from(chargeable && price.is_none()),
         };
-        s.roll_at(now.date_naive());
+        s.roll_at(now.today);
         s.by_client.entry(id.clone()).or_default().add(totals);
         if store.is_some_and(Store::accounting_available) {
             s.pending.insert(
@@ -666,8 +813,9 @@ impl Clients {
         unknown_tokens: u64,
         unpriced: u64,
     ) {
+        let today = self.today();
         let mut s = self.spend.lock();
-        s.day = Some(Local::now().date_naive());
+        s.day = Some(today);
         s.refreshed = Some(Instant::now());
         s.available = true;
         s.disabled = false;
@@ -715,19 +863,20 @@ impl Clients {
     }
 
     fn reconcile_before(&self, conn: &mut rusqlite::Connection, deadline: Instant) -> anyhow::Result<()> {
-        self.reconcile_with_clock(conn, Local::now, deadline)
+        let clock = self.clock();
+        self.reconcile_with_clock(conn, || clock.moment(), deadline)
     }
 
-    fn reconcile_with_clock(
+    fn reconcile_with_clock<M: Into<Moment>>(
         &self,
         conn: &mut rusqlite::Connection,
-        mut clock: impl FnMut() -> DateTime<Local>,
+        mut clock: impl FnMut() -> M,
         deadline: Instant,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(Instant::now() < deadline, "client usage refresh expired");
         let started = Instant::now();
-        let now = clock();
-        let (day_ms, month_ms) = period_starts(now);
+        let now: Moment = clock().into();
+        let (day_ms, month_ms) = (now.day_ms, now.month_ms);
         let tx = conn.transaction()?;
         // Whole-hour totals exist only from where the table starts; never read a
         // month before it as if it were empty.
@@ -773,7 +922,8 @@ impl Clients {
         // out. Such a job must never re-enable budget admission afterward.
         anyhow::ensure!(Instant::now() < deadline, "client usage refresh expired");
         // Never publish an old period over records that rolled while SQL ran.
-        anyhow::ensure!(clock().date_naive() == now.date_naive(), "client usage period changed during refresh");
+        let after: Moment = clock().into();
+        anyhow::ensure!(after.today == now.today, "client usage period changed during refresh");
         // Merge the live map, including records registered while acknowledgments
         // ran. Keep unacknowledged completions until a later durable snapshot.
         s.pending.retain(|event, p| {
@@ -788,7 +938,7 @@ impl Clients {
             totals.entry(p.client.clone()).or_default().add(delta);
             true
         });
-        s.day = Some(now.date_naive());
+        s.day = Some(now.today);
         s.by_client = totals;
         s.refreshed = Some(started);
         s.available = true;
@@ -970,7 +1120,8 @@ pub async fn refresh(app: &App) {
         let period_changed =
             matches!(&result, Ok(Err(e)) if e.to_string().contains("period changed")) && store.accounting_available();
         if period_changed {
-            app.clients.spend.lock().roll();
+            let today = app.clients.today();
+            app.clients.spend.lock().roll_at(today);
         } else {
             app.clients.unavailable();
         }
@@ -994,6 +1145,10 @@ mod reconcile_tests;
 #[cfg(test)]
 #[path = "policy/budget_tests.rs"]
 mod budget_tests;
+
+#[cfg(test)]
+#[path = "policy/hibox_tests.rs"]
+mod hibox_tests;
 
 #[cfg(test)]
 mod tests {

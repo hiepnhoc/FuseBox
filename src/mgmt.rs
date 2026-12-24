@@ -2708,6 +2708,8 @@ async fn client_usage(State(app): State<Arc<App>>) -> Json<Value> {
     Json(json!({
         "clients": clients,
         "estimates": app.usage.is_some(),
+        // How the limits are counted, for the dashboard's wording.
+        "limits": { "strict": cfg.client_limits.strict, "timezone": cfg.client_limits.timezone },
         "last_used": last_used,
         "shared_last_used": shared_last_used,
         "addresses": addresses,

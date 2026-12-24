@@ -188,7 +188,7 @@ pub(crate) fn inspect_call(app: &App, mut call: Call) -> Value {
     }
     if let Some(client) = crate::policy::named_client(&cfg, &call.headers)
         && let Some(last) = client.expires
-        && chrono::Local::now().date_naive() > last
+        && app.clients.today() > last
     {
         return refuse(out, 401, format!("this key expired on {last}"));
     }

@@ -349,6 +349,7 @@ impl App {
         // Read the system's TLS roots now, not on the first request's worker thread.
         crate::tls::warm();
         let clients = crate::policy::Clients::new(usage.clone());
+        clients.configure(&cfg.client_limits);
         crate::clients::configure(&cfg.client_identities);
         Arc::new(Self {
             usage,
@@ -419,6 +420,7 @@ impl App {
         self.pool.reload(&cfg);
         self.models.apply(&self.pool);
         self.retain_account_pools();
+        self.clients.configure(&cfg.client_limits);
         self.cfg.store(Arc::new(cfg));
         if reset_embedding_cache {
             self.embedding_cache.lock().clear();

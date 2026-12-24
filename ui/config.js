@@ -365,29 +365,45 @@ function namedBudgetState(client, usage = S.config.clientUsage) {
   }
   const unknownToday = tokenCap ? Math.max(0, Number(u.unknown_tokens_today || 0)) : 0;
   const unpricedMonth = usdCap ? Math.max(0, Number(u.unpriced_month || 0)) : 0;
-  const tokenReached = tokenCap > 0 && unknownToday === 0 && Number(u.tokens_today || 0) >= tokenCap;
-  const usdReached = usdCap > 0 && unpricedMonth === 0 && Number(u.usd_month || 0) >= usdCap;
+  // `client-limits.strict` off (HiBox's default): a request without a price or a token
+  // count is counted as nothing and the key stays open. A server that doesn't say is strict.
+  const strict = usage?.limits?.strict !== false;
+  const zone = usage?.limits?.timezone || 'server time';
+  const tokenReached = tokenCap > 0 && (!strict || unknownToday === 0) && Number(u.tokens_today || 0) >= tokenCap;
+  const usdReached = usdCap > 0 && (!strict || unpricedMonth === 0) && Number(u.usd_month || 0) >= usdCap;
+  if (!strict && !tokenReached && !usdReached && (unknownToday > 0 || unpricedMonth > 0)) {
+    const gaps = [];
+    if (unknownToday > 0) gaps.push(`${fmt(unknownToday)} ${unknownToday === 1 ? 'request' : 'requests'} with unknown tokens today`);
+    if (unpricedMonth > 0) gaps.push(`${fmt(unpricedMonth)} ${unpricedMonth === 1 ? 'unpriced request' : 'unpriced requests'} this month`);
+    return {
+      blocked: false, kind: 'gaps', cls: 'warn', trustUsage: true, unknownToday, unpricedMonth,
+      reasons: gaps,
+      detail: 'Counted as nothing, so the real use is higher. For missing prices, set usage.pricing-overrides and restart.',
+      action: { kind: 'usage', scope: unpricedMonth > 0 ? 'month' : 'day', label: 'Inspect in Usage' },
+    };
+  }
   const reasons = [];
-  if (unknownToday > 0) reasons.push(`${fmt(unknownToday)} ${unknownToday === 1 ? 'request' : 'requests'} with unknown tokens today`);
-  if (unpricedMonth > 0) reasons.push(`${fmt(unpricedMonth)} ${unpricedMonth === 1 ? 'unpriced request' : 'unpriced requests'} this month`);
+  if (strict && unknownToday > 0) reasons.push(`${fmt(unknownToday)} ${unknownToday === 1 ? 'request' : 'requests'} with unknown tokens today`);
+  if (strict && unpricedMonth > 0) reasons.push(`${fmt(unpricedMonth)} ${unpricedMonth === 1 ? 'unpriced request' : 'unpriced requests'} this month`);
   if (tokenReached) reasons.push('Daily token limit reached');
   if (usdReached) reasons.push('Monthly budget reached');
   if (!reasons.length) {
     return { blocked: false, kind: 'ok', cls: 'ok', trustUsage: true, unknownToday: 0, unpricedMonth: 0, reasons: [], detail: '', action: null };
   }
-  const missingData = unknownToday > 0 || unpricedMonth > 0;
-  const scope = unpricedMonth > 0 || (usdReached && !unknownToday) ? 'month' : 'day';
+  const missingData = strict && (unknownToday > 0 || unpricedMonth > 0);
+  const scope = (strict && unpricedMonth > 0) || (usdReached && !(strict && unknownToday)) ? 'month' : 'day';
   let detail = '';
-  if (unknownToday > 0 && unpricedMonth > 0) detail = 'Missing token counts and unpriced requests block budget checks.';
+  if (!missingData) {
+    if (tokenReached && usdReached) detail = 'Daily limit resets at midnight; monthly budget resets next month.';
+    else if (tokenReached) detail = `Resets at midnight, ${zone}.`;
+    else detail = `Resets next month, ${zone}.`;
+  } else if (unknownToday > 0 && unpricedMonth > 0) detail = 'Missing token counts and unpriced requests block budget checks.';
   else if (unknownToday > 0) detail = 'Missing provider token counts block the daily limit until midnight.';
   else if (unpricedMonth > 0) detail = 'Check for missing tokens or prices. For missing prices, set usage.pricing-overrides and restart Fusebox.';
-  else if (tokenReached && usdReached) detail = 'Daily limit resets at midnight; monthly budget resets next month.';
-  else if (tokenReached) detail = 'Resets at midnight, server time.';
-  else if (usdReached) detail = 'Resets next month, server time.';
-  const kind = unknownToday > 0 && unpricedMonth > 0 ? 'incomplete'
+  const kind = !missingData ? 'cap_reached'
+    : unknownToday > 0 && unpricedMonth > 0 ? 'incomplete'
     : unknownToday > 0 ? 'unknown_tokens'
-    : unpricedMonth > 0 ? 'unpriced'
-    : 'cap_reached';
+    : 'unpriced';
   return {
     blocked: true, kind, cls: 'err', trustUsage: true, unknownToday, unpricedMonth,
     reasons, detail,
@@ -397,10 +413,10 @@ function namedBudgetState(client, usage = S.config.clientUsage) {
 
 function namedBudgetHTML(client) {
   const b = namedBudgetState(client);
-  if (!b || !b.blocked) return '';
+  if (!b || (!b.blocked && b.kind !== 'gaps')) return '';
   const name = esc(namedName(client));
   const id = esc(client.id);
-  const head = `Budget blocked · ${b.reasons.join(' · ')}`;
+  const head = `${b.blocked ? 'Budget blocked' : 'Budget not exact'} · ${b.reasons.join(' · ')}`;
   const act = b.action
     ? b.action.kind === 'usage'
       ? `<button type="button" class="linkbtn" data-config-act="named-usage" data-id="${id}" data-scope="${b.action.scope}" aria-label="${esc(b.action.label)} for ${name}">${esc(b.action.label)}</button>`
