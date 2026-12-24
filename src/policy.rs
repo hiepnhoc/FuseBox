@@ -19,6 +19,8 @@ use crate::state::App;
 use crate::usage::{store::Store, types::Observation};
 use crate::zone::Zone;
 
+pub mod limits;
+
 const REFRESH_EVERY: Duration = Duration::from_secs(30);
 const MAX_AGE: Duration = Duration::from_secs(90);
 const NANOS_PER_USD: u128 = 1_000_000_000;
@@ -78,6 +80,10 @@ pub struct Clients {
     /// `client-limits` as configured. Without it, days and months turn in the server's
     /// zone and a gap in the accounting blocks a budget.
     rules: Arc<Mutex<Rules>>,
+    /// Use per client, model and quarter hour, for the `limits` lists (HiBox).
+    ledger: Arc<Mutex<limits::Ledger>>,
+    /// Requests running right now under each client's `max-parallel`.
+    parallel: Arc<Mutex<HashMap<String, u32>>>,
 }
 
 #[derive(Default)]
@@ -87,6 +93,12 @@ struct Rules {
     zone: Option<Zone>,
     /// A request without a price or a token count leaves its key's budget open.
     lenient: bool,
+    /// What a client gets that names no `limits` or `max-parallel` of its own.
+    defaults: limits::Defaults,
+    /// Nano-dollars a `limits` line counts for a token of a request without a price.
+    unpriced_rate: u128,
+    /// Percentages of a limit past which its use is reported and logged.
+    warn_at: Vec<u8>,
 }
 
 /// Where client days and months turn: the configured zone, or the server's own.
@@ -494,6 +506,10 @@ impl Clients {
         let changed = {
             let mut rules = self.rules.lock();
             rules.lenient = !limits.strict;
+            rules.defaults = limits.defaults.clone();
+            // USD for a million tokens is a thousand nano-dollars for one.
+            rules.unpriced_rate = limits.unpriced_usd_per_million.map_or(0, |usd| (usd * 1000.0).round() as u128);
+            rules.warn_at = limits.warn_at.clone();
             let changed = rules.timezone != limits.timezone;
             if changed {
                 rules.zone = limits.timezone.as_deref().and_then(|name| Zone::parse(name).ok());
@@ -640,6 +656,8 @@ impl Clients {
                 });
             }
         }
+        // The `limits` lines for every model; those for some wait for the body's model.
+        self.admit_windows(client, None)?;
         if let Some(limit) = client.requests_per_minute.filter(|_| count) {
             let minute = Utc::now().timestamp().div_euclid(60);
             let mut rate = self.rate.lock();
@@ -782,12 +800,15 @@ impl Clients {
         };
         s.roll_at(now.today);
         s.by_client.entry(id.clone()).or_default().add(totals);
-        if store.is_some_and(Store::accounting_available) {
+        let stored = store.is_some_and(Store::accounting_available);
+        if stored {
             s.pending.insert(
                 o.source_event_id.clone(),
                 Pending { origin: o.origin_id.clone(), client: id.clone(), event_at_ms: o.event_at_ms, totals },
             );
         }
+        drop(s);
+        self.note(o, id, tokens, chargeable, price, stored);
     }
 
     fn unavailable(&self) {
@@ -1094,6 +1115,7 @@ pub fn admit_model(app: &App, headers: &HeaderMap, model: &str) -> Result<Admitt
     if !model_allowed(client, &base) {
         return Err(denied(403, format!("this key can't use {base}; it may use {}", client.models.join(", "))));
     }
+    app.clients.admit_windows(client, Some(&base))?;
     Ok(Admitted { model: effective, mapped: mapped.map(|_| (client.id.clone(), model.to_string())) })
 }
 
@@ -1127,6 +1149,7 @@ pub async fn refresh(app: &App) {
         }
         tracing::warn!("could not establish client usage totals; budget-limited keys are unavailable");
     }
+    limits::refresh(app, store).await;
 }
 
 pub async fn refresher(app: Arc<App>) {

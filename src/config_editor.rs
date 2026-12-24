@@ -1358,6 +1358,28 @@ mod tests {
         }
     }
 
+    /// HiBox: the dashboard saves a client whole, so its `limits`, cap and boost go with it.
+    #[test]
+    fn a_named_client_keeps_its_limits_list_through_a_save() {
+        let source = "named-clients:\n  - id: bao # a friend\n    label: Bao\n    key: fbx_bao\n    limits:\n      - { usd: 2, every: 5h }\n      - { usd: 5, every: day, models: [\"claude-opus-*\"] }\n    max-parallel: 2\n    boost: { usd: 10, until: 2026-12-31 }\n";
+        let mut list = values(source).unwrap()["named-clients"].clone();
+        assert_eq!(list[0]["limits"][0]["every"], "5h");
+        // What the Limits form changes is an older limit; the rest goes back as it came.
+        list[0]["requests-per-minute"] = json!(60);
+        let (out, cfg) = edit(source, json!({"named-clients": list}));
+        let bao = &cfg.named_clients[0];
+        assert_eq!(bao.requests_per_minute, Some(60));
+        assert_eq!(bao.limits.as_ref().unwrap().len(), 2);
+        assert_eq!(bao.limits.as_ref().unwrap()[1].models, ["claude-opus-*"]);
+        assert_eq!(bao.max_parallel, Some(2));
+        assert_eq!(bao.boost.as_ref().unwrap().until.to_string(), "2026-12-31");
+        assert_eq!(values(&out).unwrap()["named-clients"], list);
+        // An empty list is not a missing one: it opts the client out of the defaults.
+        list[0]["limits"] = json!([]);
+        let (_, cfg) = edit(&out, json!({"named-clients": list}));
+        assert_eq!(cfg.named_clients[0].limits, Some(Vec::new()));
+    }
+
     #[test]
     fn removing_a_named_client_keeps_the_others_and_their_comments() {
         let source = "named-clients:\n  - id: laptop # my laptop\n    label: Laptop\n    key: fbx_one\n  - id: whombat-cybex # added by Whombat\n    label: Whombat · Cybex BV\n    key: wbgw_two\n";
