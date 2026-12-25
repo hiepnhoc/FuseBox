@@ -224,7 +224,7 @@ mod tests {
                 "app.js" | "usage.js" | "config.js" | "i18n.js" | "style.css" | "icon.svg" => {
                     assert!(index.contains(&format!("\"{url}\"")), "{url}")
                 }
-                "i18n-zh.js" => assert!(i18n.contains(&format!("'{url}'")), "{url}"),
+                "i18n-vi.js" | "i18n-zh.js" => assert!(i18n.contains(&format!("'{url}'")), "{url}"),
                 _ => {}
             }
         }

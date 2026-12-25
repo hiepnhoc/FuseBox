@@ -1333,6 +1333,25 @@
       "Output speed · last 60 min": "输出速度 · 最近 60 分钟",
       "Busiest models first · by model on the Usage page": "调用最多的模型在前 · 按模型的明细见用量页",
       "No call in the last hour streamed long enough to time": "最近一小时没有足够长的流式调用可以计时",
+      // The client list: finding, ordering and the limits list in the Limits form
+      "Language: Tiếng Việt": "语言：Tiếng Việt",
+      "Find a client": "查找客户端",
+      "Order": "排序",
+      "As configured": "按配置顺序",
+      "Closest to a limit": "最接近上限",
+      "No client matches.": "没有匹配的客户端。",
+      "Requests at once": "同时请求数",
+      "0 takes the client out of the default.": "填 0 表示此客户端不使用默认值。",
+      "Extra for now": "临时追加",
+      "Added to each limit counted in that unit, until the end of that day.": "在该日结束前，追加到以该单位计的每个上限。",
+      "One a line, and all apply at once: dollars, tokens or requests, then every 5h (1h to 168h), day, week or month.": "每行一条，全部同时生效：金额、token 或请求数，后接 every 5h（1h 到 168h）、day、week 或 month。",
+      "End a line with “on claude-opus-*” to count some models only.": "行末加上“on claude-opus-*”则只统计部分模型。",
+      "Write “none” to take the client out of the default limits.": "写“none”表示此客户端不使用默认上限。",
+      "Tools for agents (MCP)": "供智能体使用的工具（MCP）",
+      "Lets a client’s key ask this proxy at /mcp which models it can serve, what the key has left and why a request failed.": "让客户端密钥在 /mcp 向此代理查询：能提供哪些模型、密钥还剩多少额度，以及请求为何失败。",
+      "The tools only read.": "这些工具只读取，不做修改。",
+      "How to add them to each tool is under a client’s Set up.": "各工具的添加方法见客户端的“设置”。",
+      "Which clients may see accounts by name is account-details in the YAML file.": "哪些客户端可以按名称查看账号，由 YAML 文件中的 account-details 决定。",
     },
     patterns: [
       // Watch-only Antigravity accounts
@@ -1535,6 +1554,24 @@
       [/^Serving ([\d,]+)$/, '服务中 $1'],
       [/^([\d,]+) active$/, '$1 个进行中'],
       [/^([\d,]+) turns$/, '$1 轮对话'],
+      // A client's limits list: one line for each limit, with what is used
+      [/^(\d+)% used$/, '已用 $1%'],
+      [/^boosted by (.+)$/, '临时追加 $1'],
+      [/^([\d,]+) requests? without a price$/, '$1 个请求没有定价'],
+      [/^spent$/, '已用完'],
+      [/^default$/, '默认'],
+      [/^(\S+) of (\S+)( tokens| requests)? (today|this week|this month|in (\d+) hours?)(?: on (.+?))?(?: \((.+)\))?$/, (m, used, limit, unit, every, hours, models, notes) => {
+        const when = { today: '今日', 'this week': '本周', 'this month': '本月' }[every] || `${hours} 小时内`;
+        const what = { ' tokens': ' token', ' requests': ' 个请求' }[unit] || '';
+        const said = notes ? `（${notes.split(/, (?=spent|resets |boosted |[\d,]+ requests? without|default)/).map((n) => T(n)).join('，')}）` : '';
+        return `${when}已用 ${used} / ${limit}${what}${models ? `，仅 ${models}` : ''}${said}`;
+      }],
+      [/^([\d,]+) limits? not checked: (.+)$/, (m, n, why) => `${n} 个上限未检查：${T(why)}`],
+      [/^usage accounting is disabled$/, '用量统计已关闭'],
+      [/^usage totals are refreshing$/, '用量汇总正在刷新'],
+      [/^usage totals are stale$/, '用量汇总已过期'],
+      [/^the usage database is unavailable$/, '用量数据库不可用'],
+      [/^(?:([\d,]+) of )?([\d,]+) at once$/, (m, running, max) => (running ? `同时 ${running} / ${max} 个` : `最多同时 ${max} 个`)],
     ],
     sentenceJoin: '',
   };

@@ -620,3 +620,139 @@ test('each line of a limits list shows its use; spent is red with its reset, nea
   // Saving the older limits keeps the list, the cap and the boost.
   assert.deepEqual(JSON.parse(JSON.stringify(page.run(`configClone(${JSON.stringify(bao)})`))), bao);
 });
+
+// A window of a limits list, as /clients/usage gives it.
+const win = (over) => ({ unit: 'usd', every: 'week', limit: 20, used: 5, percent: 25, reached: false, ...over });
+const usageOf = (windows, last = {}) => ({ limits: { strict: false, windows: 'ready' }, clients: {}, windows, last_used: last, running: {} });
+
+test('each limit has a bar as full as its use, and says when an unspent one is whole again', () => {
+  const page = clients({ 'named-clients': [laptop] }, { usage: usageOf({ laptop: [
+    win({ every: '5h', limit: 2, used: 2.31, percent: 115, reached: true, resets_at: '2026-12-24T08:30:00Z' }),
+    win({ percent: 41, used: 8.2, resets_at: '2026-12-27T17:00:00Z' }),
+    win({ percent: 0, used: 0, resets_at: '2026-12-27T17:00:00Z' }),
+  ] }) });
+  const html = page.html();
+  const bars = [...html.matchAll(/class="nw-meter" role="img" aria-label="(\d+)% used"><i style="width:(\d+)%"><\/i><\/span><span class="nw-pct">(\d+)%<\/span>/g)].map((m) => m.slice(1));
+  // Over the limit the bar is full and the figure says by how much.
+  assert.deepEqual(bars, [['115', '100', '115'], ['41', '41', '41'], ['0', '0', '0']]);
+  // The spent one says its reset in its own line; of the others only the one in use.
+  assert.equal(html.match(/class="nw-reset"/g).length, 1);
+  assert.match(html, /<span class="nw-reset">resets [^<]+<\/span>/);
+});
+
+test('with enough clients the list can be searched and put in order', () => {
+  const many = ['Build server', 'Laptop', 'Desktop', 'Phone', 'CI runner', 'Whombat'].map((label) => ({ id: label.toLowerCase().replace(/ /g, '-'), label, key: `fbx_${label.length}abcdefghijklmnop` }));
+  const windows = { laptop: [win({ percent: 90 })], phone: [win({ percent: 30 }), win({ percent: 55 })] };
+  const page = clients({ 'named-clients': many }, { usage: usageOf(windows, { desktop: '2026-12-25T10:00:00Z', phone: '2026-12-24T10:00:00Z' }) });
+  const order = () => [...page.html().matchAll(/data-config-act="named-setup" data-id="([^"]+)"/g)].map((m) => m[1]);
+  assert.match(page.html(), /id="named-filter"/);
+  assert.deepEqual(order(), many.map((c) => c.id));
+
+  page.named.sort = 'name';
+  assert.deepEqual(order(), ['build-server', 'ci-runner', 'desktop', 'laptop', 'phone', 'whombat']);
+  page.named.sort = 'used';
+  assert.deepEqual(order().slice(0, 2), ['laptop', 'phone']);
+  page.named.sort = 'recent';
+  assert.deepEqual(order().slice(0, 2), ['desktop', 'phone']);
+
+  // By name or by id, whatever the case.
+  page.named.sort = '';
+  page.named.filter = 'RUN';
+  assert.deepEqual(order(), ['ci-runner']);
+  page.named.filter = 'nothing like it';
+  assert.deepEqual(order(), []);
+  assert.ok(page.visible().includes('No client matches.'));
+  // The field stays while it holds text, so the search can be undone.
+  assert.match(page.html(), /id="named-filter"[^>]* value="nothing like it"/);
+});
+
+test('a short list has no search field', () => {
+  const page = clients({ 'named-clients': [laptop, whombat] });
+  assert.doesNotMatch(page.html(), /named-filter/);
+});
+
+test('a limits line is read as it is written, and written as it is read', () => {
+  const { run } = clients({});
+  const read = (text) => JSON.parse(run(`JSON.stringify(parseLimitLine(${JSON.stringify(text)}))`));
+  assert.deepEqual(read('$2 every 5h'), { usd: 2, every: '5h' });
+  assert.deepEqual(read('$20 every week'), { usd: 20, every: 'week' });
+  assert.deepEqual(read('5M tokens every day'), { tokens: 5000000, every: 'day' });
+  assert.deepEqual(read('300k tokens every 24 hours'), { tokens: 300000, every: '24h' });
+  assert.deepEqual(read('500 requests every month'), { requests: 500, every: 'month' });
+  assert.deepEqual(read('  $5  every day on claude-opus-*, claude-fable-* '), { usd: 5, every: 'day', models: ['claude-opus-*', 'claude-fable-*'] });
+  for (const bad of ['2 every 5h', '$0 every day', '$2 every 5', '$2 every 200h', '$2 every 0h', '$2 every 2 day', '1.5 tokens every day', 'every day', '$2']) {
+    assert.equal(typeof read(bad), 'string', bad);
+  }
+  for (const line of [{ usd: 2, every: '5h' }, { usd: 0.5, every: 'week' }, { tokens: 5000000, every: 'day' }, { requests: 500, every: '24h' }, { usd: 5, every: 'day', models: ['claude-opus-*', 'gpt-6-*'] }]) {
+    assert.deepEqual(read(run(`limitLineText(${JSON.stringify(line)})`)), line);
+  }
+  const boost = (text) => JSON.parse(run(`JSON.stringify(parseBoost(${JSON.stringify(text)}))`));
+  assert.deepEqual(boost('$10 until 2026-12-31'), { usd: 10, until: '2026-12-31' });
+  assert.deepEqual(boost('$10, 2M tokens until 2026-12-31'), { usd: 10, tokens: 2000000, until: '2026-12-31' });
+  assert.equal(typeof boost('$10'), 'string');
+  assert.equal(typeof boost('$10 until next week'), 'string');
+  assert.equal(run(`boostText(${JSON.stringify({ usd: 10, tokens: 2000000, until: '2026-12-31' })})`), '$10, 2000000 tokens until 2026-12-31');
+});
+
+test('the Limits form shows a limits list, what runs at once and a boost, and saves them', async () => {
+  const bao = { ...laptop, limits: [{ usd: 2, every: '5h' }, { usd: 5, every: 'day', models: ['claude-opus-*'] }], 'max-parallel': 2, boost: { usd: 10, until: '2026-12-31' }, 'future-field': 'keep-me' };
+  const page = clients({ 'named-clients': [bao, { ...whombat, limits: [] }] });
+  page.named.limits = 'laptop';
+  assert.match(page.html(), /<textarea id="limit-limits" name="limits"[^>]*>\$2 every 5h\n\$5 every day on claude-opus-\*<\/textarea>/);
+  assert.match(page.html(), /id="limit-max-parallel"[^>]*value="2"/);
+  assert.match(page.html(), /id="limit-boost"[^>]*value="\$10 until 2026-12-31"/);
+  // An empty list is a choice of its own, so the form says it.
+  page.named.limits = 'whombat-cybex';
+  assert.match(page.html(), /<textarea id="limit-limits"[^>]*>none<\/textarea>/);
+
+  const form = (id, overrides) => `(() => { const elements = {}; for (const [k] of LIMITS) elements[k] = { value: '' };
+    for (const [k, v] of Object.entries(${JSON.stringify(overrides)})) elements[k].value = v;
+    return { dataset: { id: ${JSON.stringify(id)} }, elements, querySelector: () => null, ownerDocument: { getElementById: () => null } }; })()`;
+
+  // A line that cannot be read is named by its number, and what was typed stays.
+  page.named.limits = 'laptop';
+  await page.run(`saveLimits(${form('laptop', { limits: '$2 every 5h\ntwo dollars a day', 'max-parallel': '2' })})`);
+  assert.equal(page.saves.length, 0);
+  assert.match(page.named.limitsError, /^Limits, line 2: write it as/);
+  assert.match(page.html(), /two dollars a day<\/textarea>/);
+
+  await page.run(`saveLimits(${form('laptop', { limits: '$3 every 5h\n\n1M tokens every day', 'max-parallel': '0', boost: '$5 until 2027-01-15' })})`);
+  assert.equal(page.saves.length, 1);
+  const [saved] = page.saves[0]['named-clients'];
+  assert.deepEqual(saved.limits, [{ usd: 3, every: '5h' }, { tokens: 1000000, every: 'day' }]);
+  assert.equal(saved['max-parallel'], 0);
+  assert.deepEqual(saved.boost, { usd: 5, until: '2027-01-15' });
+  assert.equal(saved['future-field'], 'keep-me');
+
+  // Emptied fields leave the settings; "none" keeps an empty list.
+  page.named.limits = 'laptop';
+  page.named.limitsDraft = null;
+  await page.run(`saveLimits(${form('laptop', { limits: 'none' })})`);
+  const [again] = page.saves[1]['named-clients'];
+  assert.deepEqual(again.limits, []);
+  assert.ok(!('boost' in again) && !('max-parallel' in again));
+  page.named.limits = 'laptop';
+  page.named.limitsDraft = null;
+  await page.run(`saveLimits(${form('laptop', {})})`);
+  assert.ok(!('limits' in page.saves[2]['named-clients'][0]));
+});
+
+test('Config, Access has a switch for the agent tools, and it changes only mcp.enabled', () => {
+  const off = clients({ 'named-clients': [laptop] });
+  off.run('S.config.secrets = {}');
+  const html = off.run('configAccessHTML()');
+  assert.ok(html.includes('Tools for agents (MCP)'));
+  assert.match(html, /id="setting-mcp-enabled"[^>]*role="switch"[^>]*aria-checked="false"/);
+  assert.ok(html.includes('data-path="[&quot;mcp&quot;,&quot;enabled&quot;]"'));
+  assert.deepEqual(JSON.parse(JSON.stringify(off.run('configChanges()'))), {}, 'looking changes nothing');
+  off.run("configSet(['mcp', 'enabled'], !configGet(['mcp', 'enabled']))");
+  assert.deepEqual(JSON.parse(JSON.stringify(off.run('configChanges()'))), { mcp: { enabled: true } });
+  assert.match(off.run('configAccessHTML()'), /id="setting-mcp-enabled"[^>]*aria-checked="true"/);
+
+  // Who may see accounts by name is set in the YAML file; the switch keeps it.
+  const on = clients({ mcp: { enabled: true, 'account-details': ['laptop'] }, 'named-clients': [laptop] });
+  on.run('S.config.secrets = {}');
+  assert.match(on.run('configAccessHTML()'), /id="setting-mcp-enabled"[^>]*aria-checked="true"/);
+  on.run("configSet(['mcp', 'enabled'], !configGet(['mcp', 'enabled']))");
+  assert.deepEqual(JSON.parse(JSON.stringify(on.run('configChanges()'))), { mcp: { enabled: false, 'account-details': ['laptop'] } });
+});

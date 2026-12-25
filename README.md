@@ -147,7 +147,7 @@ Everything is served from the binary at `/`, with no external requests.
 </tr>
 </table>
 
-There is also a Models page with the route order for every model, a playground that can show what Fusebox would send without sending it, a privacy button that hides emails and keys for screenshots, a command palette (<kbd>⌘K</kbd>), light and dark themes, and English and Chinese. See [the dashboard](docs/dashboard.md) for all of it.
+There is also a Models page with the route order for every model, a playground that can show what Fusebox would send without sending it, a privacy button that hides emails and keys for screenshots, a command palette (<kbd>⌘K</kbd>), light and dark themes, and English, Vietnamese and Chinese. See [the dashboard](docs/dashboard.md) for all of it.
 
 <sub>Screenshots use sample data.</sub>
 
