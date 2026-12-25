@@ -1349,6 +1349,11 @@
       "The tools only read.": "Các công cụ này chỉ đọc.",
       "How to add them to each tool is under a client’s Set up.": "Cách thêm vào từng tool nằm trong mục Thiết lập của client.",
       "Which clients may see accounts by name is account-details in the YAML file.": "Client nào được xem tài khoản theo tên thì đặt ở account-details trong tệp YAML.",
+      "write it as “$2 every 5h”, “5M tokens every day” or “500 requests every week”": "hãy ghi theo dạng “$2 every 5h”, “5M tokens every day” hoặc “500 requests every week”",
+      "the window is 1h to 168h, day, week or month": "khoảng thời gian là 1h đến 168h, day, week hoặc month",
+      "write it as “$10 until 2026-12-31”": "hãy ghi theo dạng “$10 until 2026-12-31”",
+      "name each of dollars, tokens and requests once": "đô la, token và request mỗi loại chỉ ghi một lần",
+      "enter a whole number, or leave it empty": "hãy nhập một số nguyên, hoặc để trống",
     },
     patterns: [
       // Watch-only Antigravity accounts
@@ -1570,6 +1575,9 @@
       [/^usage totals are stale$/, 'số liệu mức dùng đã cũ'],
       [/^the usage database is unavailable$/, 'không đọc được cơ sở dữ liệu mức dùng'],
       [/^(?:([\d,]+) of )?([\d,]+) at once$/, (m, running, max) => (running ? `${running} / ${max} cùng lúc` : `tối đa ${max} cùng lúc`)],
+      // What the Limits form says about a field it cannot read
+      [/^(\d{4}-\d{2}-\d{2}) is not a day$/, '$1 không phải là một ngày có thật'],
+      [/^([A-Z][^:]*?)(?:, line (\d+))?: (enter a whole number, or leave it empty|write it as “.+|the window is 1h to 168h, day, week or month|\d{4}-\d{2}-\d{2} is not a day|name each of dollars, tokens and requests once)\.$/, (m, field, line, why) => `${T(field)}${line ? `, dòng ${line}` : ''}: ${T(why)}.`],
     ],
     sentenceJoin: ' ',
   };

@@ -756,3 +756,133 @@ test('Config, Access has a switch for the agent tools, and it changes only mcp.e
   on.run("configSet(['mcp', 'enabled'], !configGet(['mcp', 'enabled']))");
   assert.deepEqual(JSON.parse(JSON.stringify(on.run('configChanges()'))), { mcp: { enabled: false, 'account-details': ['laptop'] } });
 });
+
+// --- The Limits form and the config agree: both read tests/fixtures/hibox-limits-form.json ---
+
+const formCases = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures/hibox-limits-form.json'), 'utf8'));
+const plain = (value) => JSON.parse(JSON.stringify(value));
+
+test('every line the form writes is read back as the same limit', () => {
+  const { run } = clients({});
+  const parse = (text) => plain(run(`parseLimitLine(${JSON.stringify(text)})`));
+  const write = (value) => run(`limitLineText(${JSON.stringify(value)})`);
+  for (const { text, value } of formCases.lines) {
+    assert.deepEqual(parse(text), value, text);
+    assert.equal(write(value), text, `written as it is read: ${text}`);
+  }
+  // What a person may type besides: short forms, other spacing, other case.
+  for (const { text, value } of formCases.also_read) {
+    assert.deepEqual(parse(text), value, text);
+    assert.deepEqual(parse(write(value)), value, `once saved, "${text}" is read the same again`);
+  }
+});
+
+test('a line the config would refuse is refused in the form, with a reason', () => {
+  const { run } = clients({});
+  for (const text of formCases.refused.lines_text) {
+    const answer = run(`parseLimitLine(${JSON.stringify(text)})`);
+    assert.equal(typeof answer, 'string', `"${text}" was read as ${JSON.stringify(answer)}`);
+    assert.match(answer, /^(write it as|the window is)/, text);
+  }
+  // Which of the two reasons: the amount, or the window.
+  assert.match(run('parseLimitLine("$2 every 169h")'), /^the window is 1h to 168h/);
+  assert.match(run('parseLimitLine("$2 every hour")'), /^the window is 1h to 168h/);
+  assert.match(run('parseLimitLine("$0 every day")'), /^write it as/);
+});
+
+test('an extra is read and written the same, and a wrong one says what is wrong', () => {
+  const { run } = clients({});
+  const parse = (text) => run(`parseBoost(${JSON.stringify(text)})`);
+  for (const { text, value } of formCases.boosts) {
+    assert.deepEqual(plain(parse(text)), value, text);
+    assert.equal(run(`boostText(${JSON.stringify(value)})`), text);
+  }
+  for (const text of formCases.refused.boosts_text) assert.equal(typeof parse(text), 'string', `"${text}" was read as ${JSON.stringify(parse(text))}`);
+  // A day the calendar does not have is named, not moved to the next month.
+  assert.equal(parse('$10 until 2026-02-31'), '2026-02-31 is not a day');
+  assert.equal(parse('$10 until 2027-02-29'), '2027-02-29 is not a day');
+  assert.equal(parse('$10 until 2026-13-01'), '2026-13-01 is not a day');
+  // Two amounts in one unit: the first would be lost without a word.
+  assert.equal(parse('$10, $5 until 2026-12-31'), 'name each of dollars, tokens and requests once');
+  assert.equal(parse('$10 until tomorrow'), 'write it as “$10 until 2026-12-31”');
+});
+
+test('a very small amount is written in digits the form can read back', () => {
+  const { run } = clients({});
+  assert.equal(run('limitLineText({ usd: 0.000000001, every: "day" })'), '$0.000000001 every day');
+  assert.equal(run('limitLineText({ usd: 0.00000025, every: "day" })'), '$0.00000025 every day');
+  assert.equal(run('limitLineText({ usd: 0.5, every: "day" })'), '$0.5 every day');
+  assert.equal(run('limitLineText({ usd: 1200, every: "month" })'), '$1200 every month');
+  assert.equal(run('boostText({ usd: 0.000000001, until: "2026-12-31" })'), '$0.000000001 until 2026-12-31');
+});
+
+test('the form names the line that is wrong, and saves nothing', async () => {
+  const page = clients({ 'named-clients': [laptop] });
+  page.named.limits = 'laptop';
+  const form = (overrides) => `(() => { const elements = {}; for (const [k] of LIMITS) elements[k] = { value: '' };
+    for (const [k, v] of Object.entries(${JSON.stringify(overrides)})) elements[k].value = v;
+    return { dataset: { id: 'laptop' }, elements, querySelector: () => null, ownerDocument: { getElementById: () => null } }; })()`;
+  await page.run(`saveLimits(${form({ limits: '$2 every 5h\n\n$20 every fortnight\n$5 every day' })})`);
+  assert.equal(page.named.limitsError, 'Limits, line 2: write it as “$2 every 5h”, “5M tokens every day” or “500 requests every week”.');
+  await page.run(`saveLimits(${form({ limits: '$2 every 500h' })})`);
+  assert.equal(page.named.limitsError, 'Limits: the window is 1h to 168h, day, week or month.', 'one line needs no number');
+  await page.run(`saveLimits(${form({ boost: '$10 until 2026-02-31' })})`);
+  assert.equal(page.named.limitsError, 'Extra for now: 2026-02-31 is not a day.');
+  await page.run(`saveLimits(${form({ 'max-parallel': '1.5' })})`);
+  assert.equal(page.named.limitsError, 'Requests at once: enter a whole number, or leave it empty.');
+  await page.run(`saveLimits(${form({ 'max-parallel': '-1' })})`);
+  assert.equal(page.named.limitsError, 'Requests at once: enter a whole number, or leave it empty.');
+  assert.deepEqual(page.saves, [], 'nothing was saved');
+  assert.deepEqual(page.dryRuns, [], 'and nothing was sent to be checked');
+});
+
+test('typing in the find field redraws the list and leaves the cursor where it was', () => {
+  const many = ['Build server', 'Laptop', 'Desktop', 'Phone', 'CI runner', 'Whombat'].map((label) => ({ id: label.toLowerCase().replace(/ /g, '-'), label, key: `fbx_${label.length}abcdefghijklmnop` }));
+  const listeners = {};
+  const patched = [];
+  const redrawn = { focused: 0, range: null, focus() { this.focused++; }, setSelectionRange(a, b) { this.range = [a, b]; } };
+  const page = clients({ 'named-clients': many }, { extra: {
+    document: { addEventListener(type, fn) { (listeners[type] ??= []).push(fn); }, getElementById: (id) => (id === 'named-filter' || id === 'named-sort' ? redrawn : null), activeElement: null },
+    patch: (id, html) => patched.push([id, html()]),
+  } });
+  // An element as the listeners ask of it: one that is in no form and no list.
+  const fire = (type, event) => { for (const fn of listeners[type]) fn({ ...event, target: { closest: () => null, matches: () => false, dataset: {}, ...event.target } }); };
+
+  fire('input', { target: { id: 'named-filter', value: 'top', selectionStart: 2 } });
+  assert.equal(page.named.filter, 'top');
+  assert.equal(patched.length, 1);
+  assert.equal(patched[0][0], 'named-clients', 'only the list is redrawn, not the page');
+  const shown = [...patched[0][1].matchAll(/data-config-act="named-setup" data-id="([^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(shown, ['laptop', 'desktop']);
+  assert.equal(redrawn.focused, 1, 'the new field has the focus');
+  assert.deepEqual(redrawn.range, [2, 2], 'and the cursor is where it was');
+
+  // Choosing an order redraws too, and has no cursor to put back.
+  redrawn.range = null;
+  fire('input', { target: { id: 'named-sort', value: 'name' } });
+  assert.equal(page.named.sort, 'name');
+  assert.equal(patched.length, 2);
+  assert.equal(redrawn.range, null);
+  assert.deepEqual([...patched[1][1].matchAll(/data-config-act="named-setup" data-id="([^"]+)"/g)].map((m) => m[1]), ['desktop', 'laptop'], 'found and in order at once');
+
+  // Enter in the field must not send the settings form it sits in; elsewhere it is left alone.
+  let stopped = 0;
+  fire('keydown', { key: 'Enter', target: { id: 'named-filter' }, preventDefault() { stopped++; } });
+  assert.equal(stopped, 1);
+  fire('keydown', { key: 'a', target: { id: 'named-filter' }, preventDefault() { stopped++; } });
+  fire('keydown', { key: 'Enter', target: { id: 'named-label' }, preventDefault() { stopped++; } });
+  assert.equal(stopped, 1);
+});
+
+test('the client closest to a limit comes first, and one without limits last', () => {
+  const list = ['a', 'b', 'c', 'd'].map((id) => ({ id, label: id.toUpperCase(), key: `fbx_${id}abcdefghijklmnopqrs` }));
+  const windows = { a: [win({ percent: 10 }), win({ percent: 70 })], b: [win({ percent: 95 })], c: [win({ percent: 130, reached: true })] };
+  const page = clients({ 'named-clients': list }, { usage: usageOf(windows) });
+  assert.deepEqual(list.map((c) => page.run(`namedFullest(${JSON.stringify(c)})`)), [70, 95, 130, 0], 'the fullest of its limits, and nothing for none');
+  page.named.sort = 'used';
+  assert.deepEqual(plain(page.run('namedShown(S.config.values["named-clients"]).map((c) => c.id)')), ['c', 'b', 'a', 'd']);
+  page.named.sort = '';
+  assert.deepEqual(plain(page.run('namedShown(S.config.values["named-clients"]).map((c) => c.id)')), ['a', 'b', 'c', 'd'], 'unordered, it is the order of the config');
+  page.named.sort = 'no-such-order';
+  assert.deepEqual(plain(page.run('namedShown(S.config.values["named-clients"]).map((c) => c.id)')), ['a', 'b', 'c', 'd'], 'an order it does not know changes nothing');
+});

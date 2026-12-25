@@ -294,3 +294,18 @@ test('the command palette offers each other language', () => {
   assert.deepEqual(offered('vi'), [['en', 'Language: English', 'Switch to English'], ['zh', 'Language: 中文', '切换到中文']]);
   assert.match(source, /case 'language': return window\.fuseboxLanguage\?\.set\(it\.id\);/);
 });
+
+test('what the Limits form says about a wrong field reads in Vietnamese and Chinese', () => {
+  const vi = load(['vi-VN']).FUSEBOX_I18N.tr;
+  const zh = load().FUSEBOX_I18N.tr;
+  assert.equal(vi('Limits, line 2: write it as “$2 every 5h”, “5M tokens every day” or “500 requests every week”.'),
+    'Hạn mức, dòng 2: hãy ghi theo dạng “$2 every 5h”, “5M tokens every day” hoặc “500 requests every week”.');
+  assert.equal(vi('Limits: the window is 1h to 168h, day, week or month.'), 'Hạn mức: khoảng thời gian là 1h đến 168h, day, week hoặc month.');
+  assert.equal(vi('Extra for now: 2026-02-31 is not a day.'), 'Cấp thêm tạm thời: 2026-02-31 không phải là một ngày có thật.');
+  assert.equal(vi('Extra for now: name each of dollars, tokens and requests once.'), 'Cấp thêm tạm thời: đô la, token và request mỗi loại chỉ ghi một lần.');
+  assert.equal(vi('Extra for now: write it as “$10 until 2026-12-31”.'), 'Cấp thêm tạm thời: hãy ghi theo dạng “$10 until 2026-12-31”.');
+  assert.equal(vi('Requests at once: enter a whole number, or leave it empty.'), 'Số request cùng lúc: hãy nhập một số nguyên, hoặc để trống.');
+  assert.equal(zh('Limits, line 2: the window is 1h to 168h, day, week or month.'), '限额第 2 行：窗口为 1h 到 168h、day、week 或 month。');
+  assert.equal(zh('Extra for now: 2026-02-31 is not a day.'), '临时追加：2026-02-31 不是有效日期。');
+  assert.equal(zh('Requests at once: enter a whole number, or leave it empty.'), '同时请求数：请输入整数，或留空。');
+});

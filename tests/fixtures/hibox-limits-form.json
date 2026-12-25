@@ -1,0 +1,96 @@
+{
+  "about": "What the dashboard's Limits form writes, and what the config takes. Read by tests/ui-named-clients.test.cjs (the form) and src/policy/limits_tests.rs (the config), so the two cannot drift apart.",
+  "lines": [
+    { "text": "$2 every 5h", "value": { "usd": 2, "every": "5h" } },
+    { "text": "$0.5 every 1h", "value": { "usd": 0.5, "every": "1h" } },
+    { "text": "$20 every 168h", "value": { "usd": 20, "every": "168h" } },
+    { "text": "$20 every week", "value": { "usd": 20, "every": "week" } },
+    { "text": "$100 every month", "value": { "usd": 100, "every": "month" } },
+    { "text": "$0.000000001 every day", "value": { "usd": 0.000000001, "every": "day" } },
+    { "text": "5000000 tokens every day", "value": { "tokens": 5000000, "every": "day" } },
+    { "text": "1 tokens every day", "value": { "tokens": 1, "every": "day" } },
+    { "text": "500 requests every week", "value": { "requests": 500, "every": "week" } },
+    { "text": "$5 every day on claude-opus-*", "value": { "usd": 5, "every": "day", "models": ["claude-opus-*"] } },
+    { "text": "300 requests every 24h on claude-opus-*, gpt-6-*", "value": { "requests": 300, "every": "24h", "models": ["claude-opus-*", "gpt-6-*"] } }
+  ],
+  "also_read": [
+    { "text": "5M tokens every day", "value": { "tokens": 5000000, "every": "day" } },
+    { "text": "300k tokens every day", "value": { "tokens": 300000, "every": "day" } },
+    { "text": "1.5M tokens every week", "value": { "tokens": 1500000, "every": "week" } },
+    { "text": "1 request every day", "value": { "requests": 1, "every": "day" } },
+    { "text": "  $2   every   5 hours  ", "value": { "usd": 2, "every": "5h" } },
+    { "text": "$2 EVERY 05H", "value": { "usd": 2, "every": "5h" } },
+    { "text": "$ 2 every Day", "value": { "usd": 2, "every": "day" } },
+    { "text": "$5 every day on claude-opus-* ,, gpt-6-astra ,", "value": { "usd": 5, "every": "day", "models": ["claude-opus-*", "gpt-6-astra"] } }
+  ],
+  "boosts": [
+    { "text": "$10 until 2026-12-31", "value": { "usd": 10, "until": "2026-12-31" } },
+    { "text": "2000000 tokens until 2027-01-15", "value": { "tokens": 2000000, "until": "2027-01-15" } },
+    { "text": "100 requests until 2028-02-29", "value": { "requests": 100, "until": "2028-02-29" } },
+    { "text": "$10, 2000000 tokens until 2026-12-31", "value": { "usd": 10, "tokens": 2000000, "until": "2026-12-31" } }
+  ],
+  "refused": {
+    "lines_text": [
+      "$0 every day",
+      "0 tokens every day",
+      "0 requests every week",
+      "1.5 tokens every day",
+      "$0.0000000001 every day",
+      "-$2 every day",
+      "$2 every 0h",
+      "$2 every 169h",
+      "$2 every hour",
+      "$2 every 5 day",
+      "$2 every 5m",
+      "$2 every fortnight",
+      "$2",
+      "every day",
+      "2 every day",
+      "$2 tokens every day",
+      "$2, 5M tokens every day"
+    ],
+    "boosts_text": [
+      "until 2026-12-31",
+      "$10",
+      "$0 until 2026-12-31",
+      "0 tokens until 2026-12-31",
+      "$10 until tomorrow",
+      "$10 until 2026-02-31",
+      "$10 until 2027-02-29",
+      "$10 until 2026-13-01",
+      "$10, $5 until 2026-12-31",
+      "1M tokens, 500 tokens until 2026-12-31",
+      "$10 every day until 2026-12-31"
+    ],
+    "limits": [
+      { "usd": 0, "every": "day" },
+      { "usd": -2, "every": "day" },
+      { "usd": 0.0000000001, "every": "day" },
+      { "tokens": 0, "every": "day" },
+      { "requests": 0, "every": "week" },
+      { "tokens": 1.5, "every": "day" },
+      { "usd": 2, "every": "0h" },
+      { "usd": 2, "every": "169h" },
+      { "usd": 2, "every": "hour" },
+      { "usd": 2, "every": "5m" },
+      { "usd": 2, "every": "fortnight" },
+      { "usd": 2 },
+      { "every": "day" },
+      { "usd": 2, "tokens": 5000000, "every": "day" },
+      { "usd": 2, "every": "day", "models": [""] },
+      { "usd": 2, "every": "day", "model": ["claude-opus-*"] }
+    ],
+    "boosts": [
+      { "until": "2026-12-31" },
+      { "usd": 10 },
+      { "usd": 0, "until": "2026-12-31" },
+      { "tokens": 0, "until": "2026-12-31" },
+      { "requests": 0, "until": "2026-12-31" },
+      { "usd": 10, "until": "tomorrow" },
+      { "usd": 10, "until": "2026-02-31" },
+      { "usd": 10, "until": "2027-02-29" },
+      { "usd": 10, "until": "2026-13-01" },
+      { "usd": 10, "every": "day", "until": "2026-12-31" }
+    ]
+  }
+}
