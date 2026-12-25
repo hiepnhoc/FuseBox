@@ -173,7 +173,7 @@ const sharedKeys = () => configGet(['api-keys']) || [];
 // Named clients: a key per machine or tool. Other tools (Whombat, for one) add their own
 // through the same settings API. A row has one thing open at a time.
 const NAMED_ROW = { open: null, setup: null, confirm: null, replace: null, rename: null, renameLabel: '', renameError: '', limits: null, limitsError: '', limitsDraft: null, addresses: null };
-const namedIdle = () => ({ adding: false, label: '', error: '', created: null, replaced: false, shown: {}, ...NAMED_ROW,
+const namedIdle = () => ({ adding: false, label: '', error: '', created: null, replaced: false, shown: {}, filter: '', sort: '', ...NAMED_ROW,
   shared: { naming: null, label: '', error: '', confirm: null } });
 
 // "Whombat · Cybex BV" → "whombat-cybex-bv": lowercase letters, digits and dashes, at most 40, not taken.
@@ -237,6 +237,7 @@ function namedClientsHTML() {
   };
   const created = list.find((client) => client.id === n.created);
   const createdName = created && esc(namedName(created));
+  const shown = namedShown(list);
   const form = `<form class="named-add" id="named-add" novalidate>
       ${namedLabelField('named-label', n.label, n.error, `Shown on the Usage page.${list.length || shared ? '' : '<br>After this, Fusebox only accepts requests with a key.'}`, 'Build server', list.map((client) => client.id))}
       <div class="named-actions"><button type="submit" class="btn primary"${off}>${c.busy ? 'Adding…' : 'Add client'}</button><button type="button" class="btn ghost" data-config-act="named-cancel"${off}>Cancel</button></div></form>`;
@@ -247,7 +248,8 @@ function namedClientsHTML() {
       <div class="setup" data-setup="${esc(created.id)}" data-setup-uid="-new">${setupHTML(created.key, '-new')}</div>
       <div class="named-actions"><button type="button" class="btn sm ghost" data-config-act="named-done">Done</button></div></div>` : ''}
     ${n.adding ? form : ''}
-    ${list.length ? `<div class="named-list">${list.map(row).join('')}</div>` : '<p class="cfg-empty">No clients yet.</p>'}`;
+    ${namedToolsHTML(list)}
+    ${!list.length ? '<p class="cfg-empty">No clients yet.</p>' : shown.length ? `<div class="named-list">${shown.map(row).join('')}</div>` : '<p class="cfg-empty">No client matches.</p>'}`;
 }
 
 function namedRenameForm(client) {
@@ -320,8 +322,46 @@ const LIMITS = [
   ['requests-per-minute', 'Requests a minute', '60', 'int', ''],
   ['tokens-per-day', 'Tokens a day', '5000000', 'int', 'Input and output; cache reads don’t count.'],
   ['usd-per-month', 'Dollars a month', '100', 'num', 'Estimated at API list prices.'],
+  ['limits', 'Limits', '$2 every 5h\n$20 every week\n5M tokens every day', 'limits', 'One a line, and all apply at once: dollars, tokens or requests, then every 5h (1h to 168h), day, week or month. End a line with “on claude-opus-*” to count some models only. Write “none” to take the client out of the default limits.'],
+  ['max-parallel', 'Requests at once', '2', 'int0', '0 takes the client out of the default.'],
+  ['boost', 'Extra for now', '$10 until 2026-12-31', 'boost', 'Added to each limit counted in that unit, until the end of that day.'],
   ['expires', 'Last day', '', 'date', 'The key stops working after this day.'],
 ];
+
+// An amount as the Limits form reads and writes it: "$2", "5000000 tokens", "500 requests".
+// Reading also takes "5M tokens" and "300k tokens". Null when it is none of these.
+function limitAmount(text) {
+  const usd = /^\$\s*(\d+(?:\.\d+)?)$/.exec(text);
+  if (usd) return Number(usd[1]) > 0 ? { usd: Number(usd[1]) } : null;
+  const count = /^(\d+(?:\.\d+)?)\s*([km])?\s*(token|request)s?$/i.exec(text);
+  if (!count) return null;
+  const n = Number(count[1]) * ({ k: 1e3, m: 1e6 }[(count[2] || '').toLowerCase()] || 1);
+  return n > 0 && Number.isInteger(n) ? { [`${count[3].toLowerCase()}s`]: n } : null;
+}
+const limitAmountText = (l) => [l.usd != null ? `$${l.usd}` : '', l.tokens != null ? `${l.tokens} tokens` : '', l.requests != null ? `${l.requests} requests` : ''].filter(Boolean);
+
+// One line of a client's `limits`: "$2 every 5h", "5M tokens every day on claude-opus-*".
+const limitLineText = (l) => `${limitAmountText(l).join(' ')} every ${l.every}${l.models?.length ? ` on ${l.models.join(', ')}` : ''}`;
+// The line as the settings take it, or a string saying what is wrong with it.
+function parseLimitLine(text) {
+  const m = /^(.+?)\s+every\s+(\d+)?\s*(h|hours?|day|week|month)(?:\s+on\s+(.+))?$/i.exec(text.trim());
+  const amount = m && limitAmount(m[1].trim());
+  if (!amount) return 'write it as “$2 every 5h”, “5M tokens every day” or “500 requests every week”';
+  const unit = m[3].toLowerCase();
+  const hours = unit.startsWith('h');
+  if (hours !== (m[2] != null) || (hours && !(Number(m[2]) >= 1 && Number(m[2]) <= 168))) return 'the window is 1h to 168h, day, week or month';
+  const models = (m[4] || '').split(',').map((p) => p.trim()).filter(Boolean);
+  return { ...amount, every: hours ? `${Number(m[2])}h` : unit, ...(models.length ? { models } : {}) };
+}
+
+// A client's `boost`: "$10 until 2026-12-31", "$10, 2000000 tokens until 2026-12-31".
+const boostText = (b) => `${limitAmountText(b).join(', ')} until ${b.until}`;
+function parseBoost(text) {
+  const m = /^(.+?)\s+until\s+(\d{4}-\d{2}-\d{2})$/i.exec(text.trim());
+  const amounts = m ? m[1].split(',').map((p) => limitAmount(p.trim())) : [null];
+  if (amounts.includes(null) || Number.isNaN(new Date(`${m[2]}T00:00:00`).getTime())) return 'write it as “$10 until 2026-12-31”';
+  return { ...Object.assign({}, ...amounts), until: m[2] };
+}
 
 // Why a client's configured daily/monthly budget currently blocks requests, or null when clear.
 function namedBudgetState(client, usage = S.config.clientUsage) {
@@ -478,9 +518,46 @@ function namedWindowsHTML(client) {
       w.unpriced ? `${plural(w.unpriced, 'request')} without a price` : '',
       w.default ? 'default' : '',
     ].filter(Boolean);
-    return `<span class="named-window${cls}">${esc(namedWindowText(w))}${notes.length ? esc(` (${notes.join(', ')})`) : ''}</span>`;
+    // A bar for how much is used, and when an unspent limit is whole again.
+    const pct = Math.max(0, Math.round(Number(w.percent) || 0));
+    const reset = !w.reached && w.resets_at && Number(w.used) > 0 ? namedResetText(w.resets_at) : '';
+    return `<span class="named-window${cls}"><span class="nw-text">${esc(namedWindowText(w))}${notes.length ? esc(` (${notes.join(', ')})`) : ''}</span>
+      <span class="nw-meter" role="img" aria-label="${pct}% used"><i style="width:${Math.min(100, pct)}%"></i></span><span class="nw-pct">${pct}%</span>${reset ? `<span class="nw-reset">${esc(reset)}</span>` : ''}</span>`;
   };
-  return `<span class="meta named-windows">${list.map(chip).join(' · ')}</span>`;
+  return `<span class="meta named-windows">${list.map(chip).join('')}</span>`;
+}
+
+// How close a client is to a limit: its fullest limit, for sorting the list.
+function namedFullest(client) {
+  const usage = S.config.clientUsage;
+  if (usage?.limits?.windows && usage.limits.windows !== 'ready') return 0;
+  return Math.max(0, ...(usage?.windows?.[client.id] || []).map((w) => Number(w.percent) || 0));
+}
+
+// The clients the list shows: those the filter matches (name or id), in the chosen order.
+const NAMED_SORTS = [['', 'As configured'], ['name', 'Name'], ['used', 'Closest to a limit'], ['recent', 'Last used']];
+function namedShown(list) {
+  const n = S.config.named;
+  const q = (n.filter || '').trim().toLowerCase();
+  const shown = q ? list.filter((c) => `${c.label || ''} ${c.id}`.toLowerCase().includes(q)) : [...list];
+  const last = S.config.clientUsage?.last_used || {};
+  const by = {
+    name: (a, b) => (a.label || a.id).localeCompare(b.label || b.id, undefined, { sensitivity: 'base', numeric: true }),
+    used: (a, b) => namedFullest(b) - namedFullest(a),
+    recent: (a, b) => String(last[b.id] || '').localeCompare(String(last[a.id] || '')),
+  }[n.sort];
+  return by ? shown.sort(by) : shown;
+}
+
+// Shown once there are enough clients to lose one in.
+const NAMED_TOOLS_FROM = 6;
+function namedToolsHTML(list) {
+  const n = S.config.named;
+  if (list.length < NAMED_TOOLS_FROM && !n.filter && !n.sort) return '';
+  return `<div class="named-tools"><label class="sr-only" for="named-filter">Find a client</label>
+      <input id="named-filter" class="input" type="search" value="${esc(n.filter || '')}" placeholder="Find a client" autocomplete="off" spellcheck="false">
+      <label class="sr-only" for="named-sort">Order</label>
+      <select id="named-sort" class="input">${NAMED_SORTS.map(([id, label]) => `<option value="${id}"${(n.sort || '') === id ? ' selected' : ''}>${label}</option>`).join('')}</select></div>`;
 }
 
 // "60 a minute · 1.2M of 5M tokens today · $3.10 of $100 this month · until 31 Dec 2026".
@@ -527,15 +604,20 @@ function namedLimitsForm(client) {
   const value = (key, kind) => (draft && Object.hasOwn(draft.fields, key) ? draft.fields[key]
     : kind === 'list' ? (client[key] || []).join(', ')
     : kind === 'map' ? Object.entries(client[key] || {}).map(([p, t]) => `${p} = ${t}`).join(', ')
+    // An empty list is a choice (no limits, not even the defaults), so it is written out.
+    : kind === 'limits' ? (Array.isArray(client[key]) ? client[key].map(limitLineText).join('\n') || 'none' : '')
+    : kind === 'boost' ? (client[key] ? boostText(client[key]) : '')
     : client[key] ?? '');
   const hasUsd = Number(String(value('usd-per-month', 'num')).trim()) > 0;
   const codexUsage = draft && draft.codexUsage != null ? !!draft.codexUsage : !!client['codex-usage'];
   const codexOn = hasUsd && codexUsage;
+  const texts = ['list', 'map', 'boost'];
   return `<form class="named-limits-form" id="limits-form" data-id="${esc(client.id)}" novalidate>
-    <div class="cfg-grid">${LIMITS.map(([key, label, placeholder, kind, help]) => `<div class="field${kind === 'list' || kind === 'map' ? ' wide' : ''}">
+    <div class="cfg-grid">${LIMITS.map(([key, label, placeholder, kind, help]) => `<div class="field${kind === 'list' || kind === 'map' || kind === 'limits' ? ' wide' : ''}">
       <label for="limit-${key}">${esc(label)}</label>
-      <input id="limit-${key}" name="${key}" type="${kind === 'date' ? 'date' : key === 'addresses' && S.private ? 'password' : kind === 'list' || kind === 'map' ? 'text' : 'number'}" ${kind === 'int' ? 'min="1" step="1"' : kind === 'num' ? 'min="0.01" step="0.01"' : ''}
-        value="${esc(String(value(key, kind)))}" placeholder="${esc(placeholder)}" autocomplete="off" spellcheck="false"${off}>
+      ${kind === 'limits' ? `<textarea id="limit-${key}" name="${key}" rows="4" placeholder="${esc(placeholder)}" autocomplete="off" spellcheck="false"${off}>${esc(String(value(key, kind)))}</textarea>`
+    : `<input id="limit-${key}" name="${key}" type="${kind === 'date' ? 'date' : key === 'addresses' && S.private ? 'password' : texts.includes(kind) ? 'text' : 'number'}" ${kind === 'int' ? 'min="1" step="1"' : kind === 'int0' ? 'min="0" step="1"' : kind === 'num' ? 'min="0.01" step="0.01"' : ''}
+        value="${esc(String(value(key, kind)))}" placeholder="${esc(placeholder)}" autocomplete="off" spellcheck="false"${off}>`}
       ${help ? `<small>${esc(help)}</small>` : ''}</div>`).join('')}
       <div class="cfg-toggle wide" id="limit-codex-usage-row"${hasUsd || codexUsage ? '' : ' hidden'}>
         <div><label id="limit-codex-usage-label" for="limit-codex-usage">Monthly budget in Codex</label>
@@ -610,6 +692,26 @@ async function saveLimits(form) {
       updated[key] = map;
     }
     else if (kind === 'date') updated[key] = raw;
+    else if (kind === 'limits' || kind === 'boost') {
+      const lines = kind === 'boost' ? [raw] : raw.toLowerCase() === 'none' ? [] : raw.split('\n').map((l) => l.trim()).filter(Boolean);
+      const read = lines.map(kind === 'boost' ? parseBoost : parseLimitLine);
+      const bad = read.findIndex((line) => typeof line === 'string');
+      if (bad >= 0) {
+        n.limitsError = `${label}${lines.length > 1 ? `, line ${bad + 1}` : ''}: ${read[bad]}.`;
+        render();
+        return form.ownerDocument.getElementById(`limit-${key}`)?.focus();
+      }
+      updated[key] = kind === 'boost' ? read[0] : read;
+    }
+    else if (kind === 'int0') {
+      const num = Number(raw);
+      if (!Number.isInteger(num) || num < 0) {
+        n.limitsError = `${label}: enter a whole number, or leave it empty.`;
+        render();
+        return form.ownerDocument.getElementById(`limit-${key}`)?.focus();
+      }
+      updated[key] = num;
+    }
     else {
       const num = Number(raw);
       if (!(num > 0) || (kind === 'int' && !Number.isInteger(num))) {
@@ -850,6 +952,9 @@ document.addEventListener('submit', (e) => {
   save(form);
 });
 
+// Enter in the find field would send the settings form it sits in.
+document.addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.target.id === 'named-filter') e.preventDefault(); });
+
 // Name fields keep their text in state, so a re-render keeps it; the id preview follows.
 const NAME_FIELDS = { 'named-label': [(n) => n, 'label', 'error'], 'named-rename': [(n) => n, 'renameLabel', 'renameError'], 'shared-label': [(n) => n.shared, 'label', 'error'] };
 document.addEventListener('input', (e) => {
@@ -865,6 +970,17 @@ document.addEventListener('input', (e) => {
         if (S.config.named.limitsDraft) S.config.named.limitsDraft.codexUsage = false;
       }
     }
+    return;
+  }
+  // Finding and ordering clients redraws the list under the field, which keeps its place.
+  if (e.target.id === 'named-filter' || e.target.id === 'named-sort') {
+    const finding = e.target.id === 'named-filter';
+    S.config.named[finding ? 'filter' : 'sort'] = e.target.value;
+    const at = finding ? e.target.selectionStart : null;
+    patch('named-clients', namedClientsHTML);
+    const again = document.getElementById(e.target.id);
+    again?.focus();
+    if (at != null) again?.setSelectionRange?.(at, at);
     return;
   }
   const field = NAME_FIELDS[e.target.id];
@@ -899,7 +1015,9 @@ function configAccessHTML() {
       <p class="cfg-description">Each machine or tool has its own key.${sharedKeys().length ? ' Shared keys from before stay listed until you name them.' : ''} Add and manage them under ${clients}.</p></div>
     <div class="cfg-divider wide"></div>
     ${configField(['management-key'], 'Dashboard key', { type: 'password', wide: true, help: 'Protects the dashboard and management API. With no key, access is limited to localhost.' })}
-    ${configChoice(['management-allow-remote'], 'Remote dashboard access', [[null, 'Default'], [true, 'Allow'], [false, 'Localhost only']], 'Remote access requires a dashboard key, even when allowed.')}</div>`;
+    ${configChoice(['management-allow-remote'], 'Remote dashboard access', [[null, 'Default'], [true, 'Allow'], [false, 'Localhost only']], 'Remote access requires a dashboard key, even when allowed.')}
+    <div class="cfg-divider wide"></div>
+    ${configSwitch(['mcp', 'enabled'], 'Tools for agents (MCP)', 'Lets a client’s key ask this proxy at /mcp which models it can serve, what the key has left and why a request failed. The tools only read. How to add them to each tool is under a client’s Set up. Which clients may see accounts by name is account-details in the YAML file.')}</div>`;
 }
 
 function configRoutingHTML() {

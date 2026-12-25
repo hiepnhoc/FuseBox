@@ -1600,7 +1600,26 @@ button.u-sp-row:hover { background: var(--row-hover); }
 .hook-add .btn { height: 34px; }
 .named-btns { display: flex; gap: 6px; justify-content: flex-end; }
 .named-limits { font-size: 12px; white-space: normal; }
-.named-windows { font-size: 12px; white-space: normal; }
+.named-windows { font-size: 12px; white-space: normal; display: flex; flex-direction: column; gap: 3px; margin-top: 3px; }
+/* Four columns, the same in every row, so the bars of a client line up under each other. */
+.named-window { display: grid; grid-template-columns: minmax(0, 1fr) 120px 38px 190px; align-items: center; gap: 2px 8px; }
+.named-window .nw-text { min-width: 0; }
+.named-window .nw-meter { height: 5px; border-radius: 3px; background: var(--line); overflow: hidden; }
+@media (max-width: 900px) {
+  .named-window { grid-template-columns: 120px 38px minmax(0, 1fr); }
+  .named-window .nw-text { grid-column: 1 / -1; }
+}
+/* A line that only says something, with nothing to measure. */
+.named-window:not(:has(.nw-meter)) { display: block; }
+.named-window .nw-meter i { display: block; height: 100%; border-radius: 3px; background: var(--fg-3); }
+.named-window.warn .nw-meter i { background: var(--warn); }
+.named-window.err .nw-meter i { background: var(--err); }
+.named-window .nw-pct { text-align: right; font-variant-numeric: tabular-nums; }
+.named-window .nw-reset { color: var(--fg-3); }
+.named-tools { display: flex; gap: 10px; align-items: center; padding: 4px 0 10px; }
+.named-tools .input { font-family: var(--sans); }
+.named-tools input { flex: 1 1 200px; max-width: 320px; }
+.named-tools select { flex: 0 0 auto; width: auto; }
 .named-window.warn { color: var(--warn); }
 .named-window.err { color: var(--err); }
 .named-budget { grid-column: 1 / -1; display: flex; flex-direction: column; gap: 2px; padding-top: 2px; min-width: 0; }
