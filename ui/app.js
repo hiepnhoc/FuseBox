@@ -2241,7 +2241,11 @@ function paletteItems(q) {
   act('play', 'Try a model', 'Send a prompt and see which account answers');
   act('theme', `Theme: ${THEMES[S.theme]}`, 'Switch between light, dark and the system’s');
   const lang = window.fuseboxLanguage;
-  if (lang) act('language', lang.current === 'zh' ? 'Language: 中文' : 'Language: English', lang.current === 'zh' ? 'Switch to English' : '切换到中文');
+  // One action for each other language, its hint in that language's own words.
+  const switchTo = { en: 'Switch to English', vi: 'Chuyển sang tiếng Việt', zh: '切换到中文' };
+  for (const [code, name] of Object.entries(lang?.names || {})) {
+    if (code !== lang.current) items.push({ group: 'Actions', kind: 'act', ref: 'language', id: code, label: `Language: ${name}`, hint: switchTo[code] || '', kbd: '' });
+  }
   act('copyurl', 'Copy endpoint URL', location.origin);
   for (const a of accounts.filter((x) => !x.disabled && Object.keys(x.cooldowns || {}).length).slice(0, 3)) {
     items.push({ group: 'Actions', kind: 'act', ref: 'clear', id: a.id, label: 'Clear cooldowns', hint: `${acctLabel(a)} · ${provName(a)}` });
@@ -2328,7 +2332,7 @@ function runPalette(i) {
       return;
     case 'copyurl': return copyText(location.origin).then(() => toast('Endpoint copied'));
     case 'theme': return cycleTheme();
-    case 'language': return window.fuseboxLanguage?.set(window.fuseboxLanguage.current === 'zh' ? 'en' : 'zh');
+    case 'language': return window.fuseboxLanguage?.set(it.id);
     case 'play':
       if (S.route !== 'models') location.hash = '#/models';
       return setTimeout(() => { if (!S.play) $('[data-act="open-play"]')?.click(); else $('#play-prompt')?.focus(); }, 50);

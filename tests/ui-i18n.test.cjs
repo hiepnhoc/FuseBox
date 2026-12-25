@@ -183,3 +183,114 @@ test('blocked client budget explanations translate cleanly into Chinese', () => 
   );
 });
 
+
+// --- Vietnamese, and the name people see ---
+
+function dictionary(lang) {
+  const window = {};
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, `../ui/i18n-${lang}.js`), 'utf8'), { window });
+  return window.FUSEBOX_I18N[lang];
+}
+
+test('the browser language picks Vietnamese, the first language it knows wins, and a saved choice wins', () => {
+  assert.equal(load(['vi-VN']).fuseboxLanguage.current, 'vi');
+  assert.equal(load(['vi']).fuseboxLanguage.current, 'vi');
+  assert.equal(load(['fr-FR', 'vi-VN', 'zh-CN']).fuseboxLanguage.current, 'vi');
+  assert.equal(load(['zh-TW', 'vi-VN']).fuseboxLanguage.current, 'zh');
+  assert.equal(load(['vi-VN'], 'en').fuseboxLanguage.current, 'en');
+  assert.equal(load(['en-GB'], 'vi').fuseboxLanguage.current, 'vi');
+  assert.deepEqual({ ...load().fuseboxLanguage.names }, { en: 'English', vi: 'Tiếng Việt', zh: '中文' });
+  assert.match(fs.readFileSync(path.join(__dirname, '../ui/i18n.js'), 'utf8'), /'\/ui\/i18n-vi\.js'/);
+});
+
+test('Vietnamese covers what Chinese covers: the same strings and the same patterns', () => {
+  const zh = dictionary('zh');
+  const vi = dictionary('vi');
+  const missing = Object.keys(zh.strings).filter((key) => !(key in vi.strings));
+  const extra = Object.keys(vi.strings).filter((key) => !(key in zh.strings));
+  assert.deepEqual(missing, [], 'strings Chinese has and Vietnamese lacks');
+  assert.deepEqual(extra, [], 'strings only Vietnamese has');
+  assert.equal(vi.patterns.length, zh.patterns.length);
+  zh.patterns.forEach(([re], i) => assert.equal(String(vi.patterns[i][0]), String(re), `pattern ${i}`));
+  for (const [key, value] of Object.entries(vi.strings)) {
+    assert.ok(typeof value === 'string' && value.trim(), `"${key}" has a translation`);
+    if (!/[\u4e00-\u9fff]/.test(key)) assert.doesNotMatch(value, /[\u4e00-\u9fff]/, `"${key}" is not Chinese`);
+  }
+  assert.equal(vi.sentenceJoin, ' ', 'Vietnamese sentences keep a space between them');
+});
+
+test('pages, limit lines, dates and sentences read in Vietnamese', () => {
+  const { tr } = load(['vi-VN']).FUSEBOX_I18N;
+  assert.equal(tr('Overview'), 'Tổng quan');
+  assert.equal(tr('Accounts'), 'Tài khoản');
+  assert.equal(tr('Usage'), 'Mức dùng');
+  assert.equal(tr('Config'), 'Cấu hình');
+  assert.equal(tr('  Accounts '), '  Tài khoản ', 'surrounding space is kept');
+  assert.equal(tr('Copy gpt-6-astra'), 'Sao chép gpt-6-astra', 'a model id stays as it is');
+  assert.equal(tr('60 a minute · until Dec 31, 2026 · gpt-*'), '60 request mỗi phút · còn hạn đến 31/12/2026 · gpt-*');
+  assert.equal(tr('Resets Thu 12:39 · in'), 'Làm mới lúc Th 5 12:39 · còn');
+  assert.equal(tr('Thu Oct 8 – Wed Oct 14'), 'Th 5 8/10 – Th 4 14/10');
+  assert.equal(tr('First request of this session. It went to the first available account, and the session stays there from now on. It took two tries.'),
+    'Request đầu tiên của phiên này. Request được chuyển đến tài khoản khả dụng đầu tiên, và từ giờ phiên sẽ ở lại đó. Phải thử hai lần.');
+  assert.equal(tr('Something nobody wrote down'), 'Something nobody wrote down', 'unknown text stays English');
+});
+
+test('a client’s limits, the search field and the Limits form read in Vietnamese and Chinese', () => {
+  const vi = load(['vi-VN']).FUSEBOX_I18N.tr;
+  const zh = load().FUSEBOX_I18N.tr;
+  assert.equal(vi('$1.20 of $2.00 in 5 hours'), '$1.20 / $2.00 trong 5 giờ');
+  assert.equal(vi('1.2M of 5M tokens today'), '1.2M / 5M token hôm nay');
+  assert.equal(vi('12 of 100 requests this week on gpt-*, claude-*'), '12 / 100 request tuần này, chỉ tính gpt-*, claude-*');
+  assert.equal(vi('$20.00 of $20.00 this month (spent, boosted by $10.00)'), '$20.00 / $20.00 tháng này (đã hết, được cấp thêm $10.00)');
+  assert.equal(vi('$0.50 of $2.00 in 5 hours (default, 3 requests without a price)'), '$0.50 / $2.00 trong 5 giờ (mặc định, 3 request chưa có giá)');
+  assert.equal(vi('41% used'), 'đã dùng 41%');
+  assert.equal(vi('resets 15:30'), 'làm mới vào 15:30');
+  assert.equal(vi('1 of 2 at once'), '1 / 2 cùng lúc');
+  assert.equal(vi('2 limits not checked: usage totals are refreshing'), '2 hạn mức chưa được kiểm: số liệu mức dùng đang được tính lại');
+  assert.equal(vi('Find a client'), 'Tìm client');
+  assert.equal(vi('Closest to a limit'), 'Gần chạm hạn mức nhất');
+  assert.equal(vi('No client matches.'), 'Không có client nào khớp.');
+  assert.equal(vi('Requests at once'), 'Số request cùng lúc');
+  assert.equal(vi('Extra for now'), 'Cấp thêm tạm thời');
+  assert.equal(vi('Tools for agents (MCP)'), 'Công cụ cho agent (MCP)');
+
+  assert.equal(zh('$20.00 of $20.00 this month (spent, boosted by $10.00)'), '本月已用 $20.00 / $20.00（已用完，临时追加 $10.00）');
+  assert.equal(zh('2 limits not checked: usage totals are refreshing'), '2 个上限未检查：用量汇总正在刷新');
+  for (const text of ['41% used', 'Find a client', 'Closest to a limit', 'No client matches.', 'Requests at once', 'Extra for now', 'Tools for agents (MCP)', '1 of 2 at once']) {
+    assert.notEqual(zh(text), text, `"${text}" has Chinese`);
+  }
+});
+
+test('the page says HiBox in every language, and names in code stay as they are', () => {
+  for (const languages of [['en-GB'], ['vi-VN'], ['zh-CN']]) {
+    const { show } = load(languages).fuseboxLanguage;
+    assert.equal(show('Fusebox'), 'HiBox');
+    assert.equal(show('FUSEBOX_KEY'), 'FUSEBOX_KEY');
+    assert.equal(show('export FUSEBOX_KEY=abc'), 'export FUSEBOX_KEY=abc');
+    assert.equal(show('x-fusebox-client'), 'x-fusebox-client');
+    assert.equal(show(''), '');
+  }
+  assert.equal(load(['en-GB']).fuseboxLanguage.show('Restart Fusebox to apply changes to port.'), 'Restart HiBox to apply changes to port.');
+  assert.equal(load(['en-GB']).fuseboxLanguage.show('Overview'), 'Overview', 'English text is not touched otherwise');
+  assert.equal(load(['vi-VN']).fuseboxLanguage.show('Restart Fusebox to apply changes to port.'), 'Khởi động lại HiBox để áp dụng thay đổi cho cổng.');
+  assert.equal(load().fuseboxLanguage.show('Restart Fusebox to apply changes to port, log format.'), '重启 HiBox 后，对端口、日志格式的修改才会生效。');
+  // The dictionaries themselves keep the upstream name, so a merge from upstream stays clean.
+  assert.equal(load().FUSEBOX_I18N.tr('Restart Fusebox to apply changes to port, log format.'), '重启 Fusebox 后，对端口、日志格式的修改才会生效。');
+});
+
+test('the command palette offers each other language', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../ui/app.js'), 'utf8');
+  const start = source.indexOf('const switchTo = {');
+  assert.ok(start > 0);
+  const end = source.indexOf('\n  }\n', start);
+  const body = source.slice(start, end + 4);
+  const offered = (current) => {
+    const items = [];
+    const lang = { current, names: { en: 'English', vi: 'Tiếng Việt', zh: '中文' } };
+    new Function('items', 'lang', body)(items, lang);
+    return items.map((it) => [it.id, it.label, it.hint]);
+  };
+  assert.deepEqual(offered('en'), [['vi', 'Language: Tiếng Việt', 'Chuyển sang tiếng Việt'], ['zh', 'Language: 中文', '切换到中文']]);
+  assert.deepEqual(offered('vi'), [['en', 'Language: English', 'Switch to English'], ['zh', 'Language: 中文', '切换到中文']]);
+  assert.match(source, /case 'language': return window\.fuseboxLanguage\?\.set\(it\.id\);/);
+});
