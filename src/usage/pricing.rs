@@ -414,6 +414,31 @@ impl Catalogue {
     pub fn price_cost_only(&self, o: &Observation) -> Option<i64> {
         self.price_with(o, false).cost_nanos
     }
+    /// The rate a provider's model is priced at right now, found as `price` finds it.
+    /// For telling a client what a model costs; costs themselves come from `price`.
+    pub fn rate_now(&self, provider: &str, model: &str) -> Option<&Rate> {
+        let now = chrono::Utc::now().timestamp_millis();
+        let (provider, model, _) = rate_key(provider, model);
+        let normal = normalize_model(&model);
+        let rebuilt;
+        let index = match self.index() {
+            Some(cached) => cached,
+            None => {
+                rebuilt = Index::build(self);
+                &rebuilt
+            }
+        };
+        let candidates = Index::get(&index.exact, provider, &model)
+            .or_else(|| Index::get(&index.normalized, provider, &normal))
+            .unwrap_or(&[]);
+        candidates
+            .iter()
+            .find(|i| {
+                let (start, end) = index.periods[**i];
+                start.is_some_and(|s| s <= now) && end.is_some_and(|end| end.is_none_or(|e| now < e))
+            })
+            .map(|i| &self.rates[*i])
+    }
     fn price_with(&self, o: &Observation, keep_rate: bool) -> Snapshot {
         let mut snapshot = Snapshot {
             cost_nanos: None,

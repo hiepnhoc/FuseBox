@@ -113,6 +113,8 @@ const TOOLS: &[Tool] = &[
                         "type": "array", "items": { "type": "object" },
                         "description": "each limit of this key: unit (usd, tokens, requests), every (5h, day, week, month), limit, used, percent, reached, resets_at",
                     },
+                    "windows_state": { "type": "string", "description": "present while the limits' use is not read yet (refreshing, stale, unavailable, disabled): the numbers in `windows` are not to be trusted then" },
+                    "running": { "type": "integer", "description": "this key's requests in flight right now, counted under max-parallel" },
                     "recent": { "type": "object", "description": "this key's requests still in the request log" },
                     "last_errors": { "type": "array", "items": { "type": "object" } },
                 },
@@ -386,13 +388,19 @@ fn models(app: &App, caller: &Caller, arguments: &Value) -> Result<Value, String
 }
 
 fn my_usage(app: &App, caller: &Caller) -> Value {
+    key_usage(app, caller.identity.as_deref(), caller.client.as_ref())
+}
+
+/// What a key has used and what it has left: the tool's answer, and that of
+/// `GET /v1/hibox/usage`.
+pub(crate) fn key_usage(app: &App, identity: Option<&str>, client: Option<&crate::config::NamedClient>) -> Value {
     let (mut requests, mut ok, mut failed, mut cancelled) = (0u64, 0u64, 0u64, 0u64);
     let mut since = None;
     let mut errors = Vec::new();
     {
         let recent = app.stats.recent.lock();
         // Newest last in the log; the errors are listed newest first.
-        for log in recent.iter().rev().filter(|log| log.key == caller.identity) {
+        for log in recent.iter().rev().filter(|log| log.key.as_deref() == identity) {
             requests += 1;
             since = Some(log.ts);
             match log.status {
@@ -418,7 +426,7 @@ fn my_usage(app: &App, caller: &Caller) -> Value {
         },
         "last_errors": errors,
     });
-    match &caller.client {
+    match client {
         Some(client) => {
             let spend = app.clients.spend(&client.id);
             usage["client"] = (if client.label.is_empty() { &client.id } else { &client.label }).clone().into();
@@ -433,11 +441,20 @@ fn my_usage(app: &App, caller: &Caller) -> Value {
             });
             // Each line of the key's `limits` with its use and when it resets.
             usage["windows"] = json!(app.clients.windows(client));
+            // Until the use is read (the first seconds after a start) the lines say 0.
+            if !client_windows_known(app, &usage["windows"]) {
+                usage["windows_state"] = json!(app.clients.windows_state());
+            }
+            usage["running"] = app.clients.running(&client.id).into();
         }
         // Tokens and spend are counted for named clients only.
         None => usage["note"] = "this key is not a named client, so its tokens and spend are not counted apart".into(),
     }
     usage
+}
+
+fn client_windows_known(app: &App, windows: &Value) -> bool {
+    windows.as_array().is_none_or(Vec::is_empty) || app.clients.windows_state() == crate::policy::AccountingState::Ready
 }
 
 fn accounts(app: &App, arguments: &Value) -> Result<Value, String> {

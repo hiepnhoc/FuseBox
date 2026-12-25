@@ -24,9 +24,10 @@ function load(models, list) {
     input, chips,
   };
   vm.createContext(context);
-  const code = [piece('const esc = (v) =>'), piece('function keyModelsHTML() {'), piece('function keyModelChipsHTML() {'),
+  const code = [piece('const esc = (v) =>'), piece('const PICK_ALL_TITLE ='), piece('function keyModelsHTML() {'),
+    piece('function keyModelsShown() {'), piece('function keyModelChipsHTML() {'),
     piece('const keyModelEntries = () =>'), piece('const upstreamOf = (entry) =>'), piece('const pickedKeyModels = () =>'),
-    piece('function pickKeyModel(id) {'), piece('function syncKeyModelChips() {')].join('\n');
+    piece('function pickKeyModel(id) {'), piece('function pickAllKeyModels(on) {'), piece('function syncKeyModelChips() {')].join('\n');
   vm.runInContext(code, context);
   return (s) => vm.runInContext(s, context);
 }
@@ -65,18 +66,44 @@ test('the list header and loading state render', () => {
   assert.match(html, /api\.example/);
   assert.match(html, /13 models/);
   assert.match(html, /name="key-model-filter"/, 'a filter box appears once the list is long');
+  assert.match(html, /data-act="pick-all-models"[^>]*>Add all</);
+  assert.match(html, /data-act="pick-no-models"[^>]*>Remove all</);
   run('S.keyModels = { status: "loading" }');
   assert.match(run('keyModelsHTML()'), /Asking the server/);
   run('S.keyModels = null');
   assert.equal(run('keyModelsHTML()'), '');
 });
 
+test('Add all puts every listed model in the field once, Remove all takes them out', () => {
+  const run = load('kimi=moonshotai/kimi-k3, my-own', ['mercury-2', 'mercury-3', 'moonshotai/kimi-k3']);
+  run('pickAllKeyModels(true)');
+  assert.equal(run('input.value'), 'kimi=moonshotai/kimi-k3, my-own, mercury-2, mercury-3', 'the aliased one is not added twice');
+  run('pickAllKeyModels(true)');
+  assert.equal(run('input.value'), 'kimi=moonshotai/kimi-k3, my-own, mercury-2, mercury-3', 'a second click changes nothing');
+  run('pickAllKeyModels(false)');
+  assert.equal(run('input.value'), 'my-own', 'an entry written by hand that the server does not list stays');
+});
+
+test('with a filter, Add all and Remove all act on the models shown only', () => {
+  const run = load('llama3:8b', ['mercury-2', 'mercury-3', 'llama3:8b']);
+  run('S.keyModels.filter = "merc"');
+  run('pickAllKeyModels(true)');
+  assert.equal(run('input.value'), 'llama3:8b, mercury-2, mercury-3');
+  run('S.keyModels.filter = "mercury-3"');
+  run('pickAllKeyModels(false)');
+  assert.equal(run('input.value'), 'llama3:8b, mercury-2');
+  run('S.keyModels = { status: "loading" }');
+  run('pickAllKeyModels(true)');
+  assert.equal(run('input.value'), 'llama3:8b, mercury-2', 'nothing to add while the list is loading');
+});
+
 // The same picker on an account page, editing a configured key's list.
 function loadAcct(M) {
-  const context = { S: { modelEdit: M }, ICON: {} };
+  const context = { S: { modelEdit: M }, ICON: {}, patch: () => {}, detailBodyHTML: () => '' };
   vm.createContext(context);
-  const code = [piece('const esc = (v) =>'), piece('const acctModelUniverse = (M) =>'), piece('function acctModelChipsHTML(M) {'),
-    piece('const acctModelEntries = (M) =>')].join('\n');
+  const code = [piece('const esc = (v) =>'), piece('const acctModelUniverse = (M) =>'), piece('const PICK_ALL_TITLE ='),
+    piece('function acctModelsShown(M) {'), piece('function acctModelChipsHTML(M) {'), piece('function acctModelPickerHTML(M) {'),
+    piece('function pickAllAccountModels(on) {'), piece('const acctModelEntries = (M) =>')].join('\n');
   vm.runInContext(code, context);
   return (s) => vm.runInContext(s, context);
 }
@@ -91,4 +118,19 @@ test('the account picker shows configured models the server dropped, marked, and
   assert.deepEqual(JSON.parse(JSON.stringify(run('acctModelEntries(S.modelEdit)'))), [{ name: 'test' }, { name: 'mercury-2', alias: 'fast' }]);
   run('S.modelEdit.filter = "fast"');
   assert.equal((run('acctModelChipsHTML(S.modelEdit)').match(/data-act="acct-pick-model"/g) || []).length, 1, 'the filter also matches aliases');
+});
+
+test('the account picker adds or removes every model shown, and keeps what the filter hides', () => {
+  const M = { id: 'x', status: 'done', list: ['mercury-2', 'mercury-3', 'llama3:8b'], picked: ['test'], aliases: {}, host: 'h', filter: '' };
+  const run = loadAcct(M);
+  assert.match(run('acctModelPickerHTML(S.modelEdit)'), /data-act="acct-pick-all-models"[^>]*>Add all<.*data-act="acct-pick-no-models"[^>]*>Remove all</s);
+  run('pickAllAccountModels(true)');
+  assert.deepEqual([...run('S.modelEdit.picked')], ['test', 'mercury-2', 'mercury-3', 'llama3:8b']);
+  run('S.modelEdit.filter = "merc"');
+  run('pickAllAccountModels(false)');
+  assert.deepEqual([...run('S.modelEdit.picked')], ['test', 'llama3:8b'], 'only the two the filter shows are removed');
+  run('S.modelEdit.filter = ""');
+  run('pickAllAccountModels(false)');
+  assert.deepEqual([...run('S.modelEdit.picked')], []);
+  assert.match(run('acctModelPickerHTML(S.modelEdit)'), /data-act="acct-save-models"[^>]*disabled/, 'nothing picked, nothing to save');
 });

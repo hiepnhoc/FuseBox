@@ -1157,7 +1157,13 @@ fn error_reply(format: Format, status: u16, msg: &str) -> Reply {
 fn denied_reply(format: Format, denied: &crate::policy::Denied) -> Reply {
     let Some(at) = denied.resets_at else { return error_reply(format, denied.status, &denied.message) };
     let mut body = crate::policy::budget_body(format, &denied.message, at);
-    body[LIMIT_HEADERS_KEY] = json!({ "x-should-retry": "false" });
+    let mut headers = json!({ "x-should-retry": "false" });
+    if format == Format::Claude {
+        for (name, value) in crate::policy::limits::claude_rejected(at) {
+            headers[name] = value.into();
+        }
+    }
+    body[LIMIT_HEADERS_KEY] = headers;
     Reply::Error(denied.status, body)
 }
 

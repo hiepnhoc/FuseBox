@@ -131,6 +131,32 @@ has left the window. When several limits are spent, the one that takes longest t
 A line with `models` is checked once the request's model is known, so it is answered by the
 request handler. On the embeddings and media paths its answer is a plain `429` with the same message.
 
+On Anthropic's API (`/v1/messages`) a spent limit also carries
+`anthropic-ratelimit-unified-status: rejected`, `-representative-claim` and `-reset`. Claude Code
+then says "You've hit your session limit · resets 3pm" in place of an API error, stops trying, and
+can pick up again by itself after the reset. It acts on them only when the key is in the form the
+dashboard offers for Claude Code. Claude Code has two names for a limit: HiBox uses the short one
+(`five_hour`) for a limit that is whole again within a day and the weekly one (`seven_day`) for
+the rest. The reset time is the true one either way.
+
+### What every answer tells
+
+A key with a `limits` list gets what is left of it on each answer, refused or not, so a tool can
+show it or slow down before the limit. Only the lines for every model are told, not those with
+`models`, and nothing is sent while the use is not known (the first seconds after a start).
+
+| Header | On | Says |
+|---|---|---|
+| `x-hibox-quota` | every API | each line: `usd;w=5h;limit=2.00;used=1.31;reset=1798200000, tokens;w=day;limit=5000000;used=12000;reset=…` (`reset` is Unix seconds, left out for a limit not used yet) |
+| `x-ratelimit-limit-requests`, `-remaining-requests`, `-reset-requests` and the same three for `-tokens` | OpenAI's (`/v1/chat/completions`, `/v1/responses`) | the fullest `requests` line and the fullest `tokens` line; the reset as OpenAI writes it (`6m0s`) |
+| `anthropic-ratelimit-requests-limit`, `-remaining`, `-reset` and the same three for `tokens` | Anthropic's (`/v1/messages`) | the same two lines; the reset as a time (`2026-12-25T15:30:00Z`) |
+| `anthropic-ratelimit-unified-5h-utilization`, `-5h-reset`, `-5h-status`, the same for `7d`, and `-unified-status`, `-representative-claim`, `-unified-reset` | Anthropic's | what Claude Code shows as its session and weekly limits: the fullest line of a day or less, and the fullest longer one. `allowed_warning` once a `warn-at` mark is passed |
+
+A `usd` line has no header of OpenAI's or Anthropic's own, so it is in `x-hibox-quota` and, for
+Claude Code, in the `unified` ones. Read with Claude Code 2.1 on 2026-12-25: it takes
+`utilization` as a share from 0 to 1 and the reset as Unix seconds. What it then shows was not
+tried against a running Claude Code.
+
 ### Where the numbers come from
 
 HiBox keeps each client's use per model and quarter hour for the last 32 days. It reads it from the
@@ -152,6 +178,15 @@ limits is never held up.
   `limit`, `used`, `percent`, `reached`, `warn`, `resets_at`, `boost`, `unpriced` and `default`;
   `running` has the requests in flight under a `max-parallel`.
 - MCP tool `hibox_my_usage` (the client's own key): the same lines, as `windows`.
+- `GET /v1/hibox/usage` (the client's own key, in a header): the same reading as
+  `hibox_my_usage`, for a script or a tool without MCP. `?format=line` answers one line of text
+  for a status line: `desktop · $1.31/$2.00 5h 65% resets 12-25 15:30 · 12000/5000000 tokens day 0%`.
+  Like `/v1/fusebox/status` it counts as no request, so a key that is out of budget can still
+  read it. A shared key gets its recent requests only: its tokens and spend are not counted apart.
+
+```sh
+curl -s -H "authorization: Bearer $HIBOX_KEY" "<host>/v1/hibox/usage?format=line"
+```
 
 Not changed yet: client keys are still stored as plain text in `config.yaml` and shown in the
 dashboard to whoever holds the management key. The dashboard shows `limits` but does not edit

@@ -28,6 +28,7 @@ use crate::state::App;
 #[cfg(test)]
 mod tests;
 mod tools;
+pub(crate) use tools::key_usage;
 
 /// `mcp:` in config.yaml.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
