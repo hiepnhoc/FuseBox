@@ -21,7 +21,8 @@ mcp:
 accounts by name. Leave it out and every key sees pooled numbers only. `["*"]` gives every
 key that signs in the account tools.
 
-The setting is read without a restart. In the dashboard it goes in **Config → YAML file**.
+The setting is read without a restart. In the dashboard, **Config → Access** has a switch for
+`enabled`; `account-details` goes in **Config → YAML file**.
 The management API takes it as a change to the settings, with the revision it last gave:
 
 ```sh

@@ -190,5 +190,9 @@ curl -s -H "authorization: Bearer $HIBOX_KEY" "<host>/v1/hibox/usage?format=line
 ```
 
 Not changed yet: client keys are still stored as plain text in `config.yaml` and shown in the
-dashboard to whoever holds the management key. The dashboard shows `limits` but does not edit
-them; edit `config.yaml` (HiBox reloads it).
+dashboard to whoever holds the management key.
+
+The dashboard edits them too: a client's **Limits** form under Config, Clients has the list of
+limits, the requests at once and the extra for now. What to write there is in
+[the HiBox dashboard](hibox-dashboard.md#what-to-write-in-the-limits-form). The defaults
+(`client-limits`) are still set in `config.yaml`.
