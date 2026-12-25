@@ -1352,6 +1352,11 @@
       "The tools only read.": "这些工具只读取，不做修改。",
       "How to add them to each tool is under a client’s Set up.": "各工具的添加方法见客户端的“设置”。",
       "Which clients may see accounts by name is account-details in the YAML file.": "哪些客户端可以按名称查看账号，由 YAML 文件中的 account-details 决定。",
+      "write it as “$2 every 5h”, “5M tokens every day” or “500 requests every week”": "请写成“$2 every 5h”、“5M tokens every day”或“500 requests every week”",
+      "the window is 1h to 168h, day, week or month": "窗口为 1h 到 168h、day、week 或 month",
+      "write it as “$10 until 2026-12-31”": "请写成“$10 until 2026-12-31”",
+      "name each of dollars, tokens and requests once": "金额、token 和请求数各只能写一次",
+      "enter a whole number, or leave it empty": "请输入整数，或留空",
     },
     patterns: [
       // Watch-only Antigravity accounts
@@ -1572,6 +1577,9 @@
       [/^usage totals are stale$/, '用量汇总已过期'],
       [/^the usage database is unavailable$/, '用量数据库不可用'],
       [/^(?:([\d,]+) of )?([\d,]+) at once$/, (m, running, max) => (running ? `同时 ${running} / ${max} 个` : `最多同时 ${max} 个`)],
+      // What the Limits form says about a field it cannot read
+      [/^(\d{4}-\d{2}-\d{2}) is not a day$/, '$1 不是有效日期'],
+      [/^([A-Z][^:]*?)(?:, line (\d+))?: (enter a whole number, or leave it empty|write it as “.+|the window is 1h to 168h, day, week or month|\d{4}-\d{2}-\d{2} is not a day|name each of dollars, tokens and requests once)\.$/, (m, field, line, why) => `${T(field)}${line ? `第 ${line} 行` : ''}：${T(why)}。`],
     ],
     sentenceJoin: '',
   };

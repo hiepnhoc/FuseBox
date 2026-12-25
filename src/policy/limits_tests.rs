@@ -436,3 +436,91 @@ async fn new_rows_are_found_by_id_and_a_month_of_rows_by_time() {
     store.shutdown().await.unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// What the dashboard's Limits form writes is what the config takes, and what the form
+/// refuses to write the config refuses to read. Both sides read the same examples:
+/// `tests/ui-named-clients.test.cjs` is the form's half.
+#[test]
+fn the_config_takes_what_the_limits_form_writes_and_refuses_what_it_refuses() {
+    let cases: serde_json::Value =
+        serde_json::from_str(include_str!("../../tests/fixtures/hibox-limits-form.json")).unwrap();
+    let list = |value: &serde_json::Value| value.as_array().expect("a list of examples").clone();
+
+    let mut read = 0;
+    for case in list(&cases["lines"]).into_iter().chain(list(&cases["also_read"])) {
+        let text = case["text"].as_str().unwrap();
+        let limit: Limit = serde_json::from_value(case["value"].clone()).unwrap_or_else(|e| panic!("{text}: {e}"));
+        validate(std::slice::from_ref(&limit), None).unwrap_or_else(|e| panic!("{text}: {e}"));
+        assert_eq!(limit.every.to_string(), case["value"]["every"].as_str().unwrap(), "{text}");
+        // Saved and read again it is the same limit, so the form shows what was saved.
+        let again: Limit = serde_json::from_value(serde_json::to_value(&limit).unwrap()).unwrap();
+        assert_eq!(again, limit, "{text}");
+        read += 1;
+    }
+    assert!(read >= 15, "the examples were read: {read}");
+
+    for case in list(&cases["boosts"]) {
+        let text = case["text"].as_str().unwrap();
+        let boost: Boost = serde_json::from_value(case["value"].clone()).unwrap_or_else(|e| panic!("{text}: {e}"));
+        validate(&[], Some(&boost)).unwrap_or_else(|e| panic!("{text}: {e}"));
+        let again: Boost = serde_json::from_value(serde_json::to_value(&boost).unwrap()).unwrap();
+        assert_eq!(again, boost, "{text}");
+    }
+
+    let refused = &cases["refused"];
+    assert!(list(&refused["limits"]).len() >= 10 && list(&refused["boosts"]).len() >= 8);
+    for case in list(&refused["limits"]) {
+        let taken = serde_json::from_value::<Limit>(case.clone())
+            .map_err(|e| e.to_string())
+            .and_then(|limit| validate(std::slice::from_ref(&limit), None));
+        assert!(taken.is_err(), "the config took {case}");
+    }
+    for case in list(&refused["boosts"]) {
+        let taken = serde_json::from_value::<Boost>(case.clone())
+            .map_err(|e| e.to_string())
+            .and_then(|boost| validate(&[], Some(&boost)));
+        assert!(taken.is_err(), "the config took {case}");
+    }
+}
+
+#[test]
+fn a_window_is_written_as_it_is_read_and_its_length_orders_the_limits() {
+    for text in ["1h", "5h", "24h", "168h", "day", "week", "month"] {
+        let every: Every = text.parse().unwrap();
+        assert_eq!(every.to_string(), text);
+        assert_eq!(String::from(every), text);
+        assert_eq!(serde_json::to_value(every).unwrap(), serde_json::json!(text));
+        assert_eq!(serde_json::from_value::<Every>(serde_json::json!(text)).unwrap(), every);
+    }
+    assert_eq!(" 5h ".parse::<Every>(), Ok(Every::Hours(5)), "space around it is no part of it");
+    for text in ["", "h", "0h", "169h", "-5h", "5.5h", "5H", "5 h", "5hours", "Day", "daily", "2day", "5m", "1w"] {
+        let error = text.parse::<Every>().unwrap_err();
+        assert!(error.contains("is not a window"), "{text}: {error}");
+        assert!(serde_json::from_value::<Every>(serde_json::json!(text)).is_err(), "{text}");
+    }
+    // The longest of a client's limits is the one a boost is added to.
+    let hours = |text: &str| text.parse::<Every>().unwrap().hours();
+    assert_eq!([hours("1h"), hours("5h"), hours("day"), hours("week"), hours("month")], [1, 5, 24, 168, 744]);
+    assert_eq!(hours("168h"), hours("week"));
+    assert!(hours("month") > hours("168h"));
+    assert_eq!(
+        [Every::Hours(1).words(), Every::Hours(5).words(), Every::Day.words()],
+        ["in 1 hour", "in 5 hours", "today"]
+    );
+    assert_eq!([Every::Week.words(), Every::Month.words()], ["this week", "this month"]);
+}
+
+#[test]
+fn a_boost_adds_only_to_its_own_unit() {
+    let boost: Boost =
+        serde_json::from_value(serde_json::json!({ "usd": 10, "tokens": 2_000_000, "until": "2026-12-31" })).unwrap();
+    assert_eq!(boost.extra(Unit::Usd), 10 * u128::from(USD));
+    assert_eq!(boost.extra(Unit::Tokens), 2_000_000);
+    assert_eq!(boost.extra(Unit::Requests), 0, "a unit it does not name gets nothing");
+    let written = serde_json::to_value(&boost).unwrap();
+    assert!(written.get("requests").is_none(), "what was not set is not written: {written}");
+    assert_eq!(written["until"], "2026-12-31");
+    // A name the config does not know is a mistake, not something to ignore.
+    assert!(serde_json::from_value::<Boost>(serde_json::json!({ "usd": 10, "till": "2026-12-31" })).is_err());
+    assert!(serde_json::from_value::<Limit>(serde_json::json!({ "usd": 2, "every": "day", "model": ["a"] })).is_err());
+}

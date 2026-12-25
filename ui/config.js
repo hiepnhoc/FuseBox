@@ -331,14 +331,17 @@ const LIMITS = [
 // An amount as the Limits form reads and writes it: "$2", "5000000 tokens", "500 requests".
 // Reading also takes "5M tokens" and "300k tokens". Null when it is none of these.
 function limitAmount(text) {
-  const usd = /^\$\s*(\d+(?:\.\d+)?)$/.exec(text);
+  // Dollars with at most nine decimals: the settings count in billionths of a dollar.
+  const usd = /^\$\s*(\d+(?:\.\d{1,9})?)$/.exec(text);
   if (usd) return Number(usd[1]) > 0 ? { usd: Number(usd[1]) } : null;
   const count = /^(\d+(?:\.\d+)?)\s*([km])?\s*(token|request)s?$/i.exec(text);
   if (!count) return null;
   const n = Number(count[1]) * ({ k: 1e3, m: 1e6 }[(count[2] || '').toLowerCase()] || 1);
   return n > 0 && Number.isInteger(n) ? { [`${count[3].toLowerCase()}s`]: n } : null;
 }
-const limitAmountText = (l) => [l.usd != null ? `$${l.usd}` : '', l.tokens != null ? `${l.tokens} tokens` : '', l.requests != null ? `${l.requests} requests` : ''].filter(Boolean);
+// A very small amount as digits, not as "1e-9", which the form could not read back.
+const limitNumber = (n) => (Math.abs(Number(n)) < 1e-6 && Number(n) !== 0 ? Number(n).toFixed(9).replace(/0+$/, '') : String(n));
+const limitAmountText = (l) => [l.usd != null ? `$${limitNumber(l.usd)}` : '', l.tokens != null ? `${l.tokens} tokens` : '', l.requests != null ? `${l.requests} requests` : ''].filter(Boolean);
 
 // One line of a client's `limits`: "$2 every 5h", "5M tokens every day on claude-opus-*".
 const limitLineText = (l) => `${limitAmountText(l).join(' ')} every ${l.every}${l.models?.length ? ` on ${l.models.join(', ')}` : ''}`;
@@ -359,7 +362,13 @@ const boostText = (b) => `${limitAmountText(b).join(', ')} until ${b.until}`;
 function parseBoost(text) {
   const m = /^(.+?)\s+until\s+(\d{4}-\d{2}-\d{2})$/i.exec(text.trim());
   const amounts = m ? m[1].split(',').map((p) => limitAmount(p.trim())) : [null];
-  if (amounts.includes(null) || Number.isNaN(new Date(`${m[2]}T00:00:00`).getTime())) return 'write it as “$10 until 2026-12-31”';
+  if (amounts.includes(null)) return 'write it as “$10 until 2026-12-31”';
+  // A day the calendar has: 2026-02-31 would quietly become the third of March.
+  const day = new Date(`${m[2]}T00:00:00Z`);
+  if (Number.isNaN(day.getTime()) || day.toISOString().slice(0, 10) !== m[2]) return `${m[2]} is not a day`;
+  // "$10, $5" would keep the last and drop the first without a word.
+  const units = amounts.map((amount) => Object.keys(amount)[0]);
+  if (new Set(units).size !== units.length) return 'name each of dollars, tokens and requests once';
   return { ...Object.assign({}, ...amounts), until: m[2] };
 }
 
