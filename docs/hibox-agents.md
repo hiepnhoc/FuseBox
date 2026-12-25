@@ -74,7 +74,7 @@ CLI also read. Copy its folder to `~/.agents/skills/hibox` and both find it.
 
 | | |
 |---|---|
-| Tried | `claude plugin validate` on the plugin and on the marketplace file (Claude Code 2.1.334). The one-line install from a checkout, with both `--config` options: the plugin then called `POST <address>/mcp` with `Authorization: Bearer <key>`. |
+| Tried | `claude plugin validate` on the plugin and on the marketplace file (Claude Code 2.1.334). The one-line install, from a checkout and from GitHub by `owner/repo#branch`, with both `--config` options, into an empty settings folder: Claude Code listed the skill and the command, and its MCP check called `POST <address>/mcp` with `Authorization: Bearer <key>`. The address was a listener on the same machine and the key a made-up one, so not yet against a running HiBox. |
 | Taken from each tool's documentation or source on 2026-12-25, not run | The Codex, OpenCode, Gemini CLI, Cursor, Cline, Roo Code and Zed entries, the Cursor link, and the skill folder for Codex and Gemini CLI. |
 
 The tests are `tests/hibox-plugin.test.cjs` (the plugin's files agree with each other and
