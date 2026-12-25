@@ -1,0 +1,24 @@
+{
+  "name": "hibox",
+  "displayName": "HiBox",
+  "description": "Lets the agent ask the HiBox proxy what it can serve, how much quota and budget is left, and why a request failed. Read-only tools, a skill that says when to use them, and /hibox:status.",
+  "author": { "name": "HiBox" },
+  "homepage": "https://github.com/hiepnhoc/FuseBox/blob/kiro/docs/hibox-agents.md",
+  "repository": "https://github.com/hiepnhoc/FuseBox",
+  "keywords": ["proxy", "quota", "models", "mcp"],
+  "userConfig": {
+    "url": {
+      "type": "string",
+      "title": "HiBox address",
+      "description": "Where HiBox runs, with no path and no slash at the end: https://your-name.fly.dev or http://127.0.0.1:8317",
+      "required": true
+    },
+    "key": {
+      "type": "string",
+      "title": "Client key",
+      "description": "A client key from Config, Clients in the HiBox dashboard. Never the management key.",
+      "required": true,
+      "sensitive": true
+    }
+  }
+}

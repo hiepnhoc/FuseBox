@@ -1,0 +1,12 @@
+{
+  "name": "hibox",
+  "owner": { "name": "HiBox" },
+  "metadata": { "description": "Tools for agents whose model requests go through a HiBox proxy." },
+  "plugins": [
+    {
+      "name": "hibox",
+      "source": "./plugins/hibox",
+      "description": "Ask HiBox what it can serve, what quota and budget is left, and why a request failed."
+    }
+  ]
+}
