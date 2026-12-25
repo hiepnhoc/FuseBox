@@ -133,7 +133,7 @@ request handler. On the embeddings and media paths its answer is a plain `429` w
 
 On Anthropic's API (`/v1/messages`) a spent limit also carries
 `anthropic-ratelimit-unified-status: rejected`, `-representative-claim` and `-reset`. Claude Code
-then says "You've hit your session limit · resets 3pm" in place of an API error, stops trying, and
+then says "You've hit your 5-hour limit · resets 2:30pm" in place of an API error, stops trying, and
 can pick up again by itself after the reset. It acts on them only when the key is in the form the
 dashboard offers for Claude Code. Claude Code has two names for a limit: HiBox uses the short one
 (`five_hour`) for a limit that is whole again within a day and the weekly one (`seven_day`) for
@@ -154,8 +154,9 @@ show it or slow down before the limit. Only the lines for every model are told, 
 
 A `usd` line has no header of OpenAI's or Anthropic's own, so it is in `x-hibox-quota` and, for
 Claude Code, in the `unified` ones. Read with Claude Code 2.1 on 2026-12-25: it takes
-`utilization` as a share from 0 to 1 and the reset as Unix seconds. What it then shows was not
-tried against a running Claude Code.
+`utilization` as a share from 0 to 1 and the reset as Unix seconds. Tried the same day with
+Claude Code 2.1.358: with a key in the form the dashboard offers for Claude Code it read both
+limits on every answer. With a plain key it ignored these headers.
 
 ### Where the numbers come from
 
