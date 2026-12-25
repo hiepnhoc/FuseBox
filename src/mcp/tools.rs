@@ -454,8 +454,7 @@ pub(crate) fn key_usage(app: &App, identity: Option<&str>, client: Option<&crate
 }
 
 fn client_windows_known(app: &App, windows: &Value) -> bool {
-    windows.as_array().is_none_or(Vec::is_empty)
-        || app.clients.windows_state() == crate::policy::AccountingState::Ready
+    windows.as_array().is_none_or(Vec::is_empty) || app.clients.windows_state() == crate::policy::AccountingState::Ready
 }
 
 fn accounts(app: &App, arguments: &Value) -> Result<Value, String> {

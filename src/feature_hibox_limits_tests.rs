@@ -79,7 +79,13 @@ async fn a_limits_list_counts_answered_requests_and_refuses_the_one_over() {
 }
 
 /// One request on a path, with the key in the header the path's clients use.
-async fn send(s: &Setup, method: &str, path: &str, key: (&str, &str), body: Option<Value>) -> (u16, reqwest::header::HeaderMap, Value) {
+async fn send(
+    s: &Setup,
+    method: &str,
+    path: &str,
+    key: (&str, &str),
+    body: Option<Value>,
+) -> (u16, reqwest::header::HeaderMap, Value) {
     let http = reqwest::Client::new();
     let url = format!("{}{path}", s.proxy.url);
     let mut rb = if method == "GET" { http.get(url) } else { http.post(url) };
@@ -124,7 +130,8 @@ async fn tools_find_the_models_and_a_key_reads_what_it_has_left() {
         }
         let astra = &data.iter().find(|m| m["model_name"] == "gpt-6-astra").unwrap()["model_info"];
         assert_eq!(astra["mode"], "chat");
-        let (input, output) = (astra["input_cost_per_token"].as_f64().unwrap(), astra["output_cost_per_token"].as_f64().unwrap());
+        let (input, output) =
+            (astra["input_cost_per_token"].as_f64().unwrap(), astra["output_cost_per_token"].as_f64().unwrap());
         assert!(input > 0.0 && input < 0.001 && output > input, "{path}: {astra}");
     }
     // A key sees the models it may use, nothing more.
@@ -151,7 +158,11 @@ async fn tools_find_the_models_and_a_key_reads_what_it_has_left() {
     let (status, headers, body) = send(&s, "POST", "/v1/chat/completions", paced, Some(chat)).await;
     assert_eq!(status, 200, "{body}");
     let quota = header(&headers, "x-hibox-quota").unwrap();
-    assert!(quota.starts_with("requests;w=5h;limit=2;used=1;reset=") && quota.contains(", usd;w=week;limit=50.00;used=0.00"), "{quota}");
+    assert!(
+        quota.starts_with("requests;w=5h;limit=2;used=1;reset=")
+            && quota.contains(", usd;w=week;limit=50.00;used=0.00"),
+        "{quota}"
+    );
     assert_eq!(header(&headers, "x-ratelimit-limit-requests").as_deref(), Some("2"));
     assert_eq!(header(&headers, "x-ratelimit-remaining-requests").as_deref(), Some("1"));
     assert!(header(&headers, "x-ratelimit-reset-requests").unwrap().ends_with('s'));
@@ -191,11 +202,17 @@ async fn tools_find_the_models_and_a_key_reads_what_it_has_left() {
     assert_eq!(header(&headers, "cache-control").as_deref(), Some("no-store"));
     assert_eq!((usage["client"].as_str(), usage["running"].as_u64()), (Some("paced"), Some(0)));
     let windows = usage["windows"].as_array().unwrap();
-    assert_eq!((windows[0]["unit"].as_str(), windows[0]["used"].as_f64(), windows[0]["reached"].as_bool()), (Some("requests"), Some(2.0), Some(true)));
+    assert_eq!(
+        (windows[0]["unit"].as_str(), windows[0]["used"].as_f64(), windows[0]["reached"].as_bool()),
+        (Some("requests"), Some(2.0), Some(true))
+    );
     assert!(windows[1]["used"].as_f64().unwrap() > 0.0 && usage.get("windows_state").is_none(), "{usage}");
     let (status, _, text) = send(&s, "GET", "/v1/hibox/usage?format=line", paced, None).await;
     let text = text.as_str().unwrap();
-    assert!(status == 200 && text.starts_with("paced \u{b7} 2/2 requests 5h 100% resets ") && text.contains(" \u{b7} $0."), "{text}");
+    assert!(
+        status == 200 && text.starts_with("paced \u{b7} 2/2 requests 5h 100% resets ") && text.contains(" \u{b7} $0."),
+        "{text}"
+    );
     let (status, _, usage) = send(&s, "GET", "/v1/hibox/usage", ("authorization", "Bearer client"), None).await;
     assert!(status == 200 && usage["note"].is_string() && usage.get("windows").is_none(), "{usage}");
     assert_eq!(send(&s, "GET", "/v1/hibox/usage", ("authorization", ""), None).await.0, 401);

@@ -51,7 +51,9 @@ pub(super) async fn model(
             let mut body = formats::error_body(
                 Format::Chat,
                 404,
-                &format!("the model `{id}` is not served here, or this key may not use it; GET /v1/models lists the ids"),
+                &format!(
+                    "the model `{id}` is not served here, or this key may not use it; GET /v1/models lists the ids"
+                ),
             );
             body["error"]["code"] = "model_not_found".into();
             (StatusCode::NOT_FOUND, axum::Json(body)).into_response()
@@ -282,8 +284,7 @@ fn limit_pairs(format: Format, windows: &[Window], now: DateTime<Utc>, unified: 
             let Some(w) = w else { continue };
             // An unused rolling limit has nothing to reset; its length from now is the
             // latest it could matter.
-            let resets =
-                w.resets_at.unwrap_or(now + chrono::Duration::hours(i64::from(w.every.hours()))).timestamp();
+            let resets = w.resets_at.unwrap_or(now + chrono::Duration::hours(i64::from(w.every.hours()))).timestamp();
             let name = |field: &str| format!("anthropic-ratelimit-unified-{slot}-{field}");
             out.push((name("utilization"), format!("{:.4}", fraction(w).clamp(0.0, 1.0))));
             out.push((name("reset"), resets.to_string()));
