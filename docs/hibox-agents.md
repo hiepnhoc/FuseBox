@@ -36,6 +36,10 @@ The plugin lives in `plugins/hibox`; `.claude-plugin/marketplace.json` at the to
 repository lists it. To try a change before it is pushed, give `--marketplace` the path of
 your checkout.
 
+The plugin carries no version number of its own, so Claude Code goes by the commit:
+`claude plugin update hibox` brings what the branch has now, `claude plugin configure hibox`
+changes the address or the key, `claude plugin uninstall hibox` removes it.
+
 Without the plugin, the tools alone:
 
 ```sh
