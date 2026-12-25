@@ -33,7 +33,8 @@ Any model works in any tool: HiBox translates between the OpenAI, Anthropic and 
 formats. The full examples and the endpoint list are in [api.md](api.md).
 
 Agents can also ask HiBox about quota, models and failed requests as tool calls: see
-[HiBox as an MCP server](hibox-mcp.md).
+[HiBox as an MCP server](hibox-mcp.md). [HiBox for the agent itself](hibox-agents.md) adds
+that to each tool, and to Claude Code as a plugin in one line.
 
 ## Add a provider
 

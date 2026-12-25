@@ -65,6 +65,16 @@ answered "Unknown tool".
 
 ## Connect Claude Code
 
+The plugin adds the tools, a skill that says when to call them and `/hibox:status`, in one
+line. It and the other tools (OpenCode, Gemini CLI, Cursor, Cline, Roo Code, Zed) are in
+[hibox-agents.md](hibox-agents.md):
+
+```sh
+claude plugin install hibox --marketplace hiepnhoc/FuseBox#kiro
+```
+
+The tools alone:
+
 ```sh
 claude mcp add --transport http --scope user hibox https://<host>/mcp \
   --header "Authorization: Bearer <client key>"
@@ -98,6 +108,8 @@ In `~/.codex/config.toml`, with the variable the model provider already reads:
 url = "https://<host>/mcp"
 bearer_token_env_var = "FUSEBOX_KEY"
 ```
+
+The same as a command: `codex mcp add hibox --url https://<host>/mcp --bearer-token-env-var FUSEBOX_KEY`.
 
 ## Try it by hand
 
