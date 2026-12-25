@@ -1646,6 +1646,11 @@ button.u-sp-row:hover { background: var(--row-hover); }
 .setup-footer { display:flex; gap:16px; align-items:flex-start; justify-content:space-between; }
 .setup-footer .btn { flex-shrink:0; }
 .setup-footer .note { margin:0; }
+.setup-footer a.btn { flex-shrink:0; text-decoration:none; }
+.setup-mcp { margin-top:14px; padding-top:12px; border-top:1px solid var(--line); }
+.setup-mcp > .linkbtn { font-size:13px; }
+.setup-mcp .snip-head { margin:10px 0; align-items:flex-start; }
+.setup-mcp .snip-head .note { margin:0; line-height:1.5; }
 @media (max-width:600px) { .setup-footer { flex-direction:column; } }
 
 /* ---- Processes: agent trees and other programs, with signals ---- */

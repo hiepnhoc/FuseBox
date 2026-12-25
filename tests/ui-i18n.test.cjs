@@ -143,6 +143,14 @@ test('model setup and scoped quota explanations translate without changing model
   assert.equal(tr('Antigravity history'), 'Antigravity 历史');
 });
 
+test('the MCP block of a setup reads in Chinese, sentence by sentence', () => {
+  const { tr } = load().FUSEBOX_I18N;
+  assert.equal(tr('Tools for the agent (MCP)'), '供智能体使用的工具（MCP）');
+  assert.equal(tr('Merge into ~/.cursor/mcp.json, or use Add to Cursor. Set HIBOX_KEY to this client’s key first. The link carries the variable’s name, not the key.'),
+    '合并到 ~/.cursor/mcp.json，或使用“添加到 Cursor”。请先把 HIBOX_KEY 设为此客户端的密钥。链接里只有变量名，没有密钥。');
+  assert.equal(tr('The MCP endpoint is off here. Set mcp: { enabled: true } in the settings file.'), '此处的 MCP 端点已关闭。请在设置文件中写入 mcp: { enabled: true }。');
+});
+
 test('blocked client budget explanations translate cleanly into Chinese', () => {
   const { tr } = load().FUSEBOX_I18N;
   assert.equal(tr('Budget blocked · 1 unpriced request this month'), '预算已拦截 · 本月有 1 个未定价请求');

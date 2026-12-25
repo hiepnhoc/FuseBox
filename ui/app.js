@@ -71,6 +71,7 @@ const S = {
   keyProvider: 'claude',
   snippet: store.get('snippet') || 'claude',
   gatewayKey: store.get('gateway-key') === '1', // Claude Code's setup sends the key as a gateway's token
+  mcpOpen: store.get('setup-mcp') === '1', // a setup also shows how to add this proxy's own tools
   setupModels: Object.create(null), setupContexts: Object.create(null),
   served: store.get('served') === '1', // this browser has seen Fusebox serve a request
   private: store.get('private') === '1', // hide emails and keys
@@ -1775,6 +1776,77 @@ function snippet(kind, key = null, modelId = null) {
   }
 }
 
+// The repository whose `.claude-plugin/marketplace.json` lists the Claude Code plugin.
+const MCP_PLUGIN_SOURCE = 'hiepnhoc/FuseBox#kiro';
+// The variable a tool's own configuration reads the client key from, where the tool can.
+const MCP_KEY_ENV = 'HIBOX_KEY';
+
+// How the selected tool adds this proxy's own tools: the MCP endpoint, docs/hibox-mcp.md.
+// A tool that reads the key from a variable gets the variable's name and never the key.
+// Null for a tool that has no MCP client, or whose format has not been checked.
+function mcpSnippet(kind, key = null) {
+  const origin = location.origin;
+  const url = `${origin}/mcp`;
+  const keyed = !!key || S.overview.client_keys.length > 0 || S.overview.named_clients > 0;
+  const token = key || (keyed ? 'your-client-key' : 'fbx_local');
+  const q = JSON.stringify;
+  const sh = (s) => /^[A-Za-z0-9_:/.,@+=-]+$/.test(s) ? s : `'${s.replace(/'/g, `'"'"'`)}'`;
+  const result = (text, filename, note, link = null) => ({ text, filename, note, link, html: esc(text).split(esc(token)).join(esc(key ? secret(key) : token)) });
+  const json = (value, filename, note, link) => result(`${JSON.stringify(value, null, 2)}\n`, filename, note, link);
+  // With no key required the header is left out.
+  const bearer = (value) => (keyed ? { headers: { Authorization: `Bearer ${value}` } } : {});
+  const setKey = keyed ? ` Set ${MCP_KEY_ENV} to this client’s key first.` : '';
+  switch (kind) {
+    case 'claude': {
+      const plugin = `claude plugin install hibox --marketplace ${sh(MCP_PLUGIN_SOURCE)} --config ${sh(`url=${origin}`)} --config ${sh(`key=${token}`)}`;
+      const add = `claude mcp add --transport http --scope user hibox ${sh(url)}${keyed ? ` --header ${sh(`Authorization: Bearer ${token}`)}` : ''}`;
+      return result(`# The tools, a skill that says when to use them, and /hibox:status\n${plugin}\n\n# Or the tools alone\n${add}\n`, null,
+        'Run one of the two. An older Claude Code that refuses the first still takes the second.');
+    }
+    case 'codex':
+      return result(`codex mcp add hibox --url ${sh(url)}${keyed ? ' --bearer-token-env-var FUSEBOX_KEY' : ''}\n`, null, keyed
+        ? 'Codex reads the key from FUSEBOX_KEY, the variable its model provider already uses.' : 'No key is required.');
+    case 'opencode':
+      return json({ $schema: 'https://opencode.ai/config.json', mcp: { servers: { hibox: { type: 'remote', url, oauth: false, ...bearer(`{env:${MCP_KEY_ENV}}`) } } } }, 'opencode.json',
+        `Merge into opencode.json.${setKey} An older OpenCode configuration takes the server straight under "mcp".`);
+    case 'gemini':
+      return json({ mcpServers: { hibox: { httpUrl: url, ...bearer(`$${MCP_KEY_ENV}`) } } }, 'settings.json', `Merge into ~/.gemini/settings.json.${setKey}`);
+    case 'cursor': {
+      const server = { url, ...bearer(`\${env:${MCP_KEY_ENV}}`) };
+      return json({ mcpServers: { hibox: server } }, 'mcp.json', `Merge into ~/.cursor/mcp.json, or use Add to Cursor.${setKey}${keyed ? ' The link carries the variable’s name, not the key.' : ''}`,
+        { label: 'Add to Cursor', href: `cursor://anysphere.cursor-deeplink/mcp/install?name=hibox&config=${encodeURIComponent(btoa(JSON.stringify(server)))}` });
+    }
+    case 'cline':
+      return json({ mcpServers: { hibox: { type: 'streamableHttp', url, ...bearer(`\${env:${MCP_KEY_ENV}}`) } } }, 'cline_mcp_settings.json',
+        `Merge into Cline’s MCP settings.${setKey} Roo Code takes the same in mcp_settings.json, with "streamable-http" as the type.`);
+    case 'zed':
+      // Zed starts a sign-in when there is no Authorization header, so one is always sent.
+      return json({ context_servers: { hibox: { url, headers: { Authorization: `Bearer ${token}` } } } }, 'settings.json', keyed
+        ? 'Merge into Zed settings.json. Zed reads no variable here, so this file holds the key.' : 'Merge into Zed settings.json. No key is required, so any value works.');
+    case 'curl':
+      return result(`curl ${sh(url)} \\\n${keyed ? `  -H ${sh(`Authorization: Bearer ${token}`)} \\\n` : ''}  -H 'Content-Type: application/json' \\\n  -d ${sh(q({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'hibox_status' } }))}\n`, null,
+        'One tool call by hand. The other tools are hibox_models and hibox_my_usage.');
+    default:
+      return null;
+  }
+}
+
+// Under a setup: how the same tool adds this proxy's own tools. Closed until asked for.
+function setupMcpHTML(key = null, uid = '') {
+  const sn = mcpSnippet(S.snippet, key);
+  if (!sn) return '';
+  // Known only once the settings have been read; the overview's first run has not.
+  const off = S.config?.values ? !S.config.values.mcp?.enabled : false;
+  return `<div class="setup-mcp">
+      <button class="linkbtn" type="button" data-act="setup-mcp" aria-expanded="${!!S.mcpOpen}">Tools for the agent (MCP)</button>
+      ${S.mcpOpen ? `<div class="snip-head"><p class="note">The agent can ask this proxy which models it can serve now, what this key has left and why a request failed.</p>
+        <span class="grow"></span><button class="icon-btn copy" type="button" data-act="copy" data-text="${esc(sn.text)}" data-toast="Snippet copied" aria-label="Copy MCP snippet" title="Copy MCP snippet">${ICON.copy}</button></div>
+      ${off ? '<p class="note warn setup-warn" role="status">The MCP endpoint is off here. Set mcp: { enabled: true } in the settings file. <a class="linkbtn" href="#/config/yaml">Open the YAML file</a></p>' : ''}
+      <pre class="code">${sn.html}</pre>
+      <div class="setup-footer"><p class="note">${esc(sn.note)}</p>${sn.link ? `<a class="btn sm" href="${esc(sn.link.href)}">${esc(sn.link.label)}</a>` : ''}${sn.filename ? `<button class="btn sm" type="button" data-act="download-setup" data-filename="${esc(sn.filename)}" data-text="${esc(sn.text)}">Download file</button>` : ''}</div>` : ''}
+    </div>`;
+}
+
 // Until this browser has seen Fusebox serve a request, the overview opens with the main
 // line and how to connect a client. After that they live in Config, Clients.
 function firstRun() {
@@ -1842,7 +1914,8 @@ function setupHTML(key = null, uid = '') {
       ${sn.warning ? `<p class="note warn setup-warn" role="status">${esc(sn.warning)}</p>` : ''}
       <pre class="code">${sn.html}</pre>
       <div class="setup-footer"><p class="note">${esc(sn.note)}</p>${sn.filename ? `<button class="btn sm" type="button" data-act="download-setup" data-filename="${esc(sn.filename)}" data-text="${esc(sn.text)}">Download file</button>` : ''}</div>`
-      : '<p class="note">No models available for this client. Connect an account or update the client’s allowed models.</p>'}`;
+      : '<p class="note">No models available for this client. Connect an account or update the client’s allowed models.</p>'}
+    ${setupMcpHTML(key, uid)}`;
 }
 
 function downloadSetup(text, filename) {
@@ -4631,6 +4704,14 @@ document.addEventListener('click', (e) => {
       store.set('gateway-key', S.gatewayKey ? '1' : '0');
       refreshSetups();
       setup?.querySelector('[data-act="setup-gateway"]')?.focus();
+      return;
+    }
+    case 'setup-mcp': {
+      const setup = el.closest('[data-setup]');
+      S.mcpOpen = !S.mcpOpen;
+      store.set('setup-mcp', S.mcpOpen ? '1' : '0');
+      refreshSetups();
+      setup?.querySelector('[data-act="setup-mcp"]')?.focus();
       return;
     }
     case 'museai-window': return startLogin('museai', {});

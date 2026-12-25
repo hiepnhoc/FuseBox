@@ -18,11 +18,11 @@ const client = { id: 'laptop', key: 'fbx_laptop_key', models: ['team/*'] };
 function load(models = [known, unknown], hidden = false, origin = 'https://fusebox.test') {
   const context = { S: { models, key: 'mgmt-secret-key', overview: { client_keys: ['never-a-shared-key'], named_clients: 1 }, private: hidden,
     config: { values: { 'management-key': 'mgmt-secret-key', 'named-clients': [JSON.parse(JSON.stringify(client))] } }, snippet: 'opencode', setupModels: Object.create(null), setupContexts: Object.create(null) },
-    location: { origin }, ICON: { copy: '' }, URL, setTimeout, Date };
+    location: { origin }, ICON: { copy: '' }, URL, setTimeout, Date, btoa };
   vm.createContext(context);
   vm.runInContext([piece('const esc ='), piece('const HIDDEN ='), piece('const secret ='), piece('const GATEWAY_KEY ='),
-    piece('const SNIPPET_TABS ='), piece('const SNIPPET_MORE ='),
-    ...['setupModelsFor', 'setupModel', 'modelCapabilitiesText', 'codexUsageOriginSafe', 'snippet', 'setupHTML'].map((s) => piece(`function ${s}(`))].join('\n'), context);
+    piece('const SNIPPET_TABS ='), piece('const SNIPPET_MORE ='), piece('const MCP_PLUGIN_SOURCE ='), piece('const MCP_KEY_ENV ='),
+    ...['setupModelsFor', 'setupModel', 'modelCapabilitiesText', 'codexUsageOriginSafe', 'snippet', 'mcpSnippet', 'setupMcpHTML', 'setupHTML'].map((s) => piece(`function ${s}(`))].join('\n'), context);
   const run = (code) => vm.runInContext(code, context);
   return { run, state: context.S, snippet: (kind, key = null, selected = null) => run(`snippet(${JSON.stringify(kind)}, ${JSON.stringify(key)}, ${JSON.stringify(selected)})`) };
 }
