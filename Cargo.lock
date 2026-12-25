@@ -741,7 +741,7 @@ dependencies = [
 
 [[package]]
 name = "fusebox"
-version = "0.21.1-hibox.5"
+version = "0.21.1-hibox.6"
 dependencies = [
  "anyhow",
  "arc-swap",
