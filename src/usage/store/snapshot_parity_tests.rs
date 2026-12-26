@@ -90,6 +90,10 @@ fn history(now: i64) -> Vec<Observation> {
         o.response_id = Some(format!("now-r{i}"));
         rows.push(o);
     }
+    // A provider that reports no cache, under the client and the model of one that does.
+    for i in 0..8_i64 {
+        rows.push(record("proxy", &format!("k{i}"), "kiro", "claude-opus-5-5", now - (i * 600 + 95) * MINUTE));
+    }
     rows
 }
 

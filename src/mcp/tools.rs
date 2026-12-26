@@ -97,8 +97,9 @@ const TOOLS: &[Tool] = &[
         name: "hibox_my_usage",
         title: "This key's usage",
         description: "What this client key used: tokens today and estimated spend this month beside its limits, \
-                      each of its limits with what is used and when it resets, and its recent requests with the errors of those that failed. Call it to see why a request \
-                      failed or how close the key is to a limit.",
+                      each of its limits with what is used and when it resets, and its recent requests with the \
+                      errors of those that failed and how much of their input came from the prompt cache. Call it to see why a request failed, how close the key is \
+                      to a limit, or whether the cache is hit.",
         level: Level::Pool,
         input: no_arguments,
         output: || {
@@ -115,7 +116,10 @@ const TOOLS: &[Tool] = &[
                     },
                     "windows_state": { "type": "string", "description": "present while the limits' use is not read yet (refreshing, stale, unavailable, disabled): the numbers in `windows` are not to be trusted then" },
                     "running": { "type": "integer", "description": "this key's requests in flight right now, counted under max-parallel" },
-                    "recent": { "type": "object", "description": "this key's requests still in the request log" },
+                    "recent": {
+                        "type": "object",
+                        "description": "this key's requests still in the request log; `cache` is the part of their input the providers read from their prompt caches: percent, input_tokens, from_cache, and the same for each model. A provider that does not say (kiro, museai) is left out, and without any that says there is no `cache`",
+                    },
                     "last_errors": { "type": "array", "items": { "type": "object" } },
                 },
                 "required": ["recent", "last_errors"],
@@ -397,12 +401,14 @@ pub(crate) fn key_usage(app: &App, identity: Option<&str>, client: Option<&crate
     let (mut requests, mut ok, mut failed, mut cancelled) = (0u64, 0u64, 0u64, 0u64);
     let mut since = None;
     let mut errors = Vec::new();
+    let mut cache = crate::usage::cache_share::Recent::default();
     {
         let recent = app.stats.recent.lock();
         // Newest last in the log; the errors are listed newest first.
         for log in recent.iter().rev().filter(|log| log.key.as_deref() == identity) {
             requests += 1;
             since = Some(log.ts);
+            cache.add(&log.provider, &log.model, log.input_tokens, log.cache_tokens);
             match log.status {
                 499 => cancelled += 1,
                 status if status >= 400 => {
@@ -426,6 +432,9 @@ pub(crate) fn key_usage(app: &App, identity: Option<&str>, client: Option<&crate
         },
         "last_errors": errors,
     });
+    if let Some(cache) = cache.value() {
+        usage["recent"]["cache"] = cache;
+    }
     match client {
         Some(client) => {
             let spend = app.clients.spend(&client.id);

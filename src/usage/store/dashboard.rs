@@ -1,5 +1,6 @@
 //! One streaming pass for the metrics displayed by the Usage page. Request/attempt
 //! identities and source evidence remain available in the ledger and raw records.
+use super::super::cache_share;
 use super::snapshot::{Entry, FastMap, FastSet, Filters, NONE, Sealed};
 use super::*;
 use std::collections::BTreeMap;
@@ -112,9 +113,33 @@ impl Metrics {
             "pricing_partial":self.pricing_partial,"tokens":tokens,"missing_token_counts":missing})
     }
 }
+
+/// Input tokens and those of them read from a cache, for the providers that say.
+/// `silent` is what the others added to `all`. None when nothing was said.
+fn cache_value(all: &Metrics, silent: &Metrics) -> Option<Value> {
+    const INPUT: usize = 1;
+    const READ: usize = 2;
+    const WRITE: usize = 3;
+    if all.known[READ] == silent.known[READ] {
+        return None;
+    }
+    let said = |i: usize| {
+        if all.overflow[i] || silent.overflow[i] {
+            return None;
+        }
+        all.sums[i].unwrap_or(0).checked_sub(silent.sums[i].unwrap_or(0))
+    };
+    let read = said(READ)?;
+    let input = said(INPUT)?.checked_add(read)?.checked_add(said(WRITE)?)?;
+    let (read, input) = (i64::try_from(read).ok()?, i64::try_from(input).ok()?);
+    (input > 0).then(|| json!({ "read": read, "input": input }))
+}
+
 #[derive(Default)]
 struct Group {
     metrics: Metrics,
+    /// The part of `metrics` from providers that never report a cache.
+    silent: Metrics,
     accounts: BTreeSet<String>,
     provider: Option<String>,
 }
@@ -135,6 +160,8 @@ fn update_group<T: Default>(groups: &mut BTreeMap<Option<String>, T>, key: &Opti
 struct Summary {
     dates: LocalDates,
     totals: Metrics,
+    /// The part of `totals` from providers that never report a cache.
+    silent: Metrics,
     matched: i64,
     history_only: i64,
     weak_identity: i64,
@@ -149,6 +176,7 @@ impl Summary {
         Self {
             dates: LocalDates::new(tz),
             totals: Metrics::default(),
+            silent: Metrics::default(),
             matched: 0,
             history_only: 0,
             weak_identity: 0,
@@ -160,12 +188,19 @@ impl Summary {
 
     fn add(&mut self, date: NaiveDate, dims: &[Option<String>; 4], add: impl Fn(&mut Metrics)) {
         add(&mut self.totals);
+        let silent = !cache_share::told(dims[0].as_deref());
+        if silent {
+            add(&mut self.silent);
+        }
         for (i, trend) in self.trends.iter_mut().enumerate() {
             update_group(trend.entry(date).or_default(), &dims[i], &add);
         }
         for (i, breakdown) in self.breakdowns.iter_mut().enumerate() {
             update_group(breakdown, &dims[i], |group| {
                 add(&mut group.metrics);
+                if silent {
+                    add(&mut group.silent);
+                }
                 if let Some(account) = &dims[2]
                     && !group.accounts.contains(account)
                 {
@@ -357,6 +392,7 @@ type Days = FastMap<(NaiveDate, [u32; 4]), Acc>;
 #[derive(Default)]
 struct IdGroup {
     acc: Acc,
+    silent: Acc,
     accounts: FastSet<u32>,
     /// The provider `Summary::add` would keep, as an id; None before the first row.
     provider: Option<u32>,
@@ -367,6 +403,7 @@ struct IdGroup {
 #[derive(Default)]
 struct IdSummary {
     totals: Acc,
+    silent: Acc,
     trends: [FastMap<(NaiveDate, u32), Acc>; 2],
     breakdowns: [FastMap<u32, IdGroup>; 4],
     client_models: FastMap<(u32, u32), Acc>,
@@ -375,12 +412,19 @@ struct IdSummary {
 impl IdSummary {
     fn add(&mut self, sealed: &Sealed, date: NaiveDate, dims: &[u32; 4], acc: &Acc) {
         self.totals.absorb(acc);
+        let silent = !cache_share::told(sealed.name_str(dims[0]));
+        if silent {
+            self.silent.absorb(acc);
+        }
         for (i, trend) in self.trends.iter_mut().enumerate() {
             trend.entry((date, dims[i])).or_default().absorb(acc);
         }
         for (i, breakdown) in self.breakdowns.iter_mut().enumerate() {
             let group = breakdown.entry(dims[i]).or_default();
             group.acc.absorb(acc);
+            if silent {
+                group.silent.absorb(acc);
+            }
             if dims[2] != NONE {
                 group.accounts.insert(dims[2]);
             }
@@ -451,8 +495,9 @@ impl Summary {
     }
 
     fn add_ids(&mut self, sealed: &Sealed, ids: IdSummary) {
-        let IdSummary { totals, trends, breakdowns, client_models } = ids;
+        let IdSummary { totals, silent, trends, breakdowns, client_models } = ids;
         self.totals.absorb(&totals.metrics());
+        self.silent.absorb(&silent.metrics());
         for (target, trend) in self.trends.iter_mut().zip(trends) {
             for ((date, id), acc) in trend {
                 update_group(target.entry(date).or_default(), &sealed.name(id), |m| m.absorb(&acc.metrics()));
@@ -463,6 +508,7 @@ impl Summary {
                 let provider = group.provider.map(|p| sealed.name(p));
                 update_group(target, &sealed.name(id), |g| {
                     g.metrics.absorb(&group.acc.metrics());
+                    g.silent.absorb(&group.silent.metrics());
                     for account in &group.accounts {
                         if let Some(account) = sealed.name_str(*account)
                             && !g.accounts.contains(account)
@@ -789,8 +835,13 @@ fn finish(
     facets: Value,
 ) -> Result<Value> {
     summary.kept(conn, q, r, filtered)?;
-    let Summary { totals, matched, history_only, weak_identity, trends, breakdowns, mut client_models, .. } = summary;
+    let Summary { totals, silent, matched, history_only, weak_identity, trends, breakdowns, mut client_models, .. } =
+        summary;
+    let cache = cache_value(&totals, &silent);
     let mut totals = totals.value();
+    if let Some(cache) = cache {
+        totals["cache"] = cache;
+    }
     totals["matched"] = json!(matched);
     totals["history_only"] = json!(history_only);
     totals["weak_identity"] = json!(weak_identity);
@@ -1210,6 +1261,9 @@ fn breakdown_values(
     for (id, group) in groups {
         read::check()?;
         let mut value = group.metrics.value();
+        if let Some(cache) = cache_value(&group.metrics, &group.silent) {
+            value["cache"] = cache;
+        }
         if name == "client" {
             value["models"] = client_model_values(client_models.remove(&id).unwrap_or_default());
         }
