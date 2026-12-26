@@ -55,6 +55,15 @@ test('an unknown address opens the overview', async () => {
 
 // ---------------------------------------------------------------- lock screen, server away
 
+test('the clock keeps running while the accounts are still on their way', async () => {
+  let deliver;
+  const page = await open('#/accounts', { server: { 'GET /accounts': () => new Promise((done) => { deliver = done; }) } });
+  await page.advance(2000);
+  deliver([account({ label: 'Late account' })]);
+  await page.advance(1000);
+  assert.match(page.text(), /Late account/);
+});
+
 test('a wrong key locks the page, the right one opens and is remembered', async () => {
   const page = await open('#/overview', { stored: {}, server: { 'GET /overview': (body, url, { headers }) => { if (headers.authorization !== 'Bearer right') throw fail(401, 'no'); return overview(); } } });
   assert.equal(page.S.locked, 'key');
