@@ -2336,7 +2336,7 @@ function runPalette(i) {
     case 'play':
       if (S.route !== 'models') location.hash = '#/models';
       return setTimeout(() => { if (!S.play) $('[data-act="open-play"]')?.click(); else $('#play-prompt')?.focus(); }, 50);
-    case 'clear': return accountAction('reset', it.id).then(() => toast('Cooldowns cleared'));
+    case 'clear': return accountAction('reset', it.id);
   }
 }
 
@@ -4356,14 +4356,16 @@ async function startLogin(provider, opts) {
     if (provider !== 'museai') $(provider === 'vertex' ? 'textarea[name="json"]' : 'input[name="start_url"]')?.focus();
     return;
   }
-  S.login = { provider, status: 'starting' };
+  const L = S.login = { provider, status: 'starting' };
   if (S.route !== 'accounts' || S.sub) location.hash = '#/accounts';
   else { patch('acct-panel', panelHTML); patch('acct-head', accountHeadHTML); }
   // Nothing opens by itself: the panel shows the link, to copy into a private window.
   try {
     const r = await api(`/login/${provider}`, { method: 'POST', body: opts ? JSON.stringify(opts) : undefined });
+    if (S.login !== L) return; // cancelled, or another sign-in was started meanwhile
     S.login = { provider, state: r.state, url: r.url, callback: r.callback, kind: r.kind, user_code: r.user_code, status: 'pending' };
   } catch (e) {
+    if (S.login !== L) return;
     S.login = { provider, status: 'error', message: e.message };
   }
   patch('acct-panel', panelHTML);
@@ -4512,6 +4514,7 @@ async function accountAction(act, id) {
       toast(`Refreshed ${a ? acctLabel(a) : 'account'}`);
     } else if (act === 'reset') {
       await api(`/accounts/${encodeURIComponent(id)}/reset`, { method: 'POST' });
+      toast('Cooldowns cleared');
     } else if (act === 'delete') {
       S.confirm = null;
       await api(`/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' });
@@ -4519,8 +4522,9 @@ async function accountAction(act, id) {
       if (S.route === 'accounts' && S.sub === id) location.hash = '#/accounts';
     }
   } catch (e) {
-    if (a) a.last_error = e.message;
+    toast(e.message);
   }
+  // Also after a refusal: a switch goes back to what the server says.
   refreshAccounts();
 }
 
@@ -4683,6 +4687,7 @@ document.addEventListener('click', (e) => {
     }
     case 'clear-filter':
       S.filter = '';
+      $('#req-filter').value = '';
       return refreshRequests() || $('#req-filter')?.focus();
     case 'clear-model-filter':
       S.modelFilter = '';
@@ -4765,7 +4770,6 @@ document.addEventListener('click', (e) => {
       return bankedAction(act, id, el.dataset.resolution);
     case 'toggle': case 'refresh': case 'reset': case 'delete':
       e.stopPropagation();
-      if (act === 'reset') toast('Cooldowns cleared');
       return accountAction(act, id);
     case 'test':
       e.stopPropagation();
