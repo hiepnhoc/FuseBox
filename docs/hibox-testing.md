@@ -40,6 +40,22 @@ zones (Node's time zone data differs), and upstream's Python tests of its benchm
 maintenance scripts (`test_context_benchmark`, `test_keeper_retirement` and others), which
 use POSIX-only calls. The fork's own script tests below pass on Windows, Linux and macOS.
 
+The dashboard has two kinds of tests. Most load one script and call its functions. The
+`tests/ui-*.test.cjs` files built on `tests/support/dashboard.cjs` open the whole page: the
+real `index.html` and scripts, on a small DOM of our own (`tests/support/dom.cjs`), against
+a made-up server. A test opens a page, clicks and types, and reads what is shown and sent:
+
+```js
+const page = await open('#/accounts', { server: { 'POST /accounts/claude%3Aone/toggle': () => { throw fail(500, 'the disk is full'); } } });
+await page.click('#acct-list [data-act="toggle"][data-id="claude:one"]');
+assert.match(page.toast(), /the disk is full/);
+```
+
+Timers stand still until `page.advance(ms)`. It draws nothing, so look at a change of
+layout in a browser. On Windows, git may check files out with CRLF line ends, and many of
+the dashboard tests then fail; run them on a copy with LF ends
+(`git -c core.autocrlf=false checkout-index -a --prefix=<folder>/`).
+
 Clippy is part of CI on Linux only. On Windows it also reports two of upstream's functions
 in `src/usage/collector.rs` as never used (`read_quota`, `record_quota`): they are called
 only on Unix. That is upstream's to fix; a Clippy run on Windows is clean apart from them.

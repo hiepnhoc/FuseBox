@@ -194,9 +194,10 @@ function namedLabelProblem(label, list, except = null) {
   return list.some(same) ? 'Another client already has this name.' : '';
 }
 
-// A name field with its id preview; the add form, and naming a shared key, both use it.
+// A name field. The add form, and naming a shared key, preview the id the name gives
+// (not one that is `taken`); renaming keeps its id and passes null.
 function namedLabelField(id, value, error, help, placeholder, taken) {
-  const preview = value.trim() ? namedClientId(value.trim(), taken) : '';
+  const preview = taken && value.trim() ? namedClientId(value.trim(), taken) : '';
   return `<div class="field"><label for="${id}">Name</label>
       <input id="${id}" type="${S.private ? 'password' : 'text'}" value="${esc(value)}" placeholder="${S.private ? 'Name hidden' : placeholder}" maxlength="100" autocomplete="off" style="font-family:var(--sans)" aria-describedby="${id}-help ${id}-error"${error ? ' aria-invalid="true"' : ''}${S.config.busy ? ' disabled' : ''}>
       <small id="${id}-help">${help}${S.private || !taken ? '' : `<span id="${id}-id-line"${preview ? '' : ' hidden'}> Id: <span class="mono" id="${id}-id">${esc(preview)}</span></span>`}</small>
@@ -1709,14 +1710,12 @@ function configValidate() {
   if (Object.keys(c.errors).length) {
     const id = Object.keys(c.errors)[0];
     const path = invalidPaths[0];
-    if (path[0].startsWith('oauth-')) { c.section = 'models'; c.oauthProvider = path[1]; }
+    if (['oauth-model-alias', 'oauth-excluded-models', 'extra-models'].includes(path[0])) { c.section = 'models'; c.oauthProvider = path[1]; }
     else {
       const provider = CONFIG_PROVIDERS.find(([, , field]) => path[0] === field);
       if (provider) { c.section = 'providers'; c.provider = provider[0];
         for (let i = 0; i < v[provider[2]].length; i++) { c.opens[`${provider[2]}:${i}`] = true; c.opens[`${provider[2]}:${i}:advanced`] = true; }
-      } else if (['request-retry', 'session-affinity-idle-seconds', 'five-hour-reserve-percent', 'first-token-timeout-seconds', 'model-groups', 'background-model', 'window-starter'].includes(path[0])) c.section = 'routing';
-      else if (path[0] === 'proxy-url') c.section = 'connections';
-      else c.section = 'server';
+      } else c.section = CONFIG_KEY_SECTION[path[0]] || 'server';
     }
     render(); document.getElementById(id)?.focus(); return false;
   }
