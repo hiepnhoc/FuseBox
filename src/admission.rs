@@ -133,4 +133,42 @@ mod tests {
         let next = admission.acquire(&cfg).unwrap();
         next.reserve(10).unwrap();
     }
+
+    #[test]
+    fn without_limits_nothing_is_refused_and_everything_is_given_back() {
+        let admission = Arc::new(Admission::default());
+        let permits: Vec<_> = (0..100).map(|_| admission.acquire(&Config::default()).unwrap()).collect();
+        for permit in &permits {
+            permit.reserve(MAX_BODY_SIZE).unwrap();
+        }
+        drop(permits);
+        let usage = admission.usage.lock();
+        assert_eq!((usage.requests, usage.bytes), (0, 0));
+    }
+
+    #[test]
+    fn a_body_too_large_for_what_is_left_takes_nothing() {
+        let admission = Arc::new(Admission::default());
+        let cfg = Config { max_in_flight_body_bytes: 10, ..Default::default() };
+        let permit = admission.acquire(&cfg).unwrap();
+        assert!(permit.reserve(11).is_err());
+        permit.reserve(10).unwrap();
+        assert!(permit.reserve(usize::MAX).is_err());
+    }
+
+    #[test]
+    fn body_sizes_have_a_range_and_media_paths_their_own_limit() {
+        let cfg = Config { text_body_bytes: 1, media_body_bytes: MAX_BODY_SIZE, ..Default::default() };
+        assert_eq!(cfg.validate(), Ok(()));
+        for path in ["/v1/images/generations", "/v1/videos/abc"] {
+            assert_eq!(cfg.body_limit(path), MAX_BODY_SIZE, "{path}");
+        }
+        for path in ["/v1/chat/completions", "/v1/messages", "/v1/images"] {
+            assert_eq!(cfg.body_limit(path), 1, "{path}");
+        }
+        for bad in [0, MAX_BODY_SIZE + 1] {
+            assert!(Config { text_body_bytes: bad, ..Default::default() }.validate().is_err(), "text {bad}");
+            assert!(Config { media_body_bytes: bad, ..Default::default() }.validate().is_err(), "media {bad}");
+        }
+    }
 }

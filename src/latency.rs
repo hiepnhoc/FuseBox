@@ -120,4 +120,37 @@ mod tests {
         assert!(!samples.contains_key(&("m".into(), context(7))));
         assert_eq!(samples[&("m".into(), context(3))].count, 2);
     }
+
+    #[test]
+    fn an_estimate_needs_three_recent_samples() {
+        let mut sample = Sample::new(1000);
+        assert_eq!(sample.estimate(), None);
+        sample.add(1000);
+        assert_eq!(sample.estimate(), None);
+        sample.add(2000);
+        // The newest counts for a fifth.
+        assert!((sample.estimate().unwrap() - 1200.0).abs() < 1e-9);
+        sample.updated -= std::time::Duration::from_secs(300);
+        assert_eq!(sample.estimate(), None);
+    }
+
+    #[test]
+    fn effort_is_read_wherever_a_format_puts_it() {
+        let effort = |body: Value| Context::new(&body, "http").effort;
+        assert_eq!(effort(json!({"reasoning":{"effort":"high"}})), "high");
+        assert_eq!(effort(json!({"reasoning_effort":"low"})), "low");
+        assert_eq!(effort(json!({"output_config":{"effort":"max"}})), "max");
+        assert_eq!(effort(json!({"model":"gpt-6-luna"})), "default");
+        assert_eq!(effort(json!({"model":"gpt-6-luna(high)","reasoning":{"effort":"low"}})), "high");
+    }
+
+    #[test]
+    fn requests_that_time_differently_are_not_compared() {
+        let body = json!({"input":"hi"});
+        let http = Context::new(&body, "http");
+        assert_eq!(http, Context::new(&json!({"input":"yo"}), "http"));
+        assert_ne!(http, Context::new(&body, "ws"));
+        assert_ne!(http, Context::new(&json!({"input":"hi","reasoning_effort":"high"}), "http"));
+        assert_ne!(http, Context::new(&json!({"input":"x".repeat(20 << 10)}), "http"));
+    }
 }
