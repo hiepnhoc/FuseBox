@@ -603,6 +603,33 @@ async fn a_key_sees_its_own_requests_and_no_other_keys() {
 }
 
 #[tokio::test]
+async fn a_key_sees_how_much_of_its_input_came_from_the_cache() {
+    let app = app();
+    let silent = tool(&app, "fbx_desktop_key", "hibox_my_usage", json!({})).await;
+    assert!(silent["structuredContent"]["recent"].get("cache").is_none(), "no request, no share: {silent}");
+    for (key, provider, model, input, read) in [
+        ("desktop", "codex", MODEL, 100, 900),
+        ("desktop", "codex", MODEL, 1000, 0),
+        ("desktop", "kiro", "claude-sonnet-5-6", 50_000, 0),
+        ("laptop", "codex", "laptop-only-model", 0, 5000),
+    ] {
+        let mut log = logged(Some(key), 200, None);
+        (log.provider, log.model) = (provider.into(), model.into());
+        (log.input_tokens, log.cache_tokens) = (input, read);
+        app.stats.record(&log);
+    }
+    let mine = tool(&app, "fbx_desktop_key", "hibox_my_usage", json!({})).await["structuredContent"].clone();
+    assert_eq!(
+        mine["recent"]["cache"],
+        json!({ "percent": 45, "input_tokens": 2000, "from_cache": 900, "models": [
+            { "model": MODEL, "provider": "codex", "percent": 45, "input_tokens": 2000, "from_cache": 900 },
+        ] }),
+        "Kiro does not say, and the laptop's requests are its own"
+    );
+    assert_eq!(mine["recent"]["requests"], 3);
+}
+
+#[tokio::test]
 async fn a_key_reads_each_line_of_its_limits_with_what_is_used() {
     let app = app_with(|cfg| {
         let laptop = cfg.named_clients.iter_mut().find(|c| c.id == "laptop").unwrap();

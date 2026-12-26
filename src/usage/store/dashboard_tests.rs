@@ -25,6 +25,7 @@ fn fixture(count: usize, model_count: usize) -> (BTreeMap<Option<String>, Group>
             id.clone(),
             Group {
                 metrics: metrics(i),
+                silent: Metrics::default(),
                 accounts: BTreeSet::from([format!("account-{}", i % 3)]),
                 provider: Some("openai".into()),
             },

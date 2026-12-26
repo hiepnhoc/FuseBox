@@ -214,7 +214,7 @@ test('top clients name each client with its share, cost, tokens and models, esca
   assert.equal(html.includes('<script>'), false);
   assert.equal(html.includes('<img src=x'), false);
   assert.match(html, /&lt;img src=x onerror=evil\(\)&gt;/);
-  assert.match(html, /CLIENT<\/span><span>SHARE OF COST<\/span><span class="r">EST. COST<\/span><span class="r">TOKENS<\/span><span>MODELS/);
+  assert.match(html, /CLIENT<\/span><span>SHARE OF COST<\/span><span class="r">EST. COST<\/span><span class="r">TOKENS<\/span><span class="r">CACHED<\/span><span>MODELS/);
   // 75% of the cost, $30.00, and 10.5k tokens: reasoning is part of output.
   assert.match(html, /The agent[\s\S]*25%/);
   assert.match(html, /75%<\/span><\/span><span class="r u-bd-cost">\$30\.00<\/span><span class="r mono fg2" title="1,000 input, 200 output, 9,000 read from the cache, 300 written to the cache">10\.5k</);
@@ -223,6 +223,25 @@ test('top clients name each client with its share, cost, tokens and models, esca
   assert.match(html, /No client reported[\s\S]*u-bd-cost dim">Unpriced/);
   assert.match(html, /No model reported/);
   for (const gone of ['account', 'window', 'Renew']) assert.equal(html.includes(gone), false, gone);
+});
+
+test('the share of input from the cache shows for each row, and a provider that does not say has none', () => {
+  const d = dashboard();
+  const row = (id, cache) => ({ id, observations: 5, estimated_cost_nanos: 1e9, tokens: { input: 1000, output: 200 }, models: [], ...(cache ? { cache } : {}) });
+  const rows = [row('hit', { read: 9700, input: 10000 }), row('miss', { read: 0, input: 5000 }), row('trace', { read: 3, input: 90000 }), row('nearly', { read: 89999, input: 90000 }), row('silent')];
+  d.seed({ summary: { combined: { totals: { estimated_cost_nanos: 5e9, tokens: {}, cache: { read: 9703, input: 105000 } }, breakdowns: { model: rows, client: rows } } } });
+  const cell = (cls, title, label) => `<span class="r" title="${title}"><span class="mono ${cls}">${label}</span></span>`;
+  const none = 'The provider does not say what came from its cache';
+  for (const html of [d.run('usageBreakdownHTML()'), d.run('usageClientsHTML()')]) {
+    assert.match(html, /<span class="r">CACHED<\/span>/);
+    for (const [cls, title, label] of [['fg2', '9,700 of 10,000 input tokens came from the cache', '97%'], ['fg2', '0 of 5,000 input tokens came from the cache', '0%'],
+      ['fg2', '3 of 90,000 input tokens came from the cache', '&lt;1%'], ['fg2', '89,999 of 90,000 input tokens came from the cache', '&gt;99%'], ['dim', none, '—']]) {
+      assert.ok(html.includes(cell(cls, title, label)), `${label}: ${html}`);
+    }
+  }
+  assert.match(d.run('usageCostHTML()'), /title="9,703 of 105,000 input tokens came from the cache"><dd>9%<\/dd><dt>From cache</);
+  d.seed({ summary: { combined: { totals: { tokens: {} }, breakdowns: {} } } });
+  assert.doesNotMatch(d.run('usageCostHTML()'), /From cache/, 'nothing said, nothing claimed');
 });
 
 test('top clients show eight at first and can expand', () => {

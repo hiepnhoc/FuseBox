@@ -743,6 +743,8 @@ fn dashboard_metrics(value: &mut Value) {
                 "models",
                 "unpriced_reasons",
                 "summarized_before_ms",
+                // Only the dashboard gives it; see `the_cache_share_leaves_out_providers_that_never_say`.
+                "cache",
             ] {
                 fields.remove(key);
             }
@@ -1105,6 +1107,51 @@ fn anthropic(source: &str, id: &str, response: Option<&str>, at: &str) -> Observ
     o.response_id = response.map(Into::into);
     o.event_at_ms = boundary(at, &crate::zone::Zone::utc()).unwrap();
     o
+}
+#[tokio::test]
+async fn the_cache_share_leaves_out_providers_that_never_say() {
+    let p = path("cache-share");
+    let store = Store::open(&p, 8, 3650, None).unwrap();
+    let call = |id: &str, provider: &str, model: &str, client: &str, tokens: [Option<u64>; 3]| {
+        let mut o = anthropic("proxy", id, None, "2026-10-01T10:00:00Z");
+        o.provider = provider.into();
+        o.actual_model = Some(model.into());
+        o.client_id = Some(client.into());
+        (o.tokens.input, o.tokens.cache_read, o.tokens.cache_write) = (tokens[0], tokens[1], tokens[2]);
+        o
+    };
+    let sonnet = "claude-sonnet-5-6";
+    let records = vec![
+        call("a", "anthropic", sonnet, "laptop", [Some(100), Some(800), Some(100)]),
+        call("b", "anthropic", sonnet, "laptop", [Some(1000), Some(0), Some(0)]),
+        // The same model and client through Kiro: an estimate that says nothing of a cache.
+        call("c", "kiro", sonnet, "laptop", [Some(50_000), Some(0), Some(0)]),
+        call("d", "kiro", "claude-haiku-5-5", "phone", [Some(7000), Some(0), Some(0)]),
+        // A call whose cache is unknown has no known input either.
+        call("e", "openai-compat", "llama-9", "phone", [None, None, None]),
+        call("f", "openai", "gpt-6-luna", "phone", [Some(500), Some(0), Some(0)]),
+    ];
+    store.call(move |c| insert_batch(c, &records)).await.unwrap();
+    let q = query(json!({"start":"2026-10-01","end":"2026-10-02","timezone":"UTC"}));
+    let value = store.dashboard(q.clone()).await.unwrap();
+    let combined = &value["combined"];
+    assert_eq!(combined["totals"]["cache"], json!({ "read": 800, "input": 2500 }));
+    assert_eq!(combined["totals"]["tokens"]["input"], 58_600, "the tokens themselves are all counted");
+    let cache = |dim: &str, id: &str| {
+        let rows = combined["breakdowns"][dim].as_array().unwrap();
+        rows.iter().find(|row| row["id"] == id).unwrap_or_else(|| panic!("{dim} {id}")).get("cache").cloned()
+    };
+    assert_eq!(cache("model", sonnet), Some(json!({ "read": 800, "input": 2000 })));
+    assert_eq!(cache("model", "gpt-6-luna"), Some(json!({ "read": 0, "input": 500 })), "a miss is a share of 0");
+    assert_eq!(cache("model", "claude-haiku-5-5"), None);
+    assert_eq!(cache("model", "llama-9"), None);
+    assert_eq!(cache("client", "laptop"), Some(json!({ "read": 800, "input": 2000 })));
+    assert_eq!(cache("client", "phone"), Some(json!({ "read": 0, "input": 500 })));
+    assert_eq!(cache("provider", "kiro"), None);
+    assert_eq!(value, store.dashboard_scan(q.clone()).await.unwrap(), "rollups and entries agree");
+    let kiro = store.dashboard(Query { provider: Some("kiro".into()), ..q }).await.unwrap();
+    assert!(kiro["combined"]["totals"].get("cache").is_none(), "{kiro}");
+    store.shutdown().await.unwrap();
 }
 #[tokio::test]
 async fn combined_set_counts_shared_response_once_and_proxy_wins() {
