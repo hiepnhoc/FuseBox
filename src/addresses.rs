@@ -240,6 +240,13 @@ impl Addresses {
         trim_idle(&mut live);
     }
 
+    /// Model requests of a key in flight right now, from all of its addresses and whatever
+    /// its limits: what a restart would cut off. A turn on a WebSocket is one, the open
+    /// socket is not.
+    pub fn running(&self, key: &str) -> u32 {
+        self.live.lock().iter().filter(|((k, _), _)| k == key).map(|(_, l)| l.in_flight).sum()
+    }
+
     /// Keys and addresses with requests in flight or open sockets, or seen in the last
     /// five minutes; busy ones first.
     pub fn connected(&self) -> Vec<Connected> {
@@ -417,9 +424,16 @@ mod tests {
         assert_eq!(now.len(), 2);
         let beast = now.iter().find(|c| c.key == "beast").unwrap();
         assert_eq!((beast.in_flight, beast.sockets), (1, 1));
+        // A key's requests are counted from all of its addresses, and only its own.
+        let elsewhere = book.begin("beast", &source("10.10.0.8", Via::Direct), false);
+        assert_eq!((book.running("beast"), book.running(""), book.running("nobody")), (2, 1, 0));
+        drop(elsewhere);
+        assert_eq!(book.running("beast"), 1);
+        book.live.lock().remove(&("beast".to_string(), "10.10.0.8".parse().unwrap()));
         drop((request, socket, other));
         let now = book.connected();
         assert!(now.iter().all(|c| c.in_flight == 0 && c.sockets == 0), "still listed as recent");
+        assert_eq!(book.running("beast"), 0);
         assert_eq!(now.len(), 2);
         book.live.lock().values_mut().for_each(|l| l.last = Utc::now() - RECENT - chrono::TimeDelta::seconds(1));
         assert!(book.connected().is_empty());
