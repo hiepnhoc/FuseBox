@@ -52,7 +52,7 @@ host is refused, so a web page elsewhere cannot use the endpoint.
 |---|---|---|---|
 | `hibox_status` | any key | none | accounts ready, paused, waiting on you and switched off; per provider the pooled quota and the next reset |
 | `hibox_models` | any key | `model` (optional) | the models this key may use; for each, whether it can be served now, by how many accounts, why not, and when it is back |
-| `hibox_my_usage` | any key | none | this key's tokens today and estimated spend this month beside its limits; its recent requests and the errors of those that failed |
+| `hibox_my_usage` | any key | none | this key's tokens today and estimated spend this month beside its limits; its recent requests, how much of their input came from the prompt cache (`recent.cache`, whole and for each model; Kiro and muse.ai do not say and are left out), and the errors of those that failed |
 | `hibox_accounts` | keys in `account-details` | `provider` (optional) | each account: name, provider, plan, state, pauses, quota windows, last error, the page where a held account is verified |
 | `hibox_problems` | keys in `account-details` | none | what needs you, worst first: an account to verify (with the page for it), a token refused, quota running out early, a full disk |
 

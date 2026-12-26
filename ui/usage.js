@@ -321,6 +321,17 @@ function usageCacheLifetimes(tokens = {}) {
   if (tokens.cache_write == null) parts.push('total unknown');
   return `Cache write lifetimes: ${parts.join(', ')}`;
 }
+// What part of the input came from the providers' prompt caches. The server leaves out
+// the providers that never say (Kiro, muse.ai); a row with nothing else has no share.
+function usageCacheShare(cache) {
+  const read = Number(cache?.read || 0), input = Number(cache?.input || 0);
+  if (!(input > 0)) return [null, 'The provider does not say what came from its cache'];
+  const share = read / input * 100;
+  const label = read > 0 && share < 1 ? '<1%' : read < input && share > 99 ? '>99%' : `${Math.round(share)}%`;
+  return [label, `${usageCount(read)} of ${usageCount(input)} input tokens came from the cache`];
+}
+const usageCacheCell = (r) => { const [label, title] = usageCacheShare(r.cache); return `<span class="r" title="${ux(title)}"><span class="mono ${label ? 'fg2' : 'dim'}">${ux(label || '—')}</span></span>`; };
+const usageCacheNote = (r) => { const [label, title] = usageCacheShare(r.cache); return label ? `<span class="dim" title="${ux(title)}">${ux(label)} cached</span>` : ''; };
 function usageCostHTML() {
   const u = Usage, s = u.summary, t = usageCombined().totals || {}, tokens = t.tokens || {}, phone = usagePhone();
   const days = UsageTools.dates(u.range);
@@ -328,13 +339,15 @@ function usageCostHTML() {
   const cost = t.estimated_cost_nanos;
   const sub = u.preset === '1' ? 'So far today · priced calls only' : `Avg ${ux(UsageTools.dollars(cost == null ? null : Number(cost) / Math.max(1, days.length)))} a day · priced calls only`;
   const missingWrite = Number(t.missing_token_counts?.cache_write || 0);
+  const [cached, cachedTitle] = usageCacheShare(t.cache);
   const stats = [[usageCount(t.observations ?? 0), 'Calls'], [usageCount(t.history_only ?? 0), 'From history only'], [UsageTools.compact(tokens.input), 'Tokens in'], [UsageTools.compact(tokens.output), 'Tokens out'], [UsageTools.compact(tokens.cache_read), 'Cache read'],
     [tokens.cache_write == null ? 'Unknown' : UsageTools.compact(tokens.cache_write), tokens.cache_write != null && missingWrite > 0 ? 'Cache write, partial' : 'Cache write']];
+  if (cached) stats.push([cached, 'From cache', cachedTitle]);
   const stale = usageStaleLine(), lifetimes = usageCacheLifetimes(tokens), from = usageRecordsFrom();
   const kept = from && u.range.start < from ? `Before ${UsageTools.dayLabel(from)}, calls are kept as totals: retention deleted their individual records and kept their cost and tokens` : '';
   return `<section class="card u-cost" aria-labelledby="usage-cost-label">
     <div class="u-cost-top"><div class="u-total"><span class="label" id="usage-cost-label">ESTIMATED COST · ${ux(word)}</span><span class="u-total-v">${t.aggregation_overflow && cost == null ? 'Out of range' : ux(UsageTools.dollars(cost ?? (t.observations ? null : 0)))}</span><span class="u-total-sub">${sub}</span></div>
-    <dl class="u-stats">${stats.map(([v, l]) => `<div><dd>${ux(v)}</dd><dt>${ux(l)}</dt></div>`).join('')}</dl></div>
+    <dl class="u-stats">${stats.map(([v, l, title]) => `<div${title ? ` title="${ux(title)}"` : ''}><dd>${ux(v)}</dd><dt>${ux(l)}</dt></div>`).join('')}</dl></div>
     ${days.length > 1 ? `<div id="usage-chart" class="u-chart">${usageChartHTML()}</div>` : ''}
     ${lifetimes ? `<div class="u-foot"><span class="fg2">${ux(lifetimes)}</span></div>` : ''}
     ${kept ? `<div class="u-foot"><span class="fg2">${ux(kept)}</span></div>` : ''}
@@ -744,15 +757,15 @@ function usageBreakdownHTML() {
     const cost = r.estimated_cost_nanos != null ? UsageTools.dollars(r.estimated_cost_nanos) : 'Unpriced';
     const attrs = r.id != null ? `data-usage-act="filter-row" data-index="${i}" aria-pressed="${selected}"` : 'disabled';
     const bar = `<span class="u-share-bar"><i style="width:${(share * 100).toFixed(1)}%"></i></span>`;
-    if (phone) return `<button type="button" class="u-bd-item${selected ? ' on' : ''}" ${attrs}><span class="u-bd-l1">${icon}<span class="u-bd-name${x.mono ? ' mono' : ''}">${name}</span>${x.tag || ''}<span class="u-bd-cost${cost === 'Unpriced' ? ' dim' : ''}">${ux(cost)}</span></span><span class="u-bd-l2">${bar}<span class="dim">${ux(pct)} · ${usageCount(r.observations)} calls</span>${cov !== 'Full' ? `<span class="${covCls}" title="${coverageTitle}">${ux(cov)}</span>` : ''}</span></button>`;
-    return `<button type="button" class="u-bd-row${selected ? ' on' : ''}" ${attrs}><span class="u-bd-who">${icon}<span class="cell2">${x.tag ? `<span class="u-ep-name"><span class="${x.mono ? 'mono' : ''}">${name}</span>${x.tag}</span>` : `<span class="${x.mono ? 'mono' : ''}">${name}</span>`}${x.sub ? `<span class="dim">${ux(x.sub)}</span>` : ''}</span></span><span class="u-share">${bar}<span class="fg2">${ux(pct)}</span></span><span class="r">${usageCount(r.observations)}</span><span class="r mono fg2 u-wide">${ux(UsageTools.compact(r.tokens?.input))}</span><span class="r mono fg2 u-wide">${ux(UsageTools.compact(r.tokens?.output))}</span><span class="r u-bd-cost${cost === 'Unpriced' ? ' dim' : ''}">${ux(cost)}</span><span class="r ${covCls}" title="${coverageTitle}">${ux(cov)}</span></button>`;
+    if (phone) return `<button type="button" class="u-bd-item${selected ? ' on' : ''}" ${attrs}><span class="u-bd-l1">${icon}<span class="u-bd-name${x.mono ? ' mono' : ''}">${name}</span>${x.tag || ''}<span class="u-bd-cost${cost === 'Unpriced' ? ' dim' : ''}">${ux(cost)}</span></span><span class="u-bd-l2">${bar}<span class="dim">${ux(pct)} · ${usageCount(r.observations)} calls</span>${usageCacheNote(r)}${cov !== 'Full' ? `<span class="${covCls}" title="${coverageTitle}">${ux(cov)}</span>` : ''}</span></button>`;
+    return `<button type="button" class="u-bd-row${selected ? ' on' : ''}" ${attrs}><span class="u-bd-who">${icon}<span class="cell2">${x.tag ? `<span class="u-ep-name"><span class="${x.mono ? 'mono' : ''}">${name}</span>${x.tag}</span>` : `<span class="${x.mono ? 'mono' : ''}">${name}</span>`}${x.sub ? `<span class="dim">${ux(x.sub)}</span>` : ''}</span></span><span class="u-share">${bar}<span class="fg2">${ux(pct)}</span></span><span class="r">${usageCount(r.observations)}</span><span class="r mono fg2 u-wide">${ux(UsageTools.compact(r.tokens?.input))}</span><span class="r mono fg2 u-wide">${ux(UsageTools.compact(r.tokens?.output))}</span>${usageCacheCell(r)}<span class="r u-bd-cost${cost === 'Unpriced' ? ' dim' : ''}">${ux(cost)}</span><span class="r ${covCls}" title="${coverageTitle}">${ux(cov)}</span></button>`;
   }).join('');
   const more = rows.length > rowLimit ? `<button type="button" class="u-more" data-usage-act="show-all">${u.showAll ? `Show top ${rowLimit}` : `Show all ${rows.length}`}</button>` : '';
   const empty = rows.length ? '' : '<p class="u-empty">No records match these filters.</p>';
   if (phone) return `<section class="sec u-breakdown"><h2 class="h-sec">Breakdown · ${ux(usageRangeLabel())}</h2>${tabs}<div class="card u-bd-list">${body}${empty}${more}</div></section>`;
   const dimLabel = USAGE_DIMS.find(([k]) => k === u.dim)[1].toUpperCase();
   return `<section class="card u-breakdown"><div class="u-bd-head"><span class="label">BREAKDOWN · ${ux(usageRangeLabel().toUpperCase())}</span>${tabs}<span class="grow"></span><span class="meta">Priced calls only · Click a row to filter the page</span></div>
-    <div class="u-bd-th" aria-hidden="true"><span>${ux(dimLabel)}</span><span>SHARE OF COST</span><span class="r">CALLS</span><span class="r u-wide">IN</span><span class="r u-wide">OUT</span><span class="r">EST. COST</span><span class="r">COVERAGE</span></div>
+    <div class="u-bd-th" aria-hidden="true"><span>${ux(dimLabel)}</span><span>SHARE OF COST</span><span class="r">CALLS</span><span class="r u-wide">IN</span><span class="r u-wide">OUT</span><span class="r">CACHED</span><span class="r">EST. COST</span><span class="r">COVERAGE</span></div>
     ${body}${empty}${more}</section>`;
 }
 
@@ -782,12 +795,12 @@ function usageClientsHTML() {
     const cost = r.estimated_cost_nanos != null ? UsageTools.dollars(r.estimated_cost_nanos) : 'Unpriced';
     const tokens = UsageTools.compact(usageTokenTotal(r.tokens)), split = ux(usageTokenSplit(r.tokens));
     const bar = `<span class="u-share-bar"><i style="width:${(share * 100).toFixed(1)}%"></i></span>`;
-    if (phone) return `<div class="u-tc-item"><span class="u-bd-l1"><span class="u-bd-name">${name}</span><span class="u-bd-cost${cost === 'Unpriced' ? ' dim' : ''}">${ux(cost)}</span></span><span class="u-bd-l2">${bar}<span class="dim" title="${split}">${ux(pct)} · ${ux(tokens)} tokens</span></span><span class="u-tc-models">${usageModelBadges(r)}</span></div>`;
-    return `<div class="u-tc-row"><span class="u-tc-name">${name}</span><span class="u-share">${bar}<span class="fg2">${ux(pct)}</span></span><span class="r u-bd-cost${cost === 'Unpriced' ? ' dim' : ''}">${ux(cost)}</span><span class="r mono fg2" title="${split}">${ux(tokens)}</span><span class="u-tc-models">${usageModelBadges(r)}</span></div>`;
+    if (phone) return `<div class="u-tc-item"><span class="u-bd-l1"><span class="u-bd-name">${name}</span><span class="u-bd-cost${cost === 'Unpriced' ? ' dim' : ''}">${ux(cost)}</span></span><span class="u-bd-l2">${bar}<span class="dim" title="${split}">${ux(pct)} · ${ux(tokens)} tokens</span>${usageCacheNote(r)}</span><span class="u-tc-models">${usageModelBadges(r)}</span></div>`;
+    return `<div class="u-tc-row"><span class="u-tc-name">${name}</span><span class="u-share">${bar}<span class="fg2">${ux(pct)}</span></span><span class="r u-bd-cost${cost === 'Unpriced' ? ' dim' : ''}">${ux(cost)}</span><span class="r mono fg2" title="${split}">${ux(tokens)}</span>${usageCacheCell(r)}<span class="u-tc-models">${usageModelBadges(r)}</span></div>`;
   }).join('');
   const more = rows.length > USAGE_CLIENT_ROWS ? `<button type="button" class="u-more" data-usage-act="clients-all">${u.clientsAll ? `Show top ${USAGE_CLIENT_ROWS}` : `Show all ${rows.length}`}</button>` : '';
   const empty = rows.length ? '' : '<p class="u-empty">No records match these filters.</p>';
-  const th = phone || !rows.length ? '' : '<div class="u-tc-th" aria-hidden="true"><span>CLIENT</span><span>SHARE OF COST</span><span class="r">EST. COST</span><span class="r">TOKENS</span><span>MODELS</span></div>';
+  const th = phone || !rows.length ? '' : '<div class="u-tc-th" aria-hidden="true"><span>CLIENT</span><span>SHARE OF COST</span><span class="r">EST. COST</span><span class="r">TOKENS</span><span class="r">CACHED</span><span>MODELS</span></div>';
   return `<section class="sec u-clients" aria-labelledby="usage-clients-title"><div class="sec-head"><h2 class="h-sec" id="usage-clients-title">Top clients</h2>${phone ? '' : '<span class="meta">By estimated cost at API list prices</span>'}</div>
     <div class="card u-tc-table">${th}${body}${empty}${more}</div></section>`;
 }

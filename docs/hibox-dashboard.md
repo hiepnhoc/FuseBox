@@ -32,6 +32,23 @@ model, quota, proxy. A text without a translation is shown in English.
 3. `tests/ui-i18n.test.cjs` checks that Vietnamese has every string and pattern Chinese has; add
    the same check for the new one.
 
+## Usage: how much came from the cache
+
+Providers read a prompt they saw a moment ago from a cache, which is faster and costs less. The
+Usage page shows what part of the input came that way:
+
+- **From cache**, beside the totals: the whole range, after the filters.
+- **Cached**, a column of the breakdown (by model, account, provider or client) and of **Top
+  clients**. Hover it for the token counts.
+
+The share is the tokens read from a cache out of all input: new, read and written. **0%** means the
+provider answered and nothing was read. **—** means it does not say: Kiro and muse.ai never do, and
+some compatible providers don't. Kiro's and muse.ai's tokens stay out of the share of a client that
+also uses others, so they don't pull it down.
+
+An agent reads the same for its own key's recent requests: `recent.cache` in the MCP tool
+`hibox_my_usage` and in `GET /v1/hibox/usage`.
+
 ## Config → Clients
 
 - **A bar for each limit.** Each limit of a client is a line: what is used, a bar, the percentage,
