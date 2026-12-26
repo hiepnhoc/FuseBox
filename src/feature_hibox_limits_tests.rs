@@ -218,3 +218,83 @@ async fn tools_find_the_models_and_a_key_reads_what_it_has_left() {
     assert_eq!(send(&s, "GET", "/v1/hibox/usage", ("authorization", ""), None).await.0, 401);
     assert_eq!(send(&s, "GET", "/v1/hibox/usage", ("authorization", "Bearer wrong"), None).await.0, 401);
 }
+
+/// `running` says what a restart would cut off, so it must not depend on the key's limits.
+#[tokio::test]
+async fn a_key_sees_all_of_its_requests_running_whatever_its_limits() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    // A provider that answers one request for each permit the test gives.
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let slow = serve(axum::Router::new().route(
+        "/v1/responses",
+        post({
+            let (gate, mock) = (gate.clone(), Arc::new(Mock::default()));
+            move |headers: HeaderMap, body: Json<Value>| {
+                let (gate, mock) = (gate.clone(), mock.clone());
+                async move {
+                    gate.acquire().await.unwrap().forget();
+                    responses(State(mock), headers, body).await
+                }
+            }
+        }),
+    ))
+    .await;
+    let s = setup(|cfg, _| {
+        cfg.codex_websockets = false;
+        cfg.codex_api_key.truncate(1);
+        cfg.codex_api_key[0].base_url = Some(format!("{}/v1", slow.url));
+        cfg.named_clients = vec![named("free", None), NamedClient { max_parallel: Some(3), ..named("paced", None) }];
+    })
+    .await;
+    let running = async |key: &str| {
+        let bearer = format!("Bearer {key}");
+        let (status, _, usage) = send(&s, "GET", "/v1/hibox/usage", ("authorization", &bearer), None).await;
+        assert_eq!(status, 200, "{usage}");
+        usage["running"].as_u64()
+    };
+    let until = async |key: &str, wanted: u64| {
+        let mut seen = None;
+        for _ in 0..100 {
+            seen = running(key).await;
+            if seen == Some(wanted) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("{key} has {wanted} running and is told {seen:?}");
+    };
+    assert_eq!(running("fbx_free").await, Some(0), "asking counts as no request");
+
+    // Over HTTP, for a key without any limit, one with `max-parallel` and a shared one.
+    let looks = async {
+        until("fbx_free", 2).await;
+        until("fbx_paced", 1).await;
+        until("client", 1).await;
+        gate.add_permits(4);
+    };
+    let (a, b, c, d, ()) = tokio::join!(
+        ask(&s, "fbx_free", "gpt-up", &[]),
+        ask(&s, "fbx_free", "gpt-up", &[]),
+        ask(&s, "fbx_paced", "gpt-up", &[]),
+        ask(&s, "client", "gpt-up", &[]),
+        looks,
+    );
+    assert_eq!([a.0, b.0, c.0, d.0], [200; 4]);
+    for key in ["fbx_free", "fbx_paced", "client"] {
+        until(key, 0).await;
+    }
+
+    // Over a WebSocket: a turn counts while it runs, the open socket does not.
+    let mut request =
+        format!("{}/v1/responses", s.proxy.url.replace("http://", "ws://")).into_client_request().unwrap();
+    request.headers_mut().insert("authorization", "Bearer fbx_free".parse().unwrap());
+    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    until("fbx_free", 0).await;
+    let looks = async {
+        until("fbx_free", 1).await;
+        gate.add_permits(1);
+    };
+    let (event, ()) = tokio::join!(websocket_turn(&mut socket), looks);
+    assert_eq!(event["type"], "response.completed", "{event}");
+    until("fbx_free", 0).await;
+}

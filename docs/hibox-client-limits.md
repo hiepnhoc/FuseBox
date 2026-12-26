@@ -178,7 +178,8 @@ limits is never held up.
 - `GET /api/clients/usage` (management key): `windows` has each client's lines with `unit`, `every`,
   `limit`, `used`, `percent`, `reached`, `warn`, `resets_at`, `boost`, `unpriced` and `default`;
   `running` has the requests in flight under a `max-parallel`.
-- MCP tool `hibox_my_usage` (the client's own key): the same lines, as `windows`.
+- MCP tool `hibox_my_usage` (the client's own key): the same lines, as `windows`. Its `running` is
+  every model request of the key in flight, with or without a `max-parallel`.
 - `GET /v1/hibox/usage` (the client's own key, in a header): the same reading as
   `hibox_my_usage`, for a script or a tool without MCP. `?format=line` answers one line of text
   for a status line: `desktop · $1.31/$2.00 5h 65% resets 12-25 15:30 · 12000/5000000 tokens day 0%`.

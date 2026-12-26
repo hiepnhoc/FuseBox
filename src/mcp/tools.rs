@@ -115,7 +115,7 @@ const TOOLS: &[Tool] = &[
                         "description": "each limit of this key: unit (usd, tokens, requests), every (5h, day, week, month), limit, used, percent, reached, resets_at",
                     },
                     "windows_state": { "type": "string", "description": "present while the limits' use is not read yet (refreshing, stale, unavailable, disabled): the numbers in `windows` are not to be trusted then" },
-                    "running": { "type": "integer", "description": "this key's requests in flight right now, counted under max-parallel" },
+                    "running": { "type": "integer", "description": "this key's model requests in flight right now, whatever its limits: what a restart would cut off. Other keys' requests are not in it" },
                     "recent": {
                         "type": "object",
                         "description": "this key's requests still in the request log; `cache` is the part of their input the providers read from their prompt caches: percent, input_tokens, from_cache, and the same for each model. A provider that does not say (kiro, museai) is left out, and without any that says there is no `cache`",
@@ -435,6 +435,7 @@ pub(crate) fn key_usage(app: &App, identity: Option<&str>, client: Option<&crate
     if let Some(cache) = cache.value() {
         usage["recent"]["cache"] = cache;
     }
+    usage["running"] = app.addresses.running(identity.unwrap_or_default()).into();
     match client {
         Some(client) => {
             let spend = app.clients.spend(&client.id);
@@ -454,7 +455,6 @@ pub(crate) fn key_usage(app: &App, identity: Option<&str>, client: Option<&crate
             if !client_windows_known(app, &usage["windows"]) {
                 usage["windows_state"] = json!(app.clients.windows_state());
             }
-            usage["running"] = app.clients.running(&client.id).into();
         }
         // Tokens and spend are counted for named clients only.
         None => usage["note"] = "this key is not a named client, so its tokens and spend are not counted apart".into(),
