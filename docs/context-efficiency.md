@@ -89,6 +89,7 @@ is disabled, and cannot guarantee a particular provider cache state.
 | Field | Meaning |
 | --- | --- |
 | `latency_ms` | Wall time from starting the request through a terminal response, JSON body completion, or failure; includes connection setup. |
+| `hibox_ms` | What HiBox itself took before the provider that answered had the request: reading and routing it, waiting for a place on an account, building what is sent. Time on accounts that did not answer is not in it. Null when it was not measured. |
 | `ttft_ms` | Time to first nonempty streamed text/refusal delta received by this client. Creation events, reasoning events, and tool arguments do not count. Null for JSON or no text delta. |
 | `first_output_delta_ms` | Time to the first text/refusal, function-argument, or supported audio delta. |
 | `usage` | Numeric input, output, total, cached-input, cache-write and reasoning counters reported in the terminal response, when present. |

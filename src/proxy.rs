@@ -566,6 +566,8 @@ pub struct Tracker {
     attempt_started: Instant,
     prepared_ms: Option<u64>,
     headers_ms: Option<u64>,
+    /// Time spent on accounts that did not answer: the providers', not HiBox's own.
+    earlier_ms: u64,
     acct: Option<Arc<Account>>,
     /// Stream progress must outlive the suspended generator when its body is dropped.
     stream_usage: Usage,
@@ -640,6 +642,7 @@ impl Tracker {
             attempt_started: Instant::now(),
             prepared_ms: None,
             headers_ms: None,
+            earlier_ms: 0,
             acct: None,
             stream_usage: Usage::default(),
             cache_diagnostics: crate::cache::DiagnosticObserver::default(),
@@ -677,6 +680,7 @@ impl Tracker {
                 status: 0,
                 latency_ms: 0,
                 ttft_ms: None,
+                hibox_ms: None,
                 speed: "standard",
                 stream_ms: None,
                 input_tokens: 0,
@@ -697,6 +701,9 @@ impl Tracker {
     pub fn attempt(&mut self, acct: &Arc<Account>) {
         if let Some(c) = self.usage_tap() {
             self.app.stats.performance.lock().attempt(&c.snapshot(None, None, false), self.log.transport);
+        }
+        if self.log.attempts > 0 {
+            self.earlier_ms += self.attempt_started.elapsed().as_millis() as u64;
         }
         self.attempt_started = Instant::now();
         self.prepared_ms = None;
@@ -1047,6 +1054,10 @@ impl Tracker {
         self.load = None;
         self.slot = None;
         self.connected = None;
+        self.log.hibox_ms = self.prepared_ms.map(|prepared| {
+            let before = self.attempt_started.duration_since(self.started).as_millis() as u64;
+            before.saturating_sub(self.earlier_ms).saturating_add(prepared)
+        });
         self.app.stats.active.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         let usage = if self.log.chunks > 0 { &self.stream_usage } else { usage };
         let (input, output, cache) = crate::state::usage_tokens(usage);

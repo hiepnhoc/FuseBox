@@ -98,8 +98,8 @@ const TOOLS: &[Tool] = &[
         title: "This key's usage",
         description: "What this client key used: tokens today and estimated spend this month beside its limits, \
                       each of its limits with what is used and when it resets, and its recent requests with the \
-                      errors of those that failed and how much of their input came from the prompt cache. Call it to see why a request failed, how close the key is \
-                      to a limit, or whether the cache is hit.",
+                      errors of those that failed, how much of their input came from the prompt cache and how fast they were answered. Call it to see why a request failed, how close the key is \
+                      to a limit, whether the cache is hit, or whether a slow answer is the provider's or HiBox's.",
         level: Level::Pool,
         input: no_arguments,
         output: || {
@@ -118,7 +118,7 @@ const TOOLS: &[Tool] = &[
                     "running": { "type": "integer", "description": "this key's model requests in flight right now, whatever its limits: what a restart would cut off. Other keys' requests are not in it" },
                     "recent": {
                         "type": "object",
-                        "description": "this key's requests still in the request log; `cache` is the part of their input the providers read from their prompt caches: percent, input_tokens, from_cache, and the same for each model. A provider that does not say (kiro, museai) is left out, and without any that says there is no `cache`",
+                        "description": "this key's requests still in the request log; `cache` is the part of their input the providers read from their prompt caches: percent, input_tokens, from_cache, and the same for each model. A provider that does not say (kiro, museai) is left out, and without any that says there is no `cache`. `speed` is how fast the answered ones were, in milliseconds, as p50 (the middle) and p95: first_word_ms, whole_ms, and hibox_ms, the part HiBox itself took before the provider had the request; the same for each model",
                     },
                     "last_errors": { "type": "array", "items": { "type": "object" } },
                 },
@@ -402,6 +402,7 @@ pub(crate) fn key_usage(app: &App, identity: Option<&str>, client: Option<&crate
     let mut since = None;
     let mut errors = Vec::new();
     let mut cache = crate::usage::cache_share::Recent::default();
+    let mut speed = crate::usage::speed::Recent::default();
     {
         let recent = app.stats.recent.lock();
         // Newest last in the log; the errors are listed newest first.
@@ -409,6 +410,7 @@ pub(crate) fn key_usage(app: &App, identity: Option<&str>, client: Option<&crate
             requests += 1;
             since = Some(log.ts);
             cache.add(&log.provider, &log.model, log.input_tokens, log.cache_tokens);
+            speed.add(&log.provider, &log.model, log.status, log.ttft_ms, log.latency_ms, log.hibox_ms);
             match log.status {
                 499 => cancelled += 1,
                 status if status >= 400 => {
@@ -434,6 +436,9 @@ pub(crate) fn key_usage(app: &App, identity: Option<&str>, client: Option<&crate
     });
     if let Some(cache) = cache.value() {
         usage["recent"]["cache"] = cache;
+    }
+    if let Some(speed) = speed.value() {
+        usage["recent"]["speed"] = speed;
     }
     usage["running"] = app.addresses.running(identity.unwrap_or_default()).into();
     match client {

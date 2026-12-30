@@ -1,6 +1,7 @@
 //! Durable, metadata-only usage accounting. Provider allowance stays in quota.rs.
 pub mod api;
 pub(crate) mod cache_share;
+pub(crate) mod speed;
 pub mod capture;
 pub mod collector;
 pub mod imports;
