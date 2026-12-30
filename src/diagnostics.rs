@@ -302,7 +302,7 @@ mod tests {
             status,
             latency_ms: 1,
             ttft_ms: None,
-        hibox_ms: None,
+            hibox_ms: None,
             speed: "standard",
             stream_ms: None,
             input_tokens: 0,
