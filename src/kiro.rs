@@ -508,7 +508,7 @@ pub fn build_request(req: &Request, model: &str) -> Value {
     if !matches!(turns.last(), Some(Turn::User(_))) {
         turns.push(Turn::User(UserTurn { text: vec![".".into()], ..Default::default() }));
     }
-    let Some(Turn::User(current)) = turns.pop() else { unreachable!("a user turn was pushed") };
+    let Some(Turn::User(mut current)) = turns.pop() else { unreachable!("a user turn was pushed") };
 
     // Only the latest tool calls stay structured, and only when the current message
     // answers every one of them; everything older is told as text.
@@ -518,6 +518,20 @@ pub fn build_request(req: &Request, model: &str) -> Value {
         }
         _ => false,
     };
+    // Kiro refuses the whole request for a result whose call is not in the answer right
+    // before it, or that answers a call twice. Those are told as text, like the older ones.
+    let mut stray = Vec::new();
+    if let (true, Some(Turn::Assistant(a))) = (structured, turns.last()) {
+        let mut answered: Vec<String> = Vec::new();
+        let (kept, rest) = std::mem::take(&mut current.results).into_iter().partition(|(rid, ..)| {
+            let first = a.calls.iter().any(|(id, _, _)| id == rid) && !answered.contains(rid);
+            if first {
+                answered.push(rid.clone());
+            }
+            first
+        });
+        (current.results, stray) = (kept, rest);
+    }
     let mut history: Vec<Value> = Vec::new();
     if !system.is_empty() {
         history.push(user_message(&id, &system, &[], None));
@@ -568,6 +582,12 @@ pub fn build_request(req: &Request, model: &str) -> Value {
                 })
                 .collect(),
         );
+        if !stray.is_empty() {
+            if !content.is_empty() {
+                content.push_str("\n\n");
+            }
+            content.push_str(&narrate(&stray));
+        }
     } else if !current.results.is_empty() {
         if !content.is_empty() {
             content.push_str("\n\n");
@@ -1799,6 +1819,32 @@ mod tests {
         assert!(spec["inputSchema"]["json"].get("additionalProperties").is_none());
         assert!(body.get("additionalModelRequestFields").is_none());
         assert_eq!(body["inferenceConfig"]["maxTokens"], DEFAULT_MAX_TOKENS);
+    }
+
+    #[test]
+    fn a_result_without_its_call_in_the_last_answer_is_told_as_text() {
+        let result = |id: &str, text: &str| Part::ToolResult {
+            id: id.into(),
+            name: None,
+            content: vec![Part::Text(text.into())],
+            is_error: false,
+        };
+        let mut req = request();
+        // As Codex sends it after shortening its history: the call is gone, its result is not.
+        req.messages
+            .push(Message { role: Role::User, parts: vec![result("gone", "old output"), result("c1", "twice")] });
+        let body = build_request(&req, "claude-haiku-5-5");
+        let cs = &body["conversationState"];
+        let current = &cs["currentMessage"]["userInputMessage"];
+        let results = current["userInputMessageContext"]["toolResults"].as_array().unwrap();
+        assert_eq!(results.len(), 1, "Kiro refuses a result whose call is not in the answer before: {results:?}");
+        assert_eq!((&results[0]["toolUseId"], &results[0]["content"][0]["text"]), (&json!("c1"), &json!("ok")));
+        let told = current["content"].as_str().unwrap();
+        assert!(
+            told.starts_with("Tool results:") && told.contains("[gone] old output") && told.contains("twice"),
+            "{told}"
+        );
+        assert_eq!(cs["history"][3]["assistantResponseMessage"]["toolUses"].as_array().unwrap().len(), 1);
     }
 
     #[test]
