@@ -6,6 +6,7 @@ pub mod collector;
 pub mod imports;
 pub mod keeper;
 pub mod pricing;
+pub(crate) mod speed;
 pub mod store;
 pub mod sync;
 pub mod t3;

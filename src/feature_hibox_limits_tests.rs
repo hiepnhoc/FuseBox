@@ -298,3 +298,36 @@ async fn a_key_sees_all_of_its_requests_running_whatever_its_limits() {
     assert_eq!(event["type"], "response.completed", "{event}");
     until("fbx_free", 0).await;
 }
+
+/// What HiBox says it took itself is its own part: not a slow provider's wait, and not the
+/// time lost on an account that never answered.
+#[tokio::test]
+async fn a_slow_provider_is_not_counted_as_hiboxs_own_delay() {
+    let s = setup(|_, _| {}).await;
+    for account in ["a", "b"] {
+        s.mock.acts.lock().insert((account.into(), "gpt-late".into()), Act::Late);
+    }
+    assert_eq!(ask(&s, "client", "gpt-late", &[]).await.0, 200);
+    let late = last_request(&s);
+    assert!(late.latency_ms >= 1400 && late.ttft_ms.is_some_and(|ms| ms >= 1400), "{late:?}");
+    assert!(late.proxy_ms.is_some_and(|ms| ms < 700), "the provider's 1.5 s is not HiBox's: {:?}", late.proxy_ms);
+
+    let (status, _, usage) = send(&s, "GET", "/v1/hibox/usage", ("authorization", "Bearer client"), None).await;
+    let speed = &usage["recent"]["speed"];
+    assert_eq!(
+        (status, speed["requests"].as_u64(), speed["models"][0]["model"].as_str()),
+        (200, Some(1), Some("gpt-late"))
+    );
+    assert!(speed["whole_ms"]["p50"].as_u64().unwrap() >= 1400 && speed["proxy_ms"]["p95"].as_u64().unwrap() < 700);
+
+    let s = setup(|cfg, _| {
+        cfg.codex_api_key[0].priority = 10;
+        cfg.first_token_timeout_seconds = 1;
+    })
+    .await;
+    s.mock.acts.lock().insert(("a".into(), "gpt-slow".into()), Act::Stall);
+    assert_eq!(ask(&s, "client", "gpt-slow", &[]).await, (200, "b:gpt-slow".into()));
+    let moved = last_request(&s);
+    assert!(moved.attempts == 2 && moved.latency_ms >= 900, "{moved:?}");
+    assert!(moved.proxy_ms.is_some_and(|ms| ms < 700), "the second spent waiting on `a`: {:?}", moved.proxy_ms);
+}

@@ -150,6 +150,7 @@ fn logged(key: Option<&str>, status: u16, error: Option<&str>) -> RequestLog {
         status,
         latency_ms: 0,
         ttft_ms: None,
+        proxy_ms: None,
         speed: "standard",
         stream_ms: None,
         input_tokens: 10,
@@ -779,4 +780,31 @@ async fn the_status_endpoint_answers_as_before() {
     assert_eq!(json, crate::server::pool_status(&app));
     let line = get("/v1/fusebox/status?format=line").await;
     assert!(line.ends_with("2/2 accounts ready\n"), "{line:?}");
+}
+
+#[tokio::test]
+async fn a_key_sees_how_fast_it_was_answered_and_what_part_was_hibox() {
+    let app = app();
+    let none = tool(&app, "fbx_desktop_key", "hibox_my_usage", json!({})).await;
+    assert!(none["structuredContent"]["recent"].get("speed").is_none(), "no answer, no speed: {none}");
+    for (key, status, first, whole, hibox) in [
+        ("desktop", 200, Some(900), 2000, Some(12)),
+        ("desktop", 200, Some(1100), 4000, Some(30)),
+        ("desktop", 503, Some(1), 1, Some(1)),
+        ("laptop", 200, Some(60_000), 90_000, Some(5000)),
+    ] {
+        let mut log = logged(Some(key), status, None);
+        (log.ttft_ms, log.latency_ms, log.proxy_ms) = (first, whole, hibox);
+        app.stats.record(&log);
+    }
+    let mine = tool(&app, "fbx_desktop_key", "hibox_my_usage", json!({})).await["structuredContent"].clone();
+    let times = json!({
+        "requests": 2, "first_word_ms": { "p50": 900, "p95": 1100 }, "whole_ms": { "p50": 2000, "p95": 4000 },
+        "proxy_ms": { "p50": 12, "p95": 30 },
+    });
+    let mut model = times.clone();
+    (model["model"], model["provider"]) = (MODEL.into(), "codex".into());
+    let mut wanted = times;
+    wanted["models"] = json!([model]);
+    assert_eq!(mine["recent"]["speed"], wanted, "the failure and the laptop's are not in it");
 }
