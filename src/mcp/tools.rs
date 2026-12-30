@@ -118,7 +118,7 @@ const TOOLS: &[Tool] = &[
                     "running": { "type": "integer", "description": "this key's model requests in flight right now, whatever its limits: what a restart would cut off. Other keys' requests are not in it" },
                     "recent": {
                         "type": "object",
-                        "description": "this key's requests still in the request log; `cache` is the part of their input the providers read from their prompt caches: percent, input_tokens, from_cache, and the same for each model. A provider that does not say (kiro, museai) is left out, and without any that says there is no `cache`. `speed` is how fast the answered ones were, in milliseconds, as p50 (the middle) and p95: first_word_ms, whole_ms, and hibox_ms, the part HiBox itself took before the provider had the request; the same for each model",
+                        "description": "this key's requests still in the request log; `cache` is the part of their input the providers read from their prompt caches: percent, input_tokens, from_cache, and the same for each model. A provider that does not say (kiro, museai) is left out, and without any that says there is no `cache`. `speed` is how fast the answered ones were, in milliseconds, as p50 (the middle) and p95: first_word_ms, whole_ms, and proxy_ms, the part HiBox itself took before the provider had the request; the same for each model",
                     },
                     "last_errors": { "type": "array", "items": { "type": "object" } },
                 },
@@ -410,7 +410,7 @@ pub(crate) fn key_usage(app: &App, identity: Option<&str>, client: Option<&crate
             requests += 1;
             since = Some(log.ts);
             cache.add(&log.provider, &log.model, log.input_tokens, log.cache_tokens);
-            speed.add(&log.provider, &log.model, log.status, log.ttft_ms, log.latency_ms, log.hibox_ms);
+            speed.add(&log.provider, &log.model, log.status, log.ttft_ms, log.latency_ms, log.proxy_ms);
             match log.status {
                 499 => cancelled += 1,
                 status if status >= 400 => {

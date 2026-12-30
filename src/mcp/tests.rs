@@ -150,7 +150,7 @@ fn logged(key: Option<&str>, status: u16, error: Option<&str>) -> RequestLog {
         status,
         latency_ms: 0,
         ttft_ms: None,
-        hibox_ms: None,
+        proxy_ms: None,
         speed: "standard",
         stream_ms: None,
         input_tokens: 10,
@@ -794,13 +794,13 @@ async fn a_key_sees_how_fast_it_was_answered_and_what_part_was_hibox() {
         ("laptop", 200, Some(60_000), 90_000, Some(5000)),
     ] {
         let mut log = logged(Some(key), status, None);
-        (log.ttft_ms, log.latency_ms, log.hibox_ms) = (first, whole, hibox);
+        (log.ttft_ms, log.latency_ms, log.proxy_ms) = (first, whole, hibox);
         app.stats.record(&log);
     }
     let mine = tool(&app, "fbx_desktop_key", "hibox_my_usage", json!({})).await["structuredContent"].clone();
     let times = json!({
         "requests": 2, "first_word_ms": { "p50": 900, "p95": 1100 }, "whole_ms": { "p50": 2000, "p95": 4000 },
-        "hibox_ms": { "p50": 12, "p95": 30 },
+        "proxy_ms": { "p50": 12, "p95": 30 },
     });
     let mut model = times.clone();
     (model["model"], model["provider"]) = (MODEL.into(), "codex".into());

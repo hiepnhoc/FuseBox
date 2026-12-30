@@ -782,7 +782,7 @@ pub struct RequestLog {
     /// and routing it, waiting for a place on an account, and building what is sent.
     /// Time spent on accounts that did not answer is not in it.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub hibox_ms: Option<u64>,
+    pub proxy_ms: Option<u64>,
     /// The speed tier the call ran at (`fast`, `ultrafast`); standard is left out.
     #[serde(skip_serializing_if = "is_standard")]
     pub speed: &'static str,
@@ -1231,7 +1231,7 @@ mod tests {
             status: 200,
             latency_ms: 0,
             ttft_ms: None,
-            hibox_ms: None,
+            proxy_ms: None,
             speed: "standard",
             stream_ms: None,
             input_tokens: tokens,

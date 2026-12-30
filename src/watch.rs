@@ -247,7 +247,7 @@ pub fn apply_live(app: &App, ingested: IngestedLive) {
             status: turn.status,
             latency_ms: turn.latency_ms,
             ttft_ms: turn.ttft_ms,
-            hibox_ms: None,
+            proxy_ms: None,
             speed,
             stream_ms: turn.stream_ms,
             input_tokens: turn.tokens.input.unwrap_or(0).saturating_add(turn.tokens.cache_write.unwrap_or(0)),

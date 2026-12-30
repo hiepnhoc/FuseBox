@@ -310,7 +310,7 @@ async fn a_slow_provider_is_not_counted_as_hiboxs_own_delay() {
     assert_eq!(ask(&s, "client", "gpt-late", &[]).await.0, 200);
     let late = last_request(&s);
     assert!(late.latency_ms >= 1400 && late.ttft_ms.is_some_and(|ms| ms >= 1400), "{late:?}");
-    assert!(late.hibox_ms.is_some_and(|ms| ms < 700), "the provider's 1.5 s is not HiBox's: {:?}", late.hibox_ms);
+    assert!(late.proxy_ms.is_some_and(|ms| ms < 700), "the provider's 1.5 s is not HiBox's: {:?}", late.proxy_ms);
 
     let (status, _, usage) = send(&s, "GET", "/v1/hibox/usage", ("authorization", "Bearer client"), None).await;
     let speed = &usage["recent"]["speed"];
@@ -318,7 +318,7 @@ async fn a_slow_provider_is_not_counted_as_hiboxs_own_delay() {
         (status, speed["requests"].as_u64(), speed["models"][0]["model"].as_str()),
         (200, Some(1), Some("gpt-late"))
     );
-    assert!(speed["whole_ms"]["p50"].as_u64().unwrap() >= 1400 && speed["hibox_ms"]["p95"].as_u64().unwrap() < 700);
+    assert!(speed["whole_ms"]["p50"].as_u64().unwrap() >= 1400 && speed["proxy_ms"]["p95"].as_u64().unwrap() < 700);
 
     let s = setup(|cfg, _| {
         cfg.codex_api_key[0].priority = 10;
@@ -329,5 +329,5 @@ async fn a_slow_provider_is_not_counted_as_hiboxs_own_delay() {
     assert_eq!(ask(&s, "client", "gpt-slow", &[]).await, (200, "b:gpt-slow".into()));
     let moved = last_request(&s);
     assert!(moved.attempts == 2 && moved.latency_ms >= 900, "{moved:?}");
-    assert!(moved.hibox_ms.is_some_and(|ms| ms < 700), "the second spent waiting on `a`: {:?}", moved.hibox_ms);
+    assert!(moved.proxy_ms.is_some_and(|ms| ms < 700), "the second spent waiting on `a`: {:?}", moved.proxy_ms);
 }

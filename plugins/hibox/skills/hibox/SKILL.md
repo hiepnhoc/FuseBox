@@ -16,7 +16,7 @@ none of them changes anything or costs quota.
 | A request failed with 429 or 503, or work is about to take long | `hibox_status` | `status` (`ready` or `unavailable`), `accounts.ready`, and per provider the pooled quota used and the next reset |
 | Choosing a model, or a request said the model is unknown | `hibox_models` (pass `model` for one id) | `available`; when false, `why` and `back_at` |
 | "How much do I have left?", or a 429 that says `this key used …` | `hibox_my_usage` | `windows`: each limit with `used`, `limit`, `percent`, `reached`, `resets_at`; `last_errors` for why recent requests failed |
-| Is it slow, and is that HiBox or the provider? | `hibox_my_usage` | `recent.speed`: `first_word_ms`, `whole_ms` and `hibox_ms` (HiBox's own part before the provider had the request), each as `p50` and `p95`, and the same for each of `models` |
+| Is it slow, and is that HiBox or the provider? | `hibox_my_usage` | `recent.speed`: `first_word_ms`, `whole_ms` and `proxy_ms` (HiBox's own part before the provider had the request), each as `p50` and `p95`, and the same for each of `models` |
 | Is the prompt cache hit? | `hibox_my_usage` | `recent.cache`: `percent` of the input read from the cache, and the same for each of `models`; no `cache` means no provider said |
 | The owner asks what needs attention (only offered to listed keys) | `hibox_problems`, then `hibox_accounts` | each problem's `title`, `detail` and `link` |
 

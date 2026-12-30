@@ -680,7 +680,7 @@ impl Tracker {
                 status: 0,
                 latency_ms: 0,
                 ttft_ms: None,
-                hibox_ms: None,
+                proxy_ms: None,
                 speed: "standard",
                 stream_ms: None,
                 input_tokens: 0,
@@ -1054,7 +1054,7 @@ impl Tracker {
         self.load = None;
         self.slot = None;
         self.connected = None;
-        self.log.hibox_ms = self.prepared_ms.map(|prepared| {
+        self.log.proxy_ms = self.prepared_ms.map(|prepared| {
             let before = self.attempt_started.duration_since(self.started).as_millis() as u64;
             before.saturating_sub(self.earlier_ms).saturating_add(prepared)
         });

@@ -24,7 +24,7 @@ impl Times {
 
     fn value(mut self) -> Value {
         let mut value = json!({ "requests": self.whole.len(), "whole_ms": spread(&mut self.whole) });
-        for (name, times) in [("first_word_ms", &mut self.first_word), ("hibox_ms", &mut self.hibox)] {
+        for (name, times) in [("first_word_ms", &mut self.first_word), ("proxy_ms", &mut self.hibox)] {
             if !times.is_empty() {
                 value[name] = spread(times);
             }
@@ -108,13 +108,13 @@ mod tests {
         assert_eq!(value["requests"], 21);
         assert_eq!(value["whole_ms"], json!({ "p50": 1100, "p95": 2000 }));
         assert_eq!(value["first_word_ms"], json!({ "p50": 100, "p95": 190 }));
-        assert_eq!(value["hibox_ms"], json!({ "p50": 10, "p95": 19 }));
+        assert_eq!(value["proxy_ms"], json!({ "p50": 10, "p95": 19 }));
         assert_eq!(
             value["models"],
             json!([
                 { "model": "gpt-a", "provider": "codex", "requests": 20,
                   "whole_ms": { "p50": 1000, "p95": 1900 }, "first_word_ms": { "p50": 100, "p95": 190 },
-                  "hibox_ms": { "p50": 10, "p95": 19 } },
+                  "proxy_ms": { "p50": 10, "p95": 19 } },
                 { "model": "claude-b", "provider": "kiro", "requests": 1, "whole_ms": { "p50": 7000, "p95": 7000 } },
             ])
         );
@@ -132,7 +132,7 @@ mod tests {
         let models = value["models"].as_array().unwrap();
         assert_eq!(models.len(), MODELS);
         assert_eq!((models[0]["model"].as_str(), models[0]["requests"].as_u64()), (Some("m10"), Some(11)));
-        assert!(value.get("hibox_ms").is_none(), "nothing measured, nothing said");
+        assert!(value.get("proxy_ms").is_none(), "nothing measured, nothing said");
         let mut one = Recent::default();
         one.add("codex", "m", 200, Some(5), 9, Some(2));
         assert_eq!(one.value().unwrap()["whole_ms"], json!({ "p50": 9, "p95": 9 }));
