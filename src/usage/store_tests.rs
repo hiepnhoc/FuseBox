@@ -1,5 +1,10 @@
 use super::super::types::Tokens;
 use super::*;
+
+/// How long these stores keep their rows. The tests write rows with fixed dates, which a
+/// store that keeps 90 days drops once the calendar has moved on: three of them began
+/// failing on 2026-12-30 for rows dated 2026-10-01.
+const KEEP: u32 = 36_500;
 fn event(source: &str, id: &str) -> Observation {
     let mut o = Observation::new(source, id.into(), "openai", Utc::now().timestamp_millis());
     o.actual_model = Some("gpt-6.1-sol".into());
@@ -106,14 +111,14 @@ async fn collector_limit_precedes_startup_and_concurrent_open_preserves_delete_m
 async fn persists_more_than_ring_after_restart() {
     let p = path("restart");
     {
-        let store = Store::open(&p, 1024, 90, None).unwrap();
+        let store = Store::open(&p, 1024, KEEP, None).unwrap();
         for i in 0..601 {
             assert!(store.enqueue(event("proxy", &i.to_string())));
         }
         store.flush().await.unwrap();
         assert_eq!(store.details(all()).await.unwrap()["total"], 601);
     }
-    let store = Store::open(&p, 1024, 90, None).unwrap();
+    let store = Store::open(&p, 1024, KEEP, None).unwrap();
     let value = store.reference_summary(all()).await.unwrap();
     assert_eq!(value["proxy"]["observations"], 601);
 }
@@ -121,7 +126,7 @@ async fn persists_more_than_ring_after_restart() {
 async fn reconcile_priority_order_and_equal_tokens_distinct() {
     for reverse in [false, true] {
         let p = path("reconcile");
-        let store = Store::open(&p, 8, 90, None).unwrap();
+        let store = Store::open(&p, 8, KEEP, None).unwrap();
         let mut trusted = event("proxy", "p");
         trusted.response_id = Some("r".into());
         trusted.account_id = Some("actual".into());
@@ -143,7 +148,7 @@ async fn reconcile_priority_order_and_equal_tokens_distinct() {
 #[tokio::test]
 async fn copy_revision_purge_and_atomic_checkpoint() {
     let p = path("copy");
-    let store = Store::open(&p, 8, 90, None).unwrap();
+    let store = Store::open(&p, 8, KEEP, None).unwrap();
     let a = event("claude_code", "msg-stable");
     let mut b = a.clone();
     b.origin_id = "collector:copy".into();
@@ -203,7 +208,7 @@ fn exact_price_cache_reasoning_thresholds_and_historical() {
 #[tokio::test]
 async fn bounds_and_dst() {
     let p = path("bounds");
-    let store = Store::open(&p, 8, 90, None).unwrap();
+    let store = Store::open(&p, 8, KEEP, None).unwrap();
     let mut o = event("proxy", "invalid");
     o.tokens.output = Some(1);
     assert!(!store.enqueue(o));
@@ -230,7 +235,7 @@ async fn bounds_and_dst() {
 #[tokio::test]
 async fn disk_failure_visible_and_migration_fail_closed() {
     let p = path("failure");
-    let store = Store::open(&p, 8, 90, None).unwrap();
+    let store = Store::open(&p, 8, KEEP, None).unwrap();
     store
         .call(|c| {
             c.pragma_update(None, "query_only", true)?;
@@ -245,13 +250,13 @@ async fn disk_failure_visible_and_migration_fail_closed() {
     let p = path("version");
     let c = Connection::open(&p).unwrap();
     c.pragma_update(None, "user_version", 999).unwrap();
-    assert!(Store::open(&p, 8, 90, None).is_err());
+    assert!(Store::open(&p, 8, KEEP, None).is_err());
 }
 
 #[tokio::test]
 async fn bounded_queue_nonblocking_and_durable_ordering() {
     let p = path("queue");
-    let store = Store::open(&p, 2, 90, None).unwrap();
+    let store = Store::open(&p, 2, KEEP, None).unwrap();
     let (started_tx, started_rx) = oneshot::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     let blocker = store.clone();
@@ -281,7 +286,7 @@ async fn bounded_queue_nonblocking_and_durable_ordering() {
 #[tokio::test]
 async fn durable_transaction_rollback_and_request_id_namespace() {
     let p = path("atomic");
-    let store = Store::open(&p, 8, 90, None).unwrap();
+    let store = Store::open(&p, 8, KEEP, None).unwrap();
     let a = event("proxy", "rollback");
     assert!(
         store
@@ -339,7 +344,7 @@ fn overflow_missing_unsupported_regions_tools_and_catalogue_validation() {
 #[tokio::test]
 async fn ingestion_metadata_only_and_price_snapshot_immutable() {
     let p = path("snapshot");
-    let store = Store::open(&p, 8, 90, None).unwrap();
+    let store = Store::open(&p, 8, KEEP, None).unwrap();
     let a = event("proxy", "a");
     store.call(move |c| insert_batch(c, &[a])).await.unwrap();
     let before = store.details(all()).await.unwrap();
@@ -350,7 +355,7 @@ async fn ingestion_metadata_only_and_price_snapshot_immutable() {
         rate.input_nanos_per_token = 99;
     }
     std::fs::write(&override_file, serde_json::to_vec(&c).unwrap()).unwrap();
-    let reopened = Store::open(&p, 8, 90, Some(&*override_file)).unwrap();
+    let reopened = Store::open(&p, 8, KEEP, Some(&*override_file)).unwrap();
     let after = reopened.details(all()).await.unwrap();
     assert_eq!(before["items"][0]["pricing_snapshot"], after["items"][0]["pricing_snapshot"]);
     let mut invalid = serde_json::to_value(event("codex", "bad")).unwrap();
@@ -363,7 +368,7 @@ async fn ingestion_metadata_only_and_price_snapshot_immutable() {
 #[tokio::test]
 async fn inserting_records_does_not_prepare_the_entry_rebuild_again() {
     let p = path("reprepare");
-    let store = Store::open(&p, 1024, 90, None).unwrap();
+    let store = Store::open(&p, 1024, KEEP, None).unwrap();
     let events = (0..200)
         .map(|i| {
             let mut o = event("proxy", &i.to_string());
@@ -407,7 +412,7 @@ async fn inserting_records_does_not_prepare_the_entry_rebuild_again() {
 #[tokio::test]
 async fn generated_history_measurement() {
     let p = path("performance");
-    let store = Store::open(&p, 1024, 90, None).unwrap();
+    let store = Store::open(&p, 1024, KEEP, None).unwrap();
     let start = std::time::Instant::now();
     let base_ms = Utc::now().timestamp_millis();
     for chunk in 0..50 {
@@ -524,7 +529,7 @@ async fn admin_preserves_settings_and_suppression_is_origin_scoped() {
 #[tokio::test]
 async fn bad_queries_and_reads_never_corrupt_writer_health() {
     let p = path("health");
-    let store = Store::open(&p, 8, 90, None).unwrap();
+    let store = Store::open(&p, 8, KEEP, None).unwrap();
     assert!(store.reference_summary(Query { timezone: Some("Invalid".into()), ..Default::default() }).await.is_err());
     assert!(
         store
@@ -547,7 +552,7 @@ async fn bad_queries_and_reads_never_corrupt_writer_health() {
 #[tokio::test]
 async fn distinct_known_accounts_never_collapse_shared_response_claim() {
     let p = path("accounts");
-    let store = Store::open(&p, 8, 90, None).unwrap();
+    let store = Store::open(&p, 8, KEEP, None).unwrap();
     let mut a = event("proxy", "a");
     a.response_id = Some("same".into());
     a.account_id = Some("account-a".into());
@@ -562,7 +567,7 @@ async fn distinct_known_accounts_never_collapse_shared_response_claim() {
 #[tokio::test]
 async fn logical_requests_and_attempts_are_independent_of_replayed_charges() {
     let p = path("lifecycle");
-    let store = Store::open(&p, 8, 90, None).unwrap();
+    let store = Store::open(&p, 8, KEEP, None).unwrap();
     let mut a = event("proxy", "first-client");
     a.response_id = Some("idempotent-response".into());
     a.account_id = Some("same-account".into());
@@ -599,7 +604,7 @@ async fn logical_requests_and_attempts_are_independent_of_replayed_charges() {
 #[tokio::test]
 async fn replay_lifecycle_counts_respect_raw_date_and_client_filters() {
     let p = path("lifecycle-range");
-    let store = Store::open(&p, 8, 90, None).unwrap();
+    let store = Store::open(&p, 8, KEEP, None).unwrap();
     let mut a = event("proxy", "first-day");
     a.response_id = Some("shared-response".into());
     a.account_id = Some("same-account".into());
@@ -635,7 +640,7 @@ async fn replay_lifecycle_counts_respect_raw_date_and_client_filters() {
 #[tokio::test]
 async fn durable_gaps_and_unclean_or_concurrent_sessions_survive_restart() {
     let p = path("durable-gaps");
-    let store = Store::open(&p, 1, 90, None).unwrap();
+    let store = Store::open(&p, 1, KEEP, None).unwrap();
     let (started_tx, started_rx) = oneshot::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     let blocker = store.clone();
@@ -668,7 +673,7 @@ async fn durable_gaps_and_unclean_or_concurrent_sessions_survive_restart() {
     assert_eq!(reopened.health()["state"], "degraded");
     reopened.shutdown().await.unwrap();
     let clean = path("clean-shutdown");
-    let store = Store::open(&clean, 8, 90, None).unwrap();
+    let store = Store::open(&clean, 8, KEEP, None).unwrap();
     assert!(store.enqueue(event("proxy", "a")));
     store.shutdown().await.unwrap();
     let reopened = Store::open_existing(&clean, 8).unwrap();
@@ -681,7 +686,7 @@ async fn shutdown_closes_the_writer_before_returning() {
     let p = path("shutdown-closes");
     let mut wal = p.to_path_buf().into_os_string();
     wal.push("-wal");
-    let store = Store::open(&p, 8, 90, None).unwrap();
+    let store = Store::open(&p, 8, KEEP, None).unwrap();
     assert!(store.enqueue(event("proxy", "a")));
     store.flush().await.unwrap();
     assert!(std::path::Path::new(&wal).exists());
@@ -702,7 +707,7 @@ async fn shutdown_closes_the_writer_before_returning() {
 #[tokio::test]
 async fn large_exact_integer_cost_overflow_returns_explicit_null() {
     let p = path("aggregate-overflow");
-    let store = Store::open(&p, 8, 90, None).unwrap();
+    let store = Store::open(&p, 8, KEEP, None).unwrap();
     let records = (0..200)
         .map(|i| {
             let mut o = event("codex", &i.to_string());
@@ -958,7 +963,7 @@ async fn simultaneous_publishers_share_ingress_gate_without_artificial_drops() {
     const PRODUCERS: usize = 32;
     const EVENTS_PER_PRODUCER: usize = 8;
     let p = path("simultaneous-publishers");
-    let store = Store::open(&p, 512, 90, None).unwrap();
+    let store = Store::open(&p, 512, KEEP, None).unwrap();
     let (started_tx, started_rx) = oneshot::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     let blocker = store.clone();
@@ -1008,7 +1013,7 @@ async fn simultaneous_publishers_share_ingress_gate_without_artificial_drops() {
 #[tokio::test]
 async fn sqlite_full_rolls_back_records_and_exposes_proxy_loss() {
     let p = path("sqlite-full");
-    let store = Store::open(&p, 512, 90, None).unwrap();
+    let store = Store::open(&p, 512, KEEP, None).unwrap();
     store
         .call(|conn| {
             let pages: i64 = conn.pragma_query_value(None, "page_count", |row| row.get(0))?;
@@ -1073,7 +1078,7 @@ async fn sqlite_full_rolls_back_records_and_exposes_proxy_loss() {
 #[tokio::test]
 async fn collector_filter_retains_raw_evidence_when_local_copy_wins_accounting() {
     let p = path("collector-filter-evidence");
-    let store = Store::open(&p, 8, 90, None).unwrap();
+    let store = Store::open(&p, 8, KEEP, None).unwrap();
     let mut local = event("claude_code", "native-copied-message");
     local.provider = "anthropic".into();
     local.actual_model = Some("claude-sonnet-4-6".into());
@@ -1156,7 +1161,7 @@ async fn the_cache_share_leaves_out_providers_that_never_say() {
 #[tokio::test]
 async fn combined_set_counts_shared_response_once_and_proxy_wins() {
     let p = path("combined");
-    let store = Store::open(&p, 8, 90, None).unwrap();
+    let store = Store::open(&p, 8, KEEP, None).unwrap();
     let mut p1 = anthropic("proxy", "p1", Some("r1"), "2026-10-01T10:00:00Z");
     p1.account_id = Some("acct".into());
     let mut c1 = anthropic("claude_code", "c1", Some("r1"), "2026-10-01T10:00:00Z");
@@ -1259,7 +1264,7 @@ async fn combined_trend_groups_by_provider_and_model_across_dst() {
 #[tokio::test]
 async fn combined_observations_report_matched_sources_and_origin_label() {
     let p = path("combined-records");
-    let store = Store::open(&p, 8, 90, None).unwrap();
+    let store = Store::open(&p, 8, KEEP, None).unwrap();
     let enrolled = super::super::collector::enroll(&store, "Work laptop".into()).await.unwrap();
     let origin = format!("collector:{}", enrolled["collector"]["id"].as_str().unwrap());
     let mut p1 = anthropic("proxy", "p1", Some("r1"), "2026-10-01T10:00:00Z");
@@ -1539,7 +1544,7 @@ async fn migrations_chain_to_the_current_schema_and_keep_existing_rows() {
     };
     for from in [3, 2, 1] {
         let p = path(&format!("migrate-v{from}"));
-        let store = Store::open(&p, 8, 90, None).unwrap();
+        let store = Store::open(&p, 8, KEEP, None).unwrap();
         assert_eq!(store.call(move |c| Ok(indexed(c)?)).await.unwrap(), (VERSION, true, true));
         let mut proxy = anthropic("proxy", "p", Some("r"), "2026-10-01T10:00:00Z");
         proxy.account_id = Some("acct".into());
@@ -1559,7 +1564,7 @@ async fn migrations_chain_to_the_current_schema_and_keep_existing_rows() {
         c.pragma_update(None, "user_version", from).unwrap();
         assert_eq!(indexed(&c).unwrap(), (from, from == 3, from >= 2));
         drop(c);
-        let store = Store::open(&p, 8, 90, None).unwrap();
+        let store = Store::open(&p, 8, KEEP, None).unwrap();
         assert_eq!(store.call(move |c| Ok(indexed(c)?)).await.unwrap(), (VERSION, true, true));
         let summary = store
             .reference_summary(query(json!({"start":"2026-10-01","end":"2026-10-02","timezone":"UTC"})))
