@@ -123,7 +123,7 @@ test('every text of Clients and Settings is in the Chinese dictionary', () => {
   for (const key of ['Enter a name.', 'Another client already has this name.', 'Saved', 'Removed', 'Key replaced', 'Saved. The key keeps working.', 'Unsaved changes', 'Not saved', 'Used just now', 'just now']) seen.add(key);
 
   // Names of products and of things in the file, examples of values, and numbers.
-  const data = /^(Fusebox|Codex|Claude|Gemini|Kimi|Meta|Vertex AI|Grok \/ xAI|OpenAI \/ Codex|JSON|English|HTTPS|MB|OK|Webhook|Ctrl S|config\.yaml|team|sonnet|prefix\/model|sk-ant\S+|https?:\/\/\S+|socks5:\S+|\/etc\/\S+|claude-\S.*|X-A value|10\.10\.\S+ \S+)$/;
+  const data = /^(Fusebox|Codex|Claude|Gemini|Kimi|Meta|Vertex AI|Grok \/ xAI|OpenAI \/ Codex|JSON|English|HTTPS|MB|OK|Webhook|Ctrl S|config\.yaml|team|sonnet|prefix\/model|sk-ant\S+|https?:\/\/\S+|socks5:\S+|\/etc\/\S+|claude-\S.*|X-A value|10\.10\.\S+ \S+|\$\d+ (?:every|until) \S.*)$/;
   const left = [...seen].filter((t) => /[A-Za-z]{2}/.test(t) && !data.test(t) && (tr(t) === t || /just now|ago\b/.test(tr(t))));
   assert.deepEqual(left, []);
   assert.ok(seen.size > 300, `only ${seen.size} texts were drawn`);
