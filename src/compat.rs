@@ -174,6 +174,7 @@ pub fn normalize(doc: &mut Yaml) -> Vec<String> {
     lift(doc, &["routing", "force-model-prefix"], "force-model-prefix", true);
     lift(doc, &["routing", "session-affinity"], "session-affinity", true);
     lift(doc, &["routing", "session-affinity-subagents"], "session-affinity-subagents", true);
+    lift(doc, &["routing", "session-affinity-client-cache"], "session-affinity-client-cache", true);
     lift(doc, &["routing", "session-affinity-rebind-on"], "session-affinity-rebind-on", true);
     lift(doc, &["routing", "session-affinity-rebind-on-models"], "session-affinity-rebind-on-models", true);
     lift(doc, &["routing", "banked-reset-policy"], "banked-reset-policy", true);
