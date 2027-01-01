@@ -228,7 +228,7 @@ function namedClientsHTML() {
     return `<div class="named-row"><span class="cell2"><span>${name}</span>${sub ? `<span class="meta named-sub">${sub}</span>` : ''}${limits ? `<span class="meta named-limits">${esc(limits)}</span>` : ''}${namedWindowsHTML(client)}</span>
       <span class="named-key"><span class="mono">${esc(key)}</span>${copyBtn(client.key, `Copy the key for ${name}`, 'Key copied')}</span>
       ${asking ? '<span></span>' : `<span class="named-btns">${btn('named-setup', 'Set up', `Set up a tool with the key for ${name}`, '', ` aria-expanded="${n.setup === client.id}"`)}${btn('limits-edit', 'Limits', `Limits for ${name}`)}${btn('named-more', 'More', `More for ${name}`, ' ghost', ` aria-expanded="${n.open === client.id}"`)}</span>`}${namedBudgetHTML(client)}</div>
-      ${n.open === client.id && !asking ? `<div class="named-more" role="group" aria-label="More for ${name}">${S.private ? '' : btn('named-reveal', shown ? 'Hide key' : 'Show key', `${shown ? 'Hide' : 'Show'} the key for ${name}`, ' ghost')}${btn('named-addresses', 'Addresses', `Where the key for ${name} was used from`, ' ghost', ` aria-expanded="${n.addresses === client.id}"`)}${btn('named-trust-identity', client['trust-client-identity'] ? 'Stop identity learning' : 'Allow identity learning', `${client['trust-client-identity'] ? 'Stop' : 'Allow'} identity learning for ${name}`, ' ghost')}${btn('named-rename', 'Rename', `Rename ${name}`, ' ghost')}${btn('named-replace', 'Replace key', `Replace the key for ${name}`, ' ghost')}${btn('named-remove', 'Remove', `Remove ${name}`, ' danger')}</div>` : ''}
+      ${n.open === client.id && !asking ? `<div class="named-more" role="group" aria-label="More for ${name}">${S.private ? '' : btn('named-reveal', shown ? 'Hide key' : 'Show key', `${shown ? 'Hide' : 'Show'} the key for ${name}`, ' ghost')}${btn('named-addresses', 'Addresses', `Where the key for ${name} was used from`, ' ghost', ` aria-expanded="${n.addresses === client.id}"`)}${btn('named-trust-identity', client['trust-client-identity'] ? 'Stop identity learning' : 'Allow identity learning', `${client['trust-client-identity'] ? 'Stop' : 'Allow'} identity learning for ${name}`, ' ghost')}${btn('named-record-content', client['record-content'] ? 'Stop recording content' : 'Record content', `${client['record-content'] ? 'Stop recording' : 'Record'} what ${name} asks and is answered`, ' ghost')}${btn('named-rename', 'Rename', `Rename ${name}`, ' ghost')}${btn('named-replace', 'Replace key', `Replace the key for ${name}`, ' ghost')}${btn('named-remove', 'Remove', `Remove ${name}`, ' danger')}</div>` : ''}
       ${n.setup === client.id ? `<div class="setup named-setup" data-setup="${id}" data-setup-uid="-row">${setupHTML(client.key, '-row')}</div>` : ''}
       ${n.addresses === client.id ? namedAddressesHTML(client, seen[client.id] || []) : ''}
       ${n.rename === client.id ? namedRenameForm(client) : ''}
@@ -590,6 +590,7 @@ function namedLimitsText(client) {
     parts.push(`${used || 'Limit '}$${client['usd-per-month']} this month`);
     if (client['codex-usage']) parts.push('Monthly budget in Codex on');
   }
+  if (client['record-content']) parts.push('Content recorded');
   // `max-parallel: 0` opts a client out of the default cap.
   if (client['max-parallel'] > 0) {
     const running = Number(S.config.clientUsage?.running?.[client.id] || 0);
@@ -905,6 +906,21 @@ function namedAction(act, id, button = null) {
     if (!client || namedBlocked()) return;
     return saveClients(namedEdit(list, client, { 'trust-client-identity': !client['trust-client-identity'] }),
       client['trust-client-identity'] ? 'This client can no longer update learned identities.' : 'This client can now update learned identities.');
+  }
+  if (act === 'named-record-content') {
+    const list = configGet(['named-clients']) || [];
+    const client = list.find((x) => x.id === id);
+    if (!client || namedBlocked()) return;
+    const on = !client['record-content'];
+    const changes = { 'named-clients': list.map((x) => {
+      const copy = configClone(x);
+      if (x !== client) return copy;
+      if (on) copy['record-content'] = true; else delete copy['record-content'];
+      return copy;
+    }) };
+    return saveClients(changes, on
+      ? 'What this client asks and is answered is now kept. Tell the people who use its key.'
+      : 'This client is no longer recorded. What was kept stays until it is deleted or ages out.');
   }
   if (namedBlocked()) return;
   if (act === 'named-rename') {

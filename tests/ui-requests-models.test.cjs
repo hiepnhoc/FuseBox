@@ -230,3 +230,79 @@ test('processes: the table is read only while its page is open', async () => {
   await page.go('#/models');
   assert.equal(await reads(), 0);
 });
+
+// ---------------------------------------------------------------- recorded content
+
+const kept = (over = {}) => ({ at: '2027-01-01T03:04:05Z', id: 7, client: 'laptop', provider: 'codex', model: 'gpt-x', status: 200,
+  latency_ms: 1200, input_tokens: 10, output_tokens: 20, question: 'is <b>this</b> safe?', answer: 'It is.', ...over });
+
+for (const phone of [false, true]) {
+  test(`requests: recorded content is read, narrowed to a client and deleted after a yes (${phone ? 'phone' : 'desktop'})`, async () => {
+    let stored = [kept(), kept({ id: 3, client: 'desktop', at: '2026-12-31T01:00:00Z', status: 502, question: 'x'.repeat(40), question_cut: true, answer: '', tools: ['shell', 'read'] })];
+    const asked = [];
+    const page = await open('#/requests', { phone, server: {
+      'GET /requests': log(),
+      'GET /content': (_, url) => {
+        asked.push(url);
+        const client = new URLSearchParams(url.split('?')[1]).get('client');
+        return { records: stored.filter((r) => !client || r.client === client), recorded: ['laptop'], keep: { 'keep-days': 3, 'max-mb': 20, 'max-chars': 4000 } };
+      },
+      'DELETE /content': (_, url) => { const n = stored.length; stored = url.includes('client=laptop') ? stored.filter((r) => r.client !== 'laptop') : []; return { removed: n - stored.length }; },
+    } });
+    assert.equal(asked.length, 0, 'nothing is read until it is asked for');
+    await page.click('[data-act="req-content"]');
+    assert.deepEqual(asked, ['/content?limit=50']);
+    assert.equal(page.find('#req-list'), null, 'the request log makes way');
+    const items = () => page.all('.content-item').map((el) => page.text(el));
+    assert.equal(items().length, 2);
+    assert.match(items()[0], /laptop gpt-x 200 .*Asked is <b>this<\/b> safe\? Answered It is\./);
+    assert.equal(page.all('.content-item b').length, 0, 'what was asked is shown as text, never run as a page');
+    assert.match(items()[1], /desktop gpt-x 502 .*Asked x{40} … Answered Nothing Tools called ?: shell, read/);
+    assert.match(page.text('#req-content'), /Kept 3 days, up to 20 MB; longer text is cut at 4000 characters\./);
+    assert.equal(page.find('[data-act="content-older"]'), null, 'a short page has nothing older');
+
+    await page.click('[data-act="content-client"][data-id="laptop"]');
+    assert.equal(asked.at(-1), '/content?limit=50&client=laptop');
+    assert.equal(items().length, 1);
+    await page.click('[data-act="content-clear"]');
+    assert.deepEqual(page.sent(), [], 'asking is not deleting');
+    await page.click('[data-act="content-clear-no"]');
+    await page.click('[data-act="content-clear"]');
+    await page.click('[data-act="content-clear-yes"]');
+    assert.deepEqual(bodies(page), [['DELETE /content?client=laptop', null]]);
+    assert.match(page.text('#req-content'), /Nothing recorded yet/);
+    await page.click('[data-act="content-client"][data-id=""]');
+    assert.equal(items().length, 1, 'the other client’s stays');
+
+    await page.click('[data-act="req-content"]');
+    assert.equal(shown(page).length, 4, 'and back to the log');
+  });
+}
+
+test('requests: recorded content pages back, says when nobody is recorded, and shows a failure', async () => {
+  const full = Array.from({ length: 50 }, (_, i) => kept({ id: 100 - i, at: `2027-01-01T03:00:${String(59 - i).padStart(2, '0')}Z` }));
+  const asked = [];
+  let broken = false;
+  const page = await open('#/requests', { server: {
+    'GET /requests': log(),
+    'GET /content': (_, url) => {
+      asked.push(url);
+      if (broken) throw fail(500, 'Could not read the content log');
+      return url.includes('before=') ? { records: [kept({ id: 1, at: '2026-12-31T00:00:00Z', answer: 'the oldest' })], recorded: ['laptop'], keep: null } : { records: full, recorded: ['laptop'], keep: null };
+    },
+  } });
+  await page.click('[data-act="req-content"]');
+  await page.click('[data-act="content-older"]');
+  assert.equal(asked.at(-1), `/content?limit=50&before=${encodeURIComponent('2027-01-01T03:00:10Z')}`);
+  assert.equal(page.all('.content-item').length, 51);
+  assert.match(page.text(page.all('.content-item').at(-1)), /the oldest/);
+  assert.equal(page.find('[data-act="content-older"]'), null);
+  broken = true;
+  await page.click('[data-act="content-client"][data-id="laptop"]');
+  assert.match(page.text('.content-error'), /Could not read the content log/);
+
+  const empty = await open('#/requests', { server: { 'GET /requests': log(), 'GET /content': { records: [], recorded: [], keep: null } } });
+  await empty.click('[data-act="req-content"]');
+  assert.match(empty.text('#req-content'), /No client is recorded\. Open Config, Clients/);
+  assert.equal(empty.find('[data-act="content-clear"]'), null);
+});
