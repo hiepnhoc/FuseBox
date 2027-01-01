@@ -425,3 +425,35 @@ async fn what_a_key_asks_and_is_answered_is_kept_only_when_its_owner_says_so() {
         json!({"records": [], "recorded": [], "keep": {"keep-days": 3, "max-mb": 20, "max-chars": 50}})
     );
 }
+
+#[tokio::test]
+async fn a_keys_new_sessions_gather_on_one_account_when_the_client_cache_is_on() {
+    let s = setup(|cfg, _| {
+        cfg.routing = crate::config::Routing::RoundRobin;
+        cfg.named_clients = vec![named("laptop", None), named("desktop", None)];
+    })
+    .await;
+    let account = |answer: &str| answer.split(':').next().unwrap().to_string();
+    // Off: each new conversation of the key takes the next account in turn.
+    let (_, one) = ask(&s, "fbx_laptop", "gpt-6-astra", &[]).await;
+    let (_, two) = ask(&s, "fbx_laptop", "gpt-6-astra", &[]).await;
+    assert_ne!(account(&one), account(&two), "{one} {two}");
+    assert_ne!(last_request(&s).routing_reason, Some("client_cache"));
+
+    let mut cfg = (*s.app.cfg()).clone();
+    cfg.session_affinity_client_cache = true;
+    s.app.set_config(cfg);
+    let (status, first) = ask(&s, "fbx_laptop", "gpt-6-astra", &[]).await;
+    assert_eq!(status, 200, "{first}");
+    for _ in 0..3 {
+        let (status, next) = ask(&s, "fbx_laptop", "gpt-6-astra", &[]).await;
+        assert_eq!((status, account(&next)), (200, account(&first)), "{next}");
+        assert_eq!(last_request(&s).routing_reason, Some("client_cache"));
+    }
+    // Another key is placed on its own, and then has an account of its own to come back to.
+    let (_, other) = ask(&s, "fbx_desktop", "gpt-6-astra", &[]).await;
+    assert_ne!(last_request(&s).routing_reason, Some("client_cache"));
+    let (_, again) = ask(&s, "fbx_desktop", "gpt-6-astra", &[]).await;
+    assert_eq!(account(&again), account(&other));
+    assert_eq!(last_request(&s).routing_reason, Some("client_cache"));
+}
