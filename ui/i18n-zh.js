@@ -802,6 +802,8 @@
       "Needs attention": "需要关注",
       "Needs restart": "需要重启",
       "never": "从不",
+      "Client’s cache": "客户端的缓存",
+      "This client was last served by this account for the same model, so the request went there to find the prompt cache. A new session stays on it from now on.": "这个客户端上次用同一模型时由该账号服务，所以请求发到这里以命中提示缓存。新会话此后留在该账号上。",
       "New session": "新会话",
       "New sessions": "新会话",
       "new sessions drain the earliest weekly reset": "新会话优先用完最早重置的每周额度",

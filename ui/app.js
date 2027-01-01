@@ -1945,6 +1945,7 @@ const ROUTING_LABEL = { 'least-used': 'Most quota remaining', 'smart-quota': 'Sm
 const ROUTING_REASON = {
   expiring_reset: 'Expiring reset',
   new_session: 'New session',
+  client_cache: 'Client’s cache',
   session_reused: 'Same session',
   observed_via_collector: 'Direct',
   quota_exhausted: 'Moved: quota used up',
@@ -1991,6 +1992,7 @@ function whySentence(r) {
   const base = {
     expiring_reset: 'This new session went to an account with a banked reset nearing expiry, to use its allowance before restoring it. The session stays on this account.',
     new_session: `First request of this session. It went to ${pick}, and the session stays there from now on.`,
+    client_cache: 'This client was last served by this account for the same model, so the request went there to find the prompt cache. A new session stays on it from now on.',
     session_reused: 'Stayed on the account this session is pinned to, so its prompt cache keeps working.',
     temporary_detour: 'The session’s account was busy, so this one request used another. The session stays pinned to its account.',
     quota_exhausted: 'The session’s account ran out of quota, so the session moved here and stays here. Its prompt cache starts cold.',

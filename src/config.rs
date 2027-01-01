@@ -63,6 +63,11 @@ pub struct Config {
     /// A subagent's first request goes to the account its parent session is on, so the
     /// two share a prompt cache (CLIProxyAPI's `routing.session-affinity-subagents`).
     pub session_affinity_subagents: bool,
+    /// HiBox: a client's new session starts on the account that client last used for the
+    /// same model, while that account's prompt cache is likely still there. Off by default
+    /// and omitted when off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub session_affinity_client_cache: bool,
     /// Which failures move an established session to another account: `quota` (default),
     /// `any` or `never` (CLIProxyAPI's `routing.session-affinity-rebind-on`).
     pub session_affinity_rebind_on: RebindOn,
@@ -605,6 +610,7 @@ impl Default for Config {
             session_affinity: true,
             session_affinity_idle_seconds: 86_400,
             session_affinity_subagents: true,
+            session_affinity_client_cache: false,
             session_affinity_rebind_on: RebindOn::Quota,
             session_affinity_rebind_on_models: vec![],
             max_concurrent_per_account: 0,
@@ -687,6 +693,7 @@ five-hour-reserve-percent: 30 # smart-quota: keep this 5-hour share for sessions
 session-affinity: true      # keep a session on its subscription until quota is exhausted
 session-affinity-idle-seconds: 86400 # expire assignments after a day without requests
 # session-affinity-subagents: true   # a subagent's first request joins its parent session's account
+# session-affinity-client-cache: true # a client's new session joins the account it last used for that model (30 min)
 # session-affinity-rebind-on: quota   # when a session leaves its account: quota | any | never
 # session-affinity-rebind-on-models: [] # models whose sessions never leave their account
 # max-concurrent-per-account: 0       # requests in flight per account; 0 is unlimited
@@ -1309,6 +1316,10 @@ mod tests {
         assert_eq!(saved["session-affinity-rebind-on-models"], serde_json::json!(["x"]));
         assert_eq!(saved["max-concurrent-per-account"], 0);
         assert_eq!(saved["session-affinity-subagents"], true);
+        assert!(saved.get("session-affinity-client-cache").is_none(), "off, and left out of a saved file");
+        let on = Config::parse("session-affinity-client-cache: true\n").unwrap();
+        assert!(on.session_affinity_client_cache && !cfg.session_affinity_client_cache);
+        assert_eq!(serde_json::to_value(&on).unwrap()["session-affinity-client-cache"], true);
         assert!(saved["claude-api-key"].as_array().unwrap().is_empty());
     }
 

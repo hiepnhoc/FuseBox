@@ -894,6 +894,7 @@ async fn native_turn(
             latency_context.as_ref(),
             parent.as_ref(),
             codex_client,
+            crate::usage::capture::client_id(headers),
         ) {
             Ok(pair) => pair,
             Err((status, message)) => {
