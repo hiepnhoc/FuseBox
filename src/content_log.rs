@@ -228,7 +228,9 @@ impl ContentLog {
     }
 
     fn drop_old(&self, cfg: &Config, today: NaiveDate) {
-        let first_kept = today - chrono::Days::new(u64::from(cfg.keep_days.max(1)) - 1);
+        let kept = chrono::Days::new(u64::from(cfg.keep_days.max(1)) - 1);
+        // A number of days too large for the calendar keeps everything.
+        let first_kept = today.checked_sub_days(kept).unwrap_or(chrono::NaiveDate::MIN);
         for (day, path, _) in self.files() {
             if day < first_kept {
                 let _ = std::fs::remove_file(path);
@@ -460,6 +462,10 @@ mod tests {
         // Nothing is written on the 5th; reading still clears out what is too old.
         assert!(log.read(&cfg, day("2027-01-05"), None, 10, None).is_empty());
         assert!(days().is_empty());
+        let forever = Config { keep_days: u32::MAX, ..Default::default() };
+        log.write(&forever, &record("2027-01-05", 9, "a", "q")).unwrap();
+        assert_eq!(log.read(&forever, day("2027-01-05"), None, 10, None).len(), 1, "no day is too far back to count");
+        log.clear(None).unwrap();
 
         // A megabyte in all: the older day goes first, and today's own limit refuses.
         let small = Config { max_mb: 1, keep_days: 30, max_chars: 4000 };
