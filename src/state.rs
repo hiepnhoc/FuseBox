@@ -92,6 +92,8 @@ pub struct App {
     pub collector_live: crate::watch::CollectorLive,
     /// Calls each key made to the MCP endpoint this minute.
     pub mcp_calls: crate::mcp::Calls,
+    /// What usage usually looks like, for the forecast.
+    pub forecast: crate::forecast::Cache,
 }
 
 /// Which Claude account made each advisor tool call. Advisor blocks are encrypted for
@@ -329,11 +331,15 @@ impl App {
         let usage_enabled = cfg.usage.enabled && (!cfg!(test) || cfg.usage.database.is_some());
         let (usage, usage_error) = if usage_enabled {
             let database = crate::usage::database_path(&cfg, &cfg_path);
-            match crate::usage::store::Store::open_keeping_with(
+            match crate::usage::store::Store::open_configured(
                 &database,
                 cfg.usage.queue_capacity,
-                cfg.usage.retention_days,
-                cfg.usage.totals_retention_days,
+                crate::usage::store::RetentionPolicy {
+                    retention_days: cfg.usage.retention_days,
+                    totals_retention_days: cfg.usage.totals_retention_days,
+                    max_bytes: cfg.usage.max_database_mb.saturating_mul(1_000_000),
+                    min_retention_days: cfg.usage.min_retention_days,
+                },
                 cfg.usage.pricing_overrides.as_deref().map(std::path::Path::new),
                 Some(&crate::usage::sync::supplement_beside(&database)),
             ) {
@@ -406,6 +412,7 @@ impl App {
             content,
             collector_live: Default::default(),
             mcp_calls: Default::default(),
+            forecast: Default::default(),
         })
     }
 
@@ -738,14 +745,98 @@ impl<'a> Sharing<'a> {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RoutingAttempt {
+    pub provider: &'static str,
+    pub started_at: DateTime<Utc>,
+    pub elapsed_ms: Option<u64>,
+    pub ttft_ms: Option<u64>,
+    pub attempt_id: Option<String>,
     pub account_id: String,
+    pub model: Option<String>,
     pub account: String,
     pub reason: &'static str,
     pub previous_account: Option<String>,
+    /// Only fixed public host names or "custom". No part of a configured URL
+    /// (which can include a tenant name or a credential) is retained.
+    pub destination: Option<&'static str>,
+    pub transport: Option<&'static str>,
+    pub status: Option<u16>,
+    pub failure: Option<&'static str>,
+}
+
+impl RoutingAttempt {
+    pub fn new(account: &crate::accounts::Account, model: &str) -> Self {
+        // A custom route can use a path as a model. Only keep plain model IDs.
+        let plain = (1..=128).contains(&model.len())
+            && model.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_' | b':'));
+        Self {
+            provider: account.provider.as_str(),
+            started_at: Utc::now(),
+            elapsed_ms: None,
+            ttft_ms: None,
+            attempt_id: None,
+            account_id: account.id.clone(),
+            model: plain.then(|| model.to_owned()),
+            account: account.label.clone(),
+            reason: "",
+            previous_account: None,
+            destination: None,
+            transport: None,
+            status: None,
+            failure: None,
+        }
+    }
+
+    pub fn selected(selection: &crate::affinity::Selected) -> Self {
+        Self {
+            reason: selection.reason,
+            previous_account: selection.previous_account.clone(),
+            ..Self::new(&selection.account, &selection.model)
+        }
+    }
+
+    pub fn destination(url: &str) -> &'static str {
+        const PUBLIC: &[&str] = &[
+            "api.anthropic.com",
+            "api.openai.com",
+            "chatgpt.com",
+            "chat.openai.com",
+            "generativelanguage.googleapis.com",
+            "aiplatform.googleapis.com",
+            "daily-cloudcode-pa.googleapis.com",
+            "cloudcode-pa.googleapis.com",
+            "api.kimi.com",
+            "api.kimi.ai",
+            "api.meta.ai",
+            "api.x.ai",
+            "cli-chat-proxy.grok.com",
+            "server.codeium.com",
+        ];
+        let Ok(parsed) = url::Url::parse(url) else { return "custom" };
+        let Some(host) = parsed.host_str() else { return "custom" };
+        if host.ends_with("-aiplatform.googleapis.com")
+            || (host.starts_with("aiplatform.") && host.ends_with(".rep.googleapis.com"))
+        {
+            return "aiplatform.googleapis.com";
+        }
+        PUBLIC.iter().copied().find(|h| *h == host).unwrap_or("custom")
+    }
+}
+
+/// A snapshot of this request's eligible pool, never sent to callers.
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct Unavailable {
+    /// A pool can be blocked before any attempt identifies the provider.
+    pub provider: Option<&'static str>,
+    pub counts: std::collections::BTreeMap<&'static str, usize>,
+    pub earliest_retry: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RequestLog {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<Unavailable>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_version: Option<String>,
     pub id: u64,
     pub ts: DateTime<Utc>,
     pub client: &'static str,
@@ -1216,6 +1307,8 @@ mod tests {
             ts: DateTime::from_timestamp(minute * 60, 0).unwrap(),
             client: "responses",
             client_app: None,
+            client_version: None,
+            unavailable: None,
             source: None,
             key: None,
             key_label: None,

@@ -366,6 +366,15 @@ impl Quota {
             .collect()
     }
 
+    /// The windows as the dashboard draws them, each with the model families it counts (none:
+    /// the account's, or its one model's). Antigravity's come from its group limits.
+    pub fn scoped_windows(&self) -> Vec<(Window, Vec<String>)> {
+        if self.windows.is_empty() {
+            return self.group_windows();
+        }
+        self.windows.iter().map(|w| (w.clone(), Vec::new())).collect()
+    }
+
     pub fn limit_remaining(&self, model: &str) -> Option<f64> {
         self.limit_pressure(model).map(|u| 100.0 - u.clamp(0.0, 100.0)).reduce(f64::min)
     }
@@ -629,6 +638,15 @@ impl Quota {
                     .filter_map(|l| l.resets_at),
             )
             .max()
+    }
+
+    /// Name only the exhausted window that actually determines this wait.
+    pub(crate) fn blocking_window(&self, model: &str, until: DateTime<Utc>) -> Option<&'static str> {
+        self.live(model).filter(|w| w.used >= 100.0 && w.resets_at == Some(until)).find_map(|w| match w.name.as_str() {
+            "5h" => Some("five_hour"),
+            "week" | "week overage" => Some("seven_day"),
+            _ => None,
+        })
     }
 
     /// The used-up window that renews last, the one keeping `model` away: Anthropic's name
@@ -1116,12 +1134,20 @@ pub fn usage(st: &mut crate::accounts::AccountState, provider: Provider, value: 
 /// Meta streams report subscription use as a `response.subscription_usage`
 /// frame: a partial observation like Claude's headers, so it updates the
 /// windows without claiming a usage-endpoint refresh.
+#[cfg(test)]
 pub fn observe_meta_frame(acct: &Account, v: &Value) {
+    observe_meta_frame_for(acct, v, acct.attempt_epoch());
+}
+
+pub fn observe_meta_frame_for(acct: &Account, v: &Value, epoch: crate::accounts::AttemptEpoch) {
     if v["type"] != "response.subscription_usage" {
         return;
     }
     let reading = readings::meta(v);
     let mut st = acct.state.lock();
+    if st.quota_epoch != epoch.quota || st.quota_refreshing {
+        return;
+    }
     if reading.tier.is_some() {
         st.quota.meta_tier = reading.tier;
     }
@@ -1129,9 +1155,7 @@ pub fn observe_meta_frame(acct: &Account, v: &Value) {
     if windows.is_empty() {
         return;
     }
-    if !st.quota_refreshing {
-        st.set_quota(windows, None);
-    }
+    st.set_quota(windows, None);
 }
 
 /// Keeps quota and model lists fresh for signed-in Claude, ChatGPT and Meta accounts.
@@ -1592,6 +1616,18 @@ mod tests {
                 "a live stream frame satisfies Meta quota without idle re-minting"
             );
         }
+        // A mint completed after this request started. Do not let an old
+        // subscription frame replace the newer reading, including its tier.
+        let old = acct.attempt_epoch();
+        acct.state.lock().quota_epoch += 1;
+        observe_meta_frame_for(
+            acct,
+            &json!({"type": "response.subscription_usage", "subscription": {
+                "tier": "tier-1", "window": { "resets_at": 4102444800i64, "used_percent": 100, "window_duration_mins": 300 },
+            }}),
+            old,
+        );
+        assert_eq!(acct.state.lock().quota.meta_tier.as_deref(), Some("tier-9"));
         // Other frames and payload-less usage frames change nothing.
         observe_meta_frame(acct, &json!({"type": "response.created", "response": {"id": "r1"}}));
         observe_meta_frame(acct, &json!({"type": "response.subscription_usage", "subscription": {}}));

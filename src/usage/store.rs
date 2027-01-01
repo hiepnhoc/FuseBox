@@ -5,6 +5,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use chrono::{DateTime, LocalResult, NaiveDate, Utc};
 #[cfg(test)]
 pub(crate) use client_totals::build as build_client_totals;
+pub(crate) use client_totals::history_start as client_totals_history_start;
 pub(crate) use client_totals::start as client_totals_start;
 /// Sets up every connection to the usage database: its SQL functions, and query plans
 /// that don't change with the values bound to a statement. Since SQLite 3.51, without
@@ -30,20 +31,26 @@ use std::{
     },
 };
 use tokio::sync::{OnceCell, Semaphore, mpsc, oneshot};
+mod activity;
 mod client_totals;
 mod codec;
 mod compact;
 mod dashboard;
 mod history;
 mod read;
+mod requests;
+pub(crate) use requests::RequestQuery;
 mod rollback;
 mod rollup;
 mod snapshot;
 mod speed;
-pub use compact::{DatabaseStats, compact, downgrade};
+mod trim;
+pub(crate) use activity::Spent;
+pub use compact::{DatabaseStats, TrimBlocked, compact, downgrade};
 pub(crate) use history::floor as record_floor;
 pub(crate) use read::ReadError;
 pub use rollback::rollback_copy;
+pub use trim::RetentionPolicy;
 #[cfg(test)]
 mod reference;
 
@@ -78,6 +85,7 @@ struct Health {
     historical_dropped: u64,
     historical_rejected: u64,
     historical_errors: u64,
+    last_gap_session_started_at_ms: Option<i64>,
     prior_unclosed: u64,
     closed: AtomicBool,
     gate: RwLock<()>,
@@ -88,6 +96,7 @@ struct Health {
 #[derive(Clone)]
 pub struct Store {
     tx: mpsc::Sender<Command>,
+    requests: Arc<requests::Pending>,
     health: Arc<Health>,
     path: Arc<PathBuf>,
     read_slots: Arc<Semaphore>,
@@ -176,13 +185,7 @@ struct HealthCounters {
 struct HealthCheckpoint(Option<HealthCounters>);
 impl HealthCheckpoint {
     fn persist(&mut self, conn: &Connection, id: &str, health: &Health) -> Result<()> {
-        let counters = HealthCounters {
-            dropped: health.dropped.load(Ordering::Relaxed),
-            rejected: health.rejected.load(Ordering::Relaxed),
-            errors: health.errors.load(Ordering::Relaxed),
-            written: health.written.load(Ordering::Relaxed),
-            last_commit: health.last_commit.load(Ordering::Relaxed),
-        };
+        let counters = health.counters();
         if self.0 == Some(counters) {
             return Ok(());
         }
@@ -297,6 +300,15 @@ fn write_batch(
     }
 }
 impl Health {
+    fn counters(&self) -> HealthCounters {
+        HealthCounters {
+            dropped: self.dropped.load(Ordering::Relaxed),
+            rejected: self.rejected.load(Ordering::Relaxed),
+            errors: self.errors.load(Ordering::Relaxed),
+            written: self.written.load(Ordering::Relaxed),
+            last_commit: self.last_commit.load(Ordering::Relaxed),
+        }
+    }
     fn fail(&self, e: &anyhow::Error) {
         self.errors.fetch_add(1, Ordering::Relaxed);
         *self.error.lock().unwrap() = Some(e.to_string());
@@ -320,36 +332,65 @@ impl Store {
         totals_days: u32,
         overrides: Option<&Path>,
     ) -> Result<Self> {
-        Self::open_keeping_with(path, queue_capacity, retention_days, totals_days, overrides, None)
+        Self::open_configured(
+            path,
+            queue_capacity,
+            RetentionPolicy::age_only(retention_days, totals_days),
+            overrides,
+            None,
+        )
     }
-    /// `open_keeping`, plus the prices a sync saved (see `sync.rs`) on top of the catalogue.
-    pub fn open_keeping_with(
+    /// Opens a server usage store with full retention and size-cap policy, and the
+    /// prices a sync saved (see `sync.rs`) on top of the catalogue.
+    pub fn open_configured(
         path: &Path,
         queue_capacity: usize,
-        retention_days: u32,
-        totals_days: u32,
+        policy: RetentionPolicy,
         overrides: Option<&Path>,
         supplement: Option<&Path>,
     ) -> Result<Self> {
         if !(1..=65_536).contains(&queue_capacity) {
             bail!("usage queue capacity must be 1..65536");
         }
-        if !(1..=36_600).contains(&retention_days) {
+        if !(1..=36_600).contains(&policy.retention_days) {
             bail!("usage retention days must be 1..36600");
+        }
+        if !(1..=36_600).contains(&policy.min_retention_days) {
+            bail!("usage min retention days must be 1..36600");
         }
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
-        if totals_days > 36_600 {
+        if policy.totals_retention_days > 36_600 {
             bail!("usage totals retention days must be 0..36600");
         }
         let catalogue = Catalogue::load_with_supplement(overrides, supplement)?;
-        Self::start(path, queue_capacity, (retention_days, totals_days), catalogue, None)
+        Self::start_with(path, queue_capacity, policy, catalogue, None, true, trim::DEFAULT_SIZE_GRACE)
+    }
+    #[cfg(test)]
+    pub(crate) fn open_with_trim_grace(
+        path: &Path,
+        queue_capacity: usize,
+        policy: RetentionPolicy,
+        size_grace: std::time::Duration,
+    ) -> Result<Self> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        Self::start_with(path, queue_capacity, policy, Catalogue::load(None)?, None, true, size_grace)
     }
     /// Standalone outboxes install their allocation bound before migrations or
     /// writer-session startup can allocate pages. They never switch through WAL.
     pub(crate) fn open_collector(path: &Path, byte_limit: u64) -> Result<Self> {
-        Self::start(path, 128, (3650, 0), Catalogue::load(None)?, Some(byte_limit))
+        Self::start_with(
+            path,
+            128,
+            RetentionPolicy::age_only(3650, 0),
+            Catalogue::load(None)?,
+            Some(byte_limit),
+            false,
+            trim::DEFAULT_SIZE_GRACE,
+        )
     }
     /// Admin/import access preserves the configured retention horizon and catalogue.
     pub fn open_existing(path: &Path, queue_capacity: usize) -> Result<Self> {
@@ -367,6 +408,11 @@ impl Store {
         let totals: Option<String> = conn
             .query_row("SELECT value FROM usage_meta WHERE key='totals_retention_days'", [], |r| r.get(0))
             .optional()?;
+        let max_mb: Option<String> =
+            conn.query_row("SELECT value FROM usage_meta WHERE key='max_database_mb'", [], |r| r.get(0)).optional()?;
+        let min_days: Option<String> = conn
+            .query_row("SELECT value FROM usage_meta WHERE key='min_retention_days'", [], |r| r.get(0))
+            .optional()?;
         let raw: String = conn.query_row("SELECT value FROM usage_meta WHERE key='catalogue'", [], |r| r.get(0))?;
         let saved: Catalogue = serde_json::from_str(&raw)?;
         let catalogue = if refresh_rates && !saved.local_override {
@@ -374,12 +420,25 @@ impl Store {
         } else {
             saved
         };
-        let retention = (
-            retention.parse().context("stored retention invalid")?,
-            totals.as_deref().unwrap_or("0").parse().context("stored totals retention invalid")?,
-        );
-        Self::start(path, queue_capacity, retention, catalogue, None)
+        let retention_days: u32 = retention.parse().context("stored retention invalid")?;
+        let totals_retention_days: u32 =
+            totals.as_deref().unwrap_or("0").parse().context("stored totals retention invalid")?;
+        let max_bytes = max_mb
+            .as_deref()
+            .unwrap_or("0")
+            .parse::<u64>()
+            .context("stored max database mb invalid")?
+            .saturating_mul(1_000_000);
+        let min_retention_days: u32 = min_days
+            .as_deref()
+            .map(|s| s.parse().context("stored min retention invalid"))
+            .transpose()?
+            .unwrap_or_else(|| retention_days.clamp(1, 14));
+        let policy = RetentionPolicy { retention_days, totals_retention_days, max_bytes, min_retention_days };
+        // CLI handles preserve saved settings in `usage_meta` without running background size-trimming.
+        Self::start_with(path, queue_capacity, policy, catalogue, None, false, trim::DEFAULT_SIZE_GRACE)
     }
+    #[cfg(test)]
     fn start(
         path: &Path,
         queue_capacity: usize,
@@ -387,7 +446,32 @@ impl Store {
         catalogue: Catalogue,
         byte_limit: Option<u64>,
     ) -> Result<Self> {
-        if !(1..=65_536).contains(&queue_capacity) || !(1..=36_600).contains(&retention_days) || totals_days > 36_600 {
+        Self::start_with(
+            path,
+            queue_capacity,
+            RetentionPolicy::age_only(retention_days, totals_days),
+            catalogue,
+            byte_limit,
+            false,
+            trim::DEFAULT_SIZE_GRACE,
+        )
+    }
+    fn start_with(
+        path: &Path,
+        queue_capacity: usize,
+        policy: RetentionPolicy,
+        catalogue: Catalogue,
+        byte_limit: Option<u64>,
+        size_trim_enabled: bool,
+        size_grace: std::time::Duration,
+    ) -> Result<Self> {
+        let retention_days = policy.retention_days;
+        let totals_days = policy.totals_retention_days;
+        if !(1..=65_536).contains(&queue_capacity)
+            || !(1..=36_600).contains(&retention_days)
+            || !(1..=36_600).contains(&policy.min_retention_days)
+            || totals_days > 36_600
+        {
             bail!("invalid stored usage settings");
         }
         if path.as_os_str().is_empty() || path == Path::new(":memory:") {
@@ -430,14 +514,17 @@ impl Store {
             )?;
             // Outboxes forward records and keep no totals of their own.
             history::ensure(&conn)?;
+            requests::ensure(&conn)?;
         }
         {
-            // One durable commit for the three settings.
+            // One durable commit for the persisted settings.
             let tx = conn.transaction()?;
             for (key, value) in [
                 ("catalogue", serde_json::to_string(&catalogue)?),
                 ("retention_days", retention_days.to_string()),
                 ("totals_retention_days", totals_days.to_string()),
+                ("max_database_mb", policy.max_mb().to_string()),
+                ("min_retention_days", policy.min_retention_days.to_string()),
             ] {
                 tx.execute(
                     "INSERT INTO usage_meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -447,8 +534,15 @@ impl Store {
             tx.commit()?;
         }
         let cutoff = (Utc::now().timestamp_millis() - i64::from(retention_days) * 86_400_000).max(0);
-        purge_conn(&mut conn, cutoff, true)?;
+        // At most one bounded age-retention step synchronously at startup so lowering
+        // `retention-days` never blocks server startup; the background trimmer finishes any rest.
+        let pending_age = trim::startup_age_step(&mut conn, cutoff)?;
         history::trim(&mut conn, totals_days)?;
+        // Older binaries retain these additive tables but may advance the
+        // purge watermark without knowing that requests need deleting too.
+        if byte_limit.is_none() {
+            requests::expire(&conn, retention_days)?;
+        }
         let session_id = hex::encode(Sha256::digest(
             format!(
                 "{}:{}:{}",
@@ -468,22 +562,33 @@ impl Store {
             client_totals::ensure(&mut conn)?;
         }
         let (tx, mut rx) = mpsc::channel(queue_capacity);
-        let (historical_dropped,historical_rejected,historical_errors,prior_unclosed):(u64,u64,u64,u64)=conn.query_row("SELECT COALESCE(SUM(dropped),0),COALESCE(SUM(rejected),0),COALESCE(SUM(writer_errors),0),COALESCE(SUM(clean=0),0) FROM usage_writer_sessions",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+        // Snapshot earlier sessions before registering this writer. Session times
+        // tell us when recording started, not the exact time a write failed.
+        let health = Arc::new(conn.query_row(
+            "SELECT COALESCE(SUM(dropped),0), COALESCE(SUM(rejected),0), COALESCE(SUM(writer_errors),0),
+                    COALESCE(SUM(clean=0),0),
+                    MAX(started_at_ms) FILTER (WHERE dropped>0 OR rejected>0 OR writer_errors>0)
+             FROM usage_writer_sessions",
+            [],
+            |row| {
+                Ok(Health {
+                    historical_dropped: row.get(0)?,
+                    historical_rejected: row.get(1)?,
+                    historical_errors: row.get(2)?,
+                    prior_unclosed: row.get(3)?,
+                    last_gap_session_started_at_ms: row.get(4)?,
+                    ..Default::default()
+                })
+            },
+        )?);
         conn.execute(
             "INSERT INTO usage_writer_sessions(id,started_at_ms) VALUES(?1,?2)",
             params![session_id, Utc::now().timestamp_millis()],
         )?;
         let mut compactor = compact::Compactor::new(path, byte_limit.is_some());
+        let mut trimmer =
+            trim::Trimmer::new(path, byte_limit.is_none(), size_trim_enabled, policy, size_grace, pending_age);
         let mut speed_backfill = speed::Backfill::new(byte_limit.is_some());
-        let health = Arc::new(Health {
-            historical_dropped,
-            historical_rejected,
-            historical_errors,
-            prior_unclosed,
-            // Measured by the writer as it starts, so opening never waits on it.
-            database: Mutex::new(None),
-            ..Default::default()
-        });
         let snapshot = byte_limit.is_none().then(|| Arc::new(snapshot::State::new(path)));
         if snapshot.is_some() {
             snapshot::install_hook(&mut conn)?;
@@ -496,12 +601,21 @@ impl Store {
             .build()
             .context("initialize usage worker timer")?;
         let worker_session = session_id.clone();
+        let requests = Arc::new(requests::Pending::default());
+        let mut diagnostics = requests::Writer {
+            pending: requests.clone(),
+            retention_days,
+            last_write: std::time::Instant::now(),
+            last_trim: std::time::Instant::now(),
+        };
         std::thread::Builder::new()
             .name("fusebox-usage-db".into())
             .spawn(move || {
-                let mut last_retention = Utc::now().timestamp_millis();
-                let refresh_stats = |conn: &Connection, compressing: bool| {
-                    if let Ok(stats) = compact::stats(conn, &stats_path, compressing, retention_days) {
+                let refresh_stats = |conn: &Connection,
+                                     compressing: bool,
+                                     trimming: bool,
+                                     trim_blocked: Option<TrimBlocked>| {
+                    if let Ok(stats) = compact::stats(conn, &stats_path, compressing, policy, trimming, trim_blocked) {
                         *worker_health.database.lock().unwrap() = Some(stats);
                     }
                 };
@@ -512,49 +626,55 @@ impl Store {
                     state.explain(&conn, None);
                 }
                 // Size and growth walk the whole database; the store is open before they're known.
-                refresh_stats(&conn, true);
+                refresh_stats(&conn, true, trimmer.trimming(), trimmer.blocked());
                 let stop = loop {
-                    // Wake sooner while the compactor has work, so it keeps its pace.
-                    let wait = if compactor.busy() || speed_backfill.busy() {
-                        compact::STEP_INTERVAL
-                    } else {
-                        std::time::Duration::from_secs(1)
-                    };
+                    // Wake sooner while background upkeep has paced work.
+                    let mut wait = std::time::Duration::from_secs(1);
+                    if compactor.busy() || speed_backfill.busy() {
+                        wait = wait.min(compact::STEP_INTERVAL);
+                    }
+                    if trimmer.busy() || size_trim_enabled {
+                        wait = wait.min(trimmer.next_wait());
+                    }
                     let received = runtime.block_on(async { tokio::time::timeout(wait, rx.recv()).await });
                     let command = match received {
                         Ok(Some(command)) => Some(command),
                         Ok(None) => {
+                            diagnostics.tick(&mut conn, state, true);
                             let _ = health_checkpoint.persist(&conn, &worker_session, &worker_health);
                             break None;
                         }
                         Err(_) => None,
                     };
-                    let now = Utc::now().timestamp_millis();
                     let changes = conn.total_changes();
-                    // Upkeep that changes past rows: retention and the speed backfill.
+                    // Upkeep that changes past rows: retention/size trimming and speed backfill.
                     let mut past_changes = 0;
-                    if now - last_retention >= 3_600_000 {
-                        if let Err(e) =
-                            purge_conn(&mut conn, (now - i64::from(retention_days) * 86_400_000).max(0), true)
-                                .and_then(|_| history::trim(&mut conn, totals_days))
-                        {
-                            worker_health.fail(&e);
-                        } else if let Err(e) = compact::release_free_pages(&conn) {
-                            tracing::warn!("usage database: could not release free pages: {e:#}");
-                        }
-                        refresh_stats(&conn, compactor.busy());
-                        last_retention = now;
-                        past_changes += conn.total_changes() - changes;
-                    }
-                    // Compaction never marks accounting unhealthy: a failure only
-                    // postpones it, and every row stays readable either way.
+                    let mut vacuumed = false;
+                    // Compaction runs first so an uncompressed database never trims rows
+                    // that compression alone would have made room for.
                     let was_busy = compactor.busy();
                     if let Err(e) = compactor.tick(&mut conn) {
                         tracing::warn!("usage database compaction paused for an hour: {e:#}");
                         compactor.pause();
                     }
                     if was_busy && !compactor.busy() {
-                        refresh_stats(&conn, false);
+                        refresh_stats(&conn, false, trimmer.trimming(), trimmer.blocked());
+                    }
+                    let before_trim = conn.total_changes();
+                    let trim_outcome = trimmer.tick(&mut conn, compactor.busy());
+                    if trim_outcome.changed_rows {
+                        past_changes += conn.total_changes() - before_trim;
+                    }
+                    vacuumed |= trim_outcome.vacuumed;
+                    if trim_outcome.retry_compactor_reclaim {
+                        if let Err(e) = compactor.reclaim(&mut conn) {
+                            tracing::warn!("usage database: could not reclaim after trimming: {e:#}");
+                        }
+                        trimmer.recheck_vacuum(&conn);
+                        vacuumed = true;
+                    }
+                    if trim_outcome.refresh_stats || trim_outcome.retry_compactor_reclaim {
+                        refresh_stats(&conn, compactor.busy(), trimmer.trimming(), trimmer.blocked());
                     }
                     let before_backfill = conn.total_changes();
                     if let Err(e) = speed_backfill.tick(&mut conn) {
@@ -567,14 +687,15 @@ impl Store {
                             worker_health.fail(&e);
                         }
                     }
-                    // Account for the upkeep's commits, and on an idle tick for commits by
-                    // any other connection; compaction and health only rewrite documents and
-                    // bookkeeping.
+                    // Account for the upkeep's commits, vacuum page moves (which bump data_version
+                    // without changing total_changes), and on an idle tick commits by any other
+                    // connection; compaction and health only rewrite documents and bookkeeping.
                     if let Some(state) = state
-                        && (command.is_none() || conn.total_changes() != changes)
+                        && (command.is_none() || conn.total_changes() != changes || vacuumed)
                     {
                         state.explain(&conn, (past_changes > 0).then_some(i64::MIN));
                     }
+                    diagnostics.tick(&mut conn, state, !matches!(command, Some(Command::Observe(_))));
                     let Some(command) = command else {
                         continue;
                     };
@@ -601,6 +722,9 @@ impl Store {
                                     worker_health.fail(&e);
                                 }
                             });
+                            if pending.is_some() {
+                                diagnostics.tick(&mut conn, state, true);
+                            }
                             match pending {
                                 Some(Command::Call(f)) => f(&mut conn),
                                 Some(Command::Stop(reply)) => break Some(reply),
@@ -624,6 +748,7 @@ impl Store {
             .context("start usage database worker")?;
         Ok(Self {
             tx,
+            requests,
             health,
             path: Arc::new(path.to_path_buf()),
             read_slots: Arc::new(Semaphore::new(read::Pool::SIZE)),
@@ -817,7 +942,40 @@ impl Store {
     }
     pub fn health(&self) -> Value {
         let error = self.health.error.lock().unwrap().clone();
-        json!({"state":if self.tx.is_closed() || self.health.closed.load(Ordering::Acquire){"stopped"}else if error.is_some() || self.health.dropped.load(Ordering::Relaxed)>0 || self.health.rejected.load(Ordering::Relaxed)>0 || self.health.historical_dropped>0 || self.health.historical_rejected>0 || self.health.historical_errors>0 || self.health.prior_unclosed>0{"degraded"}else{"healthy"},"message":error,"session_id":self.session_id.as_str(),"historical_gap":{"dropped":self.health.historical_dropped,"rejected":self.health.historical_rejected,"writer_errors":self.health.historical_errors},"prior_unclosed_sessions":self.health.prior_unclosed,"recovery_warning":if self.health.prior_unclosed>0{Some("Previous unclosed writer sessions may represent concurrent writers or an unclean shutdown; queued observations may be missing.")}else{None},"counter_scope":"dropped/rejected/writer_errors describe this writer; historical_gap describes earlier sessions; counters persist best effort between commands and on a one-second idle timer; busy transactions or disk failure can delay persistence", "queue_depth":self.tx.max_capacity()-self.tx.capacity(),"queue_capacity":self.tx.max_capacity(),"dropped":self.health.dropped.load(Ordering::Relaxed),"rejected":self.health.rejected.load(Ordering::Relaxed),"accepted":self.health.accepted.load(Ordering::Relaxed),"written":self.health.written.load(Ordering::Relaxed),"writer_errors":self.health.errors.load(Ordering::Relaxed),"last_commit_at_ms":self.health.last_commit.load(Ordering::Relaxed),"durability":"enqueued observations become durable at committed transaction; queued plus current batch are crash-loss bound"})
+        let counters = self.health.counters();
+        // Closed sessions describe past coverage. An unclosed one may still
+        // have a concurrent writer, so keep its recovery warning active.
+        let recovery = self.health.prior_unclosed > 0;
+        let state = if self.tx.is_closed() || self.health.closed.load(Ordering::Acquire) {
+            "stopped"
+        } else if error.is_some() || counters.dropped > 0 || counters.rejected > 0 || counters.errors > 0 || recovery {
+            "degraded"
+        } else {
+            "healthy"
+        };
+        json!({
+            "state": state,
+            "message": error,
+            "session_id": self.session_id.as_str(),
+            "historical_gap": {
+                "dropped": self.health.historical_dropped,
+                "rejected": self.health.historical_rejected,
+                "writer_errors": self.health.historical_errors,
+            },
+            "last_gap_session_started_at_ms": self.health.last_gap_session_started_at_ms,
+            "prior_unclosed_sessions": self.health.prior_unclosed,
+            "recovery_warning": recovery.then_some("Previous unclosed writer sessions may represent concurrent writers or an unclean shutdown; queued observations may be missing."),
+            "counter_scope": "dropped/rejected/writer_errors describe this writer; historical_gap describes earlier sessions; counters persist best effort between commands and on a one-second idle timer; busy transactions or disk failure can delay persistence",
+            "queue_depth": self.tx.max_capacity() - self.tx.capacity(),
+            "queue_capacity": self.tx.max_capacity(),
+            "dropped": counters.dropped,
+            "rejected": counters.rejected,
+            "accepted": self.health.accepted.load(Ordering::Relaxed),
+            "written": counters.written,
+            "writer_errors": counters.errors,
+            "last_commit_at_ms": counters.last_commit,
+            "durability": "enqueued observations become durable at committed transaction; queued plus current batch are crash-loss bound",
+        })
     }
     async fn read<F, R>(&self, f: F) -> Result<R>
     where
@@ -845,6 +1003,19 @@ impl Store {
             )
         })
         .await
+    }
+    /// What was spent in [start, end) (ms, on 15-minute boundaries), counted as the
+    /// dashboard counts it, handed to `f` on the reader's thread.
+    pub(crate) async fn spent<F, R>(&self, start: i64, end: i64, f: F) -> Result<R>
+    where
+        F: FnOnce(Spent) -> Result<R> + Send + 'static,
+        R: Send + 'static,
+    {
+        self.read(move |conn| f(activity::spent(conn, start, end)?)).await
+    }
+    /// Optional cost comparisons read the saved rate cards only on demand.
+    pub async fn cost_details(&self, q: Query) -> Result<Value> {
+        self.read(move |conn| dashboard::cost_details(conn, &q)).await
     }
     /// Output speed per model and tier for the Usage page, read beside the dashboard.
     pub async fn speed(&self, q: Query) -> Result<Value> {
@@ -1206,7 +1377,7 @@ pub fn reprice_all(conn: &mut Connection) -> Result<u64> {
 }
 
 /// Raise when `reprice_mode`'s choice of records or `Catalogue::price` changes.
-const REPRICE_RULES: &str = "1";
+const REPRICE_RULES: &str = "2";
 
 /// `reprice` at startup, without rereading records it already checked. A record
 /// checked once only changes its answer when the catalogue, the repair rules or the
@@ -1497,14 +1668,31 @@ pub fn suppress_origin_event(
     tx.commit()?;
     Ok(json!({"suppressed_groups":keys.len()}))
 }
+pub(super) struct PurgeResult {
+    pub deleted: usize,
+    pub purge_before_ms: i64,
+}
+
 /// Deletes the records before `before_ms`. Retention keeps their totals
 /// (`keep_totals`); an explicit purge deletes the kept totals before then too.
 fn purge_conn(conn: &mut Connection, before_ms: i64, keep_totals: bool) -> Result<Value> {
+    let tx = conn.savepoint()?;
+    let result = purge_tx(&tx, before_ms, keep_totals)?;
+    tx.commit()?;
+    Ok(json!({"deleted": result.deleted, "purge_before_ms": result.purge_before_ms}))
+}
+
+#[cfg(test)]
+pub(crate) fn retain_before(conn: &mut Connection, before_ms: i64) -> Result<Value> {
+    purge_conn(conn, before_ms, true)
+}
+
+pub(super) fn purge_tx(tx: &Connection, before_ms: i64, keep_totals: bool) -> Result<PurgeResult> {
     if before_ms < 0 || before_ms > Utc::now().timestamp_millis() + 86_400_000 {
         bail!("purge timestamp out of bounds");
     }
-    let tx = conn.savepoint()?;
-    let keeping = if keep_totals { history::stage(&tx, before_ms)? } else { history::forget(&tx, before_ms)? };
+    requests::purge(tx, before_ms)?;
+    let keeping = if keep_totals { history::stage(tx, before_ms)? } else { history::forget(tx, before_ms)? };
     let mut affected = Vec::new();
     {
         let mut statement = tx.prepare("SELECT canonical_key FROM usage_entries WHERE event_at_ms<?1")?;
@@ -1522,12 +1710,14 @@ fn purge_conn(conn: &mut Connection, before_ms: i64, keep_totals: bool) -> Resul
         )?;
     }
     let deleted = tx.execute("DELETE FROM usage_observations WHERE event_at_ms<?1", [before_ms])?;
-    tx.execute("DELETE FROM usage_suppressed WHERE NOT EXISTS(SELECT 1 FROM usage_observations o WHERE o.source=usage_suppressed.source AND o.source_event_id=usage_suppressed.source_event_id)",[])?;
+    if tx.query_row("SELECT EXISTS(SELECT 1 FROM usage_suppressed)", [], |r| r.get::<_, bool>(0))? {
+        tx.execute("DELETE FROM usage_suppressed WHERE NOT EXISTS(SELECT 1 FROM usage_observations o WHERE o.source=usage_suppressed.source AND o.source_event_id=usage_suppressed.source_event_id)",[])?;
+    }
     for key in affected {
-        rebuild_entries(&tx, &key)?;
+        rebuild_entries(tx, &key)?;
     }
     if keeping {
-        history::seal(&tx, before_ms)?;
+        history::seal(tx, before_ms)?;
     }
     tx.execute(
         "UPDATE usage_meta SET value=CAST(MAX(CAST(value AS INTEGER),?1) AS TEXT) WHERE key='purge_before_ms'",
@@ -1535,8 +1725,7 @@ fn purge_conn(conn: &mut Connection, before_ms: i64, keep_totals: bool) -> Resul
     )?;
     let watermark: i64 =
         tx.query_row("SELECT CAST(value AS INTEGER) FROM usage_meta WHERE key='purge_before_ms'", [], |r| r.get(0))?;
-    tx.commit()?;
-    Ok(json!({"deleted":deleted,"purge_before_ms":watermark}))
+    Ok(PurgeResult { deleted, purge_before_ms: watermark })
 }
 
 struct Range {

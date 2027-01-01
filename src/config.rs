@@ -11,6 +11,8 @@ pub struct Config {
     /// Interface to bind. Use 0.0.0.0 to expose on the network (set api-keys first).
     pub host: String,
     pub port: u16,
+    /// Seconds to drain in-flight requests on shutdown, including the final recording second.
+    pub shutdown_timeout: u64,
     /// Directory holding OAuth credential files. Compatible with CLIProxyAPI.
     pub auth_dir: String,
     /// Keys clients must send (Authorization: Bearer, x-api-key or x-goog-api-key).
@@ -463,6 +465,10 @@ pub struct Notifications {
     pub renewals: bool,
     /// The same reminder a day before; with both on, each date is reminded twice.
     pub renewals_day_before: bool,
+    /// A 5-hour or weekly limit that will likely run out before it resets, by the forecast.
+    /// Written only when on: releases from before it refuse a file that has it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub runs_out_early: bool,
     /// Chat and webhook URLs that get the same notifications (Discord, Slack, Teams,
     /// Telegram, ntfy, or any URL that takes JSON).
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -480,6 +486,7 @@ impl Default for Notifications {
             banked_resets: true,
             renewals: true,
             renewals_day_before: false,
+            runs_out_early: false,
             webhooks: vec![],
         }
     }
@@ -591,6 +598,7 @@ impl Default for Config {
         Self {
             host: default_host(),
             port: 8317,
+            shutdown_timeout: 10,
             auth_dir: DEFAULT_AUTH_DIR.into(),
             api_keys: vec![],
             named_clients: vec![],
@@ -668,6 +676,7 @@ const TEMPLATE: &str = r#"# Fusebox configuration. Changes are picked up automat
 
 host: "127.0.0.1"          # use 0.0.0.0 to expose on your network (add named-clients first!)
 port: 8317
+shutdown-timeout: 10       # seconds to finish requests at shutdown, 0 to end them immediately
 auth-dir: "~/.fusebox"      # OAuth credentials (CLIProxyAPI's files work too)
 
 # Shared keys from before named clients: any tool may send them. With neither these nor
@@ -741,8 +750,10 @@ debug: false
 # Persistent proxy usage; imports/collectors are opt-in. Storage changes need a restart.
 usage:
   enabled: true
-  retention-days: 90          # each request's record; budgets need 32 or more
+  retention-days: 90          # maximum age of each request's record
+  min-retention-days: 14      # floor when trimming to max-database-mb (costs and tokens stay as totals)
   totals-retention-days: 0    # 15-minute cost and token totals after that; 0 keeps them for good
+  max-database-mb: 4096       # trim oldest records into totals above this size (MB); 0 disables
   queue-capacity: 1024
   # database: /path/to/usage.sqlite3  # default: beside config.yaml
   # pricing-overrides: /path/to/rates.json
@@ -757,6 +768,7 @@ usage:
 #   banked-resets: true        # a new reset, one used automatically, needing review, or expired unused
 #   renewals: true             # two days before a subscription charges again, or ends
 #   renewals-day-before: false # the same a day before
+#   runs-out-early: false      # a 5-hour or weekly limit will likely run out before it resets
 #   webhooks:                  # the same notifications in chat: Discord, Slack, Teams, Telegram, ntfy or any URL
 #     - https://discord.com/api/webhooks/...
 
@@ -773,7 +785,7 @@ usage:
 # background-model: gemini-3.8-flash  # Claude Code's quick Haiku calls (titles, summaries)
 
 # A key for each machine or tool, so the Usage page shows each by name and limits can
-# apply. The dashboard's Config, Clients adds them.
+# apply. The dashboard's Clients page adds them.
 named-clients: []
 #  - id: desktop
 #    label: Work desktop
@@ -994,6 +1006,7 @@ impl Config {
         let explicit = doc.get("auth-dir").is_some_and(|v| !v.is_null());
         let mut cfg: Config = serde_json::from_value(doc).context("invalid config")?;
         cfg.ignored = ignored;
+        anyhow::ensure!(cfg.shutdown_timeout <= 3600, "shutdown-timeout must be between 0 and 3600 seconds");
         cfg.prompt_cache.validate().map_err(anyhow::Error::msg)?;
         cfg.stream_limits.validate().map_err(anyhow::Error::msg)?;
         cfg.embeddings.validate().map_err(anyhow::Error::msg)?;
@@ -1056,9 +1069,15 @@ impl Config {
             || cfg.usage.queue_capacity > 65536
             || cfg.usage.retention_days == 0
             || cfg.usage.retention_days > 36500
+            || cfg.usage.min_retention_days == 0
+            || cfg.usage.min_retention_days > 36500
         {
             anyhow::bail!("invalid usage queue capacity or retention");
         }
+        anyhow::ensure!(
+            cfg.usage.max_database_mb == 0 || (64..=1_048_576).contains(&cfg.usage.max_database_mb),
+            "usage.max-database-mb must be 0 (no size cap) or from 64 to 1048576"
+        );
         anyhow::ensure!(
             cfg.usage.totals_retention_days == 0
                 || (cfg.usage.retention_days..=36500).contains(&cfg.usage.totals_retention_days),
@@ -1186,13 +1205,32 @@ mod tests {
 
     #[test]
     fn usage_totals_are_kept_for_good_unless_bounded_past_the_records() {
-        assert_eq!(Config::parse("port: 8317\n").unwrap().usage.totals_retention_days, 0);
+        let defaults = Config::parse("port: 8317\n").unwrap();
+        assert_eq!(defaults.usage.totals_retention_days, 0);
+        assert_eq!(defaults.usage.max_database_mb, 4096);
+        assert_eq!(defaults.usage.min_retention_days, 14);
         for (records, totals, ok) in
             [(45, 0, true), (45, 45, true), (45, 3650, true), (45, 30, false), (45, 36501, false)]
         {
             let parsed =
                 Config::parse(&format!("usage:\n  retention-days: {records}\n  totals-retention-days: {totals}\n"));
             assert_eq!(parsed.is_ok(), ok, "{records} days of records, {totals} of totals");
+        }
+        // Small existing retention-days (< default min-retention-days) still parses cleanly.
+        assert!(Config::parse("usage:\n  retention-days: 5\n").is_ok());
+        for (max_mb, ok) in [(0, true), (63, false), (64, true), (4096, true), (1_048_576, true), (1_048_577, false)] {
+            assert_eq!(
+                Config::parse(&format!("usage:\n  max-database-mb: {max_mb}\n")).is_ok(),
+                ok,
+                "max-database-mb: {max_mb}"
+            );
+        }
+        for (min_days, ok) in [(0, false), (1, true), (14, true), (36500, true), (36501, false)] {
+            assert_eq!(
+                Config::parse(&format!("usage:\n  min-retention-days: {min_days}\n")).is_ok(),
+                ok,
+                "min-retention-days: {min_days}"
+            );
         }
     }
 
@@ -1352,6 +1390,16 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_wait_accepts_both_config_layouts_and_bounds() {
+        assert_eq!(Config::parse("port: 8317").unwrap().shutdown_timeout, 10);
+        assert_eq!(Config::parse("server: { shutdown-timeout: 60 }").unwrap().shutdown_timeout, 60);
+        assert_eq!(Config::parse("shutdown-timeout: 0").unwrap().shutdown_timeout, 0);
+        for bad in ["-1", "3601", "1.5"] {
+            assert!(Config::parse(&format!("shutdown-timeout: {bad}")).is_err());
+        }
+    }
+
+    #[test]
     fn named_client_model_maps_parse_validate_and_round_trip() {
         let text = "named-clients:\n  - id: agent\n    label: Agent\n    key: fbx_agent\n    model-map:\n      claude-opus-*: claude-sonnet-5-5\n      gpt-6-astra: \"gpt-6-astra-mini(low)\"\n";
         let cfg = Config::parse(text).unwrap();
@@ -1398,6 +1446,13 @@ mod tests {
         assert!(
             Config::parse("notifications:\n  renewals-day-before: true\n").unwrap().notifications.renewals_day_before
         );
+        assert!(!defaults.notifications.runs_out_early && !saved.notifications.runs_out_early);
+        assert!(
+            !serde_json::to_string(&defaults.notifications).unwrap().contains("runs-out-early"),
+            "an older release can read the file"
+        );
+        assert!(Config::parse("notifications:\n  runs-out-early: true\n").unwrap().notifications.runs_out_early);
+        assert!(Config::parse("notifications:\n  runs-out-early: often\n").is_err());
         for (text, problem) in [
             ("trusted-proxies: [example.com]\n", "trusted-proxies"),
             ("trusted-proxies: [10.0.0.0/40]\n", "trusted-proxies"),

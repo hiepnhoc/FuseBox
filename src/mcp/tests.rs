@@ -164,6 +164,8 @@ fn logged(key: Option<&str>, status: u16, error: Option<&str>) -> RequestLog {
         attempts: 1,
         chunks: 0,
         error: error.map(String::from),
+        client_version: None,
+        unavailable: None,
     }
 }
 

@@ -164,6 +164,7 @@ pub fn normalize(doc: &mut Yaml) -> Vec<String> {
     lift(doc, &["access", "api-keys"], "api-keys", true);
     lift(doc, &["server", "host"], "host", true);
     lift(doc, &["server", "port"], "port", true);
+    lift(doc, &["server", "shutdown-timeout"], "shutdown-timeout", true);
     lift(doc, &["server", "tls"], "tls", true);
     lift(doc, &["management", "secret-key"], "management-key", true);
     lift(doc, &["management", "allow-remote"], "management-allow-remote", true);
@@ -173,6 +174,7 @@ pub fn normalize(doc: &mut Yaml) -> Vec<String> {
     lift(doc, &["routing", "force-model-prefix"], "force-model-prefix", true);
     lift(doc, &["routing", "session-affinity"], "session-affinity", true);
     lift(doc, &["routing", "session-affinity-subagents"], "session-affinity-subagents", true);
+    lift(doc, &["routing", "session-affinity-client-cache"], "session-affinity-client-cache", true);
     lift(doc, &["routing", "session-affinity-rebind-on"], "session-affinity-rebind-on", true);
     lift(doc, &["routing", "session-affinity-rebind-on-models"], "session-affinity-rebind-on-models", true);
     lift(doc, &["routing", "banked-reset-policy"], "banked-reset-policy", true);

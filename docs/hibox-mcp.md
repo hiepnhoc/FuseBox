@@ -17,12 +17,13 @@ mcp:
   account-details: [desktop, laptop]
 ```
 
-`account-details` lists the named clients (by id, as under **Config → Clients**) that may see
+`account-details` lists the named clients (by id, as on **Clients**) that may see
 accounts by name. Leave it out and every key sees pooled numbers only. `["*"]` gives every
 key that signs in the account tools.
 
-The setting is read without a restart. In the dashboard, **Config → Access** has a switch for
-`enabled`; `account-details` goes in **Config → YAML file**.
+The setting is read without a restart. In the dashboard, **Settings**, **Access** has the
+switch **Tools for agents (MCP)** for `enabled`; `account-details` goes in **Settings**,
+**Advanced**, **Settings file**.
 The management API takes it as a change to the settings, with the revision it last gave:
 
 ```sh

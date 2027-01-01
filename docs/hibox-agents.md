@@ -7,8 +7,8 @@ to each tool, and the Claude Code plugin that adds it in one line.
 
 The endpoint is off until `config.yaml` has `mcp: { enabled: true }`.
 
-The dashboard writes all of this with your address filled in: **Config → Clients → Set up**,
-pick the tool, then **Tools for the agent (MCP)** under the model settings.
+The dashboard writes all of this with your address filled in: on **Clients**, open a client,
+**Set it up**, pick the tool, then **Tools for the agent (MCP)** under the model settings.
 
 ## Claude Code: the plugin
 
@@ -29,7 +29,7 @@ It brings three things:
 | A command, `/hibox:status` | Six lines: can HiBox serve, pooled quota over half used, each limit of this key, the last error |
 
 The address is given with no path and no slash at the end. The key is a client key from
-**Config → Clients**, never the management key. Claude Code keeps it with its other secrets;
+**Clients** in the dashboard, never the management key. Claude Code keeps it with its other secrets;
 no file of the plugin holds it. The plugin talks to your HiBox and to nothing else.
 
 The plugin lives in `plugins/hibox`; `.claude-plugin/marketplace.json` at the top of the

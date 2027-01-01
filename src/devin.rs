@@ -37,8 +37,10 @@ const TOKEN_PREFIX: &str = "devin-session-token$";
 /// or `<stem>-<level>-lightning` for `-lightning` tiers).
 const LEVELS: &[(&str, &[&str])] = &[
     ("claude-fable-5-2", &["low", "medium", "high", "xhigh", "max"]),
+    ("claude-opus-5-6", &["low", "medium", "high", "xhigh", "max"]),
     ("claude-opus-5-5", &["low", "medium", "high", "xhigh", "max"]),
     ("claude-fable-5-1", &["low", "medium", "high", "xhigh", "max"]),
+    ("claude-sonnet-5-6", &["low", "medium", "high", "xhigh", "max"]),
     ("claude-sonnet-5-5", &["low", "medium", "high", "xhigh", "max"]),
     ("claude-haiku-5-5", &["low", "medium", "high", "xhigh", "max"]),
     ("claude-sonnet-5", &["low", "medium", "high", "xhigh", "max"]),
@@ -61,6 +63,7 @@ const LEVELS: &[(&str, &[&str])] = &[
     ("gpt-5-4", &["none", "low", "medium", "high", "xhigh"]),
     ("gpt-5-4-mini", &["low", "medium", "high", "xhigh"]),
     ("gpt-5-3-codex", &["low", "medium", "high", "xhigh"]),
+    ("gemini-helium", &["minimal", "low", "medium", "high", "xhigh"]),
     ("gemini-4-neon", &["low", "medium", "high", "xhigh"]),
     ("gemini-4-hydrogen", &["low", "medium", "high", "xhigh"]),
     ("gemini-4-carbon", &["low", "medium", "high"]),
@@ -78,6 +81,7 @@ const LEVELS: &[(&str, &[&str])] = &[
     ("glm-5-3-flash", &["low", "high", "max"]),
     ("deepseek-v4-pro", &["high", "max"]),
     ("deepseek-v4-flash", &["high", "max"]),
+    ("deepseek-v4-1-flash-1214", &["none", "low", "high", "max"]),
     ("deepseek-v4-1-flash-1017", &["none", "low", "high", "max"]),
     ("swe-2-1", &["low", "medium", "high", "xhigh", "max"]),
     ("swe-2-1-lightning", &["low", "medium", "high", "xhigh", "max"]),
@@ -1362,6 +1366,24 @@ mod tests {
     }
 
     #[test]
+    fn december_devin_models_use_supported_effort_uids() {
+        for model in ["claude-opus-5-6", "claude-sonnet-5-6", "gemini-helium", "deepseek-v4-1-flash-1214"] {
+            let default = if model.starts_with("claude") { "medium" } else { "high" };
+            assert_eq!(model_uid(model, None), format!("{model}-{default}"));
+            let levels = match model {
+                "gemini-helium" => &["minimal", "low", "medium", "high", "xhigh"][..],
+                "deepseek-v4-1-flash-1214" => &["none", "low", "high", "max"][..],
+                _ => &["low", "medium", "high", "xhigh", "max"][..],
+            };
+            for level in levels {
+                assert_eq!(model_uid(model, Some(level)), format!("{model}-{level}"));
+            }
+        }
+        assert_eq!(model_uid("gemini-helium", Some("max")), "gemini-helium-xhigh");
+        assert_eq!(model_uid("deepseek-v4-1-flash-1214", Some("medium")), "deepseek-v4-1-flash-1214-high");
+    }
+
+    #[test]
     fn model_uids_follow_devin_levels() {
         assert_eq!(model_uid("claude-opus-5-5", None), "claude-opus-5-5-medium");
         assert_eq!(model_uid("claude-opus-5-5", Some("max")), "claude-opus-5-5-max");
@@ -1620,6 +1642,15 @@ mod tests {
         for (part, expected) in agg.parts.iter().zip([a, b, "�"]) {
             assert!(matches!(part,Part::ToolCall{args,..} if args == expected));
         }
+        let mut renderer = crate::formats::renderer(crate::ir::Format::Responses, "m", &Request::default());
+        let mut frames = Vec::new();
+        for ev in events {
+            renderer.push(&ev, &mut frames);
+        }
+        renderer.finish(&mut frames);
+        let done: Value = serde_json::from_str(&frames.last().unwrap().data).unwrap();
+        assert_eq!(done["response"]["output"][0]["arguments"], a);
+        assert_eq!(done["response"]["output"][1]["arguments"], b);
         assert_eq!(agg.parts.len(), 3);
     }
 

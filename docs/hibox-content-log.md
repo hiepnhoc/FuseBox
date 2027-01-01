@@ -9,8 +9,8 @@ code, and whoever holds the management key can read what is kept.
 
 ## Switching it on
 
-Dashboard: **Config → Clients**, **More** on a client, **Record content**. The client's line
-then says **Content recorded**. **Stop recording content** switches it off. Neither needs a
+Dashboard: on **Clients**, open a client, then **More limits**, **Record content**. The client's
+line in the list then says **Content recorded**. The same switch turns it off. Neither needs a
 restart.
 
 Or in `config.yaml`:
@@ -31,7 +31,7 @@ One record for each request of a recorded client, written when the request ends:
 
 | Field | What |
 |---|---|
-| `at`, `id` | when, and the request's number on the Requests page |
+| `at`, `id` | when, and the request's number under Activity → Requests |
 | `client`, `provider`, `model`, `status` | who asked, who answered, and how it ended |
 | `latency_ms`, `input_tokens`, `output_tokens` | as in the request log |
 | `question` | the last text the user wrote |
@@ -67,7 +67,7 @@ memory.
 
 ## Reading it
 
-Dashboard: **Requests**, **Recorded content**. Newest first, one client or all, **Show older**
+Dashboard: **Activity → Requests**, **Recorded content**. Newest first, one client or all, **Show older**
 for the page before. **Delete recorded content** removes what the page is showing (all of it,
 or the chosen client's) after a yes.
 

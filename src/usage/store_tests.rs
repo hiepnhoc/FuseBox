@@ -604,7 +604,7 @@ async fn logical_requests_and_attempts_are_independent_of_replayed_charges() {
 #[tokio::test]
 async fn replay_lifecycle_counts_respect_raw_date_and_client_filters() {
     let p = path("lifecycle-range");
-    let store = Store::open(&p, 8, KEEP, None).unwrap();
+    let store = Store::open(&p, 8, 3650, None).unwrap();
     let mut a = event("proxy", "first-day");
     a.response_id = Some("shared-response".into());
     a.account_id = Some("same-account".into());
@@ -657,27 +657,40 @@ async fn durable_gaps_and_unclean_or_concurrent_sessions_survive_restart() {
     started_rx.await.unwrap();
     assert!(store.enqueue(event("proxy", "accepted")));
     assert!(!store.enqueue(event("proxy", "dropped")));
+    assert_eq!(store.health()["state"], "degraded");
     release_tx.send(()).unwrap();
     task.await.unwrap();
     store.flush().await.unwrap();
     let concurrent = Store::open_existing(&p, 8).unwrap();
     assert_eq!(concurrent.health()["historical_gap"]["dropped"], 1);
+    assert_eq!(concurrent.health()["state"], "degraded");
     assert!(concurrent.health()["recovery_warning"].as_str().unwrap().contains("concurrent"));
     concurrent.shutdown().await.unwrap();
     store.shutdown().await.unwrap();
     assert!(!store.enqueue(event("proxy", "after-shutdown")));
     store.shutdown().await.unwrap();
+    assert_eq!(store.health()["state"], "stopped");
     let reopened = Store::open_existing(&p, 8).unwrap();
-    assert_eq!(reopened.health()["historical_gap"]["dropped"], 1);
+    assert_eq!(reopened.health()["historical_gap"], json!({"dropped":1,"rejected":0,"writer_errors":0}));
+    assert!(reopened.health()["last_gap_session_started_at_ms"].is_i64());
     assert!(reopened.health()["recovery_warning"].is_null());
+    assert_eq!(reopened.health()["state"], "healthy");
+    assert_eq!(reopened.health()["dropped"], 0);
+    reopened.health.fail(&anyhow!("write failed"));
     assert_eq!(reopened.health()["state"], "degraded");
+    assert_eq!(reopened.health()["writer_errors"], 1);
     reopened.shutdown().await.unwrap();
+    let restored = Store::open_existing(&p, 8).unwrap();
+    assert_eq!(restored.health()["state"], "healthy");
+    assert_eq!(restored.health()["historical_gap"], json!({"dropped":1,"rejected":0,"writer_errors":1}));
+    restored.shutdown().await.unwrap();
     let clean = path("clean-shutdown");
     let store = Store::open(&clean, 8, KEEP, None).unwrap();
     assert!(store.enqueue(event("proxy", "a")));
     store.shutdown().await.unwrap();
     let reopened = Store::open_existing(&clean, 8).unwrap();
     assert!(reopened.health()["recovery_warning"].is_null());
+    assert!(reopened.health()["last_gap_session_started_at_ms"].is_null());
     assert_eq!(reopened.health()["state"], "healthy");
     reopened.shutdown().await.unwrap();
 }
@@ -1161,7 +1174,7 @@ async fn the_cache_share_leaves_out_providers_that_never_say() {
 #[tokio::test]
 async fn combined_set_counts_shared_response_once_and_proxy_wins() {
     let p = path("combined");
-    let store = Store::open(&p, 8, KEEP, None).unwrap();
+    let store = Store::open(&p, 8, 3650, None).unwrap();
     let mut p1 = anthropic("proxy", "p1", Some("r1"), "2026-10-01T10:00:00Z");
     p1.account_id = Some("acct".into());
     let mut c1 = anthropic("claude_code", "c1", Some("r1"), "2026-10-01T10:00:00Z");
@@ -1264,7 +1277,7 @@ async fn combined_trend_groups_by_provider_and_model_across_dst() {
 #[tokio::test]
 async fn combined_observations_report_matched_sources_and_origin_label() {
     let p = path("combined-records");
-    let store = Store::open(&p, 8, KEEP, None).unwrap();
+    let store = Store::open(&p, 8, 3650, None).unwrap();
     let enrolled = super::super::collector::enroll(&store, "Work laptop".into()).await.unwrap();
     let origin = format!("collector:{}", enrolled["collector"]["id"].as_str().unwrap());
     let mut p1 = anthropic("proxy", "p1", Some("r1"), "2026-10-01T10:00:00Z");
@@ -1398,6 +1411,40 @@ async fn t3_repair_and_explicit_refresh_preserve_evidence_unknowns_and_audit() {
     assert_eq!(store.dashboard(range.clone()).await.unwrap(), store.dashboard_scan(range).await.unwrap());
     assert_eq!(store.reference_summary(all()).await.unwrap()["proxy"]["unpriced"], 1);
     store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn startup_repairs_previously_unknown_antigravity_aliases_once() {
+    let path = path("alias-reprice");
+    let store = Store::open(&path, 8, 3650, None).unwrap();
+    store.call(|c| {
+        let mut alias = event("antigravity", "agy");
+        alias.provider = "antigravity".into();
+        alias.actual_model = Some("gemini-4-neon-b".into());
+        // Before the alias existed the catalogue had no usable price for it.
+        let raw: String = c.query_row("SELECT value FROM usage_meta WHERE key='catalogue'", [], |r| r.get(0))?;
+        let mut old: Catalogue = serde_json::from_str(&raw)?;
+        old.rates.retain(|rate| !rate.models.iter().any(|m| m == "gemini-4-neon"));
+        c.execute("UPDATE usage_meta SET value=?1 WHERE key='catalogue'", [serde_json::to_string(&old)?])?;
+        insert_batch(c, &[alias])?;
+        c.execute("UPDATE usage_meta SET value=?1 WHERE key='catalogue'", [&raw])?;
+        // Simulate a database already checked through this row by the old rules.
+        let old_rules = "1";
+        let old_id = hex::encode(Sha256::digest(format!("{raw}\0{old_rules}\0{}", env!("FUSEBOX_VERSION")).as_bytes()));
+        c.execute("UPDATE usage_meta SET value=?1 || ':' || (SELECT id FROM usage_writer_sessions ORDER BY rowid DESC LIMIT 1) || ':' || (SELECT MAX(id) FROM usage_observations) WHERE key='reprice_checked'", [old_id])?;
+        Ok(())
+    }).await.unwrap();
+    assert_eq!(store.reference_summary(all()).await.unwrap()["combined"]["totals"]["unpriced"], 1);
+    store.shutdown().await.unwrap();
+    drop(store);
+    for expected in [1, 0] {
+        let store = Store::open(&path, 8, 3650, None).unwrap();
+        assert_eq!(store.startup_repriced(), expected);
+        let totals = &store.reference_summary(all()).await.unwrap()["combined"]["totals"];
+        assert_eq!(totals["unpriced"], 0);
+        assert!(totals["estimated_cost_nanos"].as_i64().unwrap() > 0);
+        store.shutdown().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -1544,7 +1591,7 @@ async fn migrations_chain_to_the_current_schema_and_keep_existing_rows() {
     };
     for from in [3, 2, 1] {
         let p = path(&format!("migrate-v{from}"));
-        let store = Store::open(&p, 8, KEEP, None).unwrap();
+        let store = Store::open(&p, 8, 3650, None).unwrap();
         assert_eq!(store.call(move |c| Ok(indexed(c)?)).await.unwrap(), (VERSION, true, true));
         let mut proxy = anthropic("proxy", "p", Some("r"), "2026-10-01T10:00:00Z");
         proxy.account_id = Some("acct".into());
@@ -1564,7 +1611,7 @@ async fn migrations_chain_to_the_current_schema_and_keep_existing_rows() {
         c.pragma_update(None, "user_version", from).unwrap();
         assert_eq!(indexed(&c).unwrap(), (from, from == 3, from >= 2));
         drop(c);
-        let store = Store::open(&p, 8, KEEP, None).unwrap();
+        let store = Store::open(&p, 8, 3650, None).unwrap();
         assert_eq!(store.call(move |c| Ok(indexed(c)?)).await.unwrap(), (VERSION, true, true));
         let summary = store
             .reference_summary(query(json!({"start":"2026-10-01","end":"2026-10-02","timezone":"UTC"})))

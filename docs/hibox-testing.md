@@ -88,7 +88,7 @@ Two settings exist for these tests and are otherwise left unset: `FUSEBOX_DOWNLO
 - `install.ps1` is run only on Windows. On Linux and macOS only its syntax is checked.
 - `deploy/fly/Dockerfile`. Building it needs Docker and downloads a release.
 - Anything against Fly.io itself. After a real deploy, check by hand that the app answers,
-  that a request without a key gets 401, and that the Requests page shows your own address.
+  that a request without a key gets 401, and that Activity → Requests shows your own address.
 
 ## Adding a test
 

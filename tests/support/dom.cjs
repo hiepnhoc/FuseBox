@@ -321,6 +321,10 @@ class Element extends Target {
     if (!this.dispatchEvent(new TestEvent('click', { clientX: 1, clientY: 1 }))) return;
     const button = this.closest('button');
     if (button?.type === 'submit' && button.form) button.form.requestSubmit();
+    // A summary opens and closes its details, which says so with `toggle` (it doesn't bubble).
+    const summary = button ? null : this.closest('summary');
+    const details = summary?.parentNode;
+    if (details?.localName === 'details') { details.open = !details.open; details.dispatchEvent(new TestEvent('toggle', { bubbles: false })); }
   }
 }
 for (const name of ['disabled', 'hidden', 'open', 'required']) {
@@ -355,6 +359,8 @@ function parseHTML(document, html) {
     const close = /^<\/([a-zA-Z][\w:-]*)\s*>/.exec(html.slice(at, at + 80));
     if (close) {
       const tag = close[1].toLowerCase();
+      // An <option> needs no end tag (HTML): the next one, or the end of its list, ends it.
+      if (open.localName === 'option' && tag !== 'option') open = open.parentNode;
       if (open.localName === tag) open = open.parentNode;
       else {
         note(`</${tag}> closes <${open.localName}>`, at);
@@ -372,6 +378,7 @@ function parseHTML(document, html) {
       if (el.hasAttribute(name.toLowerCase())) note(`${name} is given twice`, at);
       else el.setAttribute(name.toLowerCase(), decode(double ?? single ?? bare ?? ''));
     }
+    if (el.localName === 'option' && open.localName === 'option') open = open.parentNode;
     open.append(el);
     at += start[0].length;
     if (start[3] || VOID.has(el.localName)) continue;

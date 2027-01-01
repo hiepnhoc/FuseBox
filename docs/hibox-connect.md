@@ -10,8 +10,8 @@ provider, check what happened. The details are in the pages it links to.
 
 ## A key for each machine
 
-**Config → Clients** in the dashboard: name a client (`desktop`, `laptop`), copy its key. Use
-one per machine, so Usage and Requests show which machine sent what, and a lost key is
+**Clients → Add a client** in the dashboard: name a client (`desktop`, `laptop`), copy its key.
+Use one per machine, so Activity shows which machine sent what, and a lost key is
 replaced without touching the others. Limits per key (models, requests a minute, tokens a
 day, dollars a month) are in [configuration](configuration.md).
 
@@ -19,7 +19,7 @@ The management key opens the dashboard and changes settings. It goes in no tool.
 
 ## Connect a tool
 
-The same page writes each of these with your key and model filled in. By hand:
+The client's panel (**Set it up**) writes each of these with your key and model filled in. By hand:
 
 | Tool | Settings |
 |---|---|
@@ -38,7 +38,7 @@ that to each tool, and to Claude Code as a plugin in one line.
 
 ## Add a provider
 
-Sign-ins: **Accounts → Connect account** in the dashboard, or `fusebox login <provider>` on
+Sign-ins: **Home → Connect an account** in the dashboard, or `fusebox login <provider>` on
 the machine itself. Add as many accounts of one provider as you have; they are pooled.
 
 | Provider | How it signs in | Models |
@@ -97,11 +97,12 @@ Each tool asks for the list its own way, and HiBox answers each:
 
 For the LiteLLM setup give the tool `<host>/v1` as base URL and a client key. HiBox takes the
 paths these tools build from it (`/v1/model/info`, `/model/info`, `/v1/v1/model/info`) and the
-`x-litellm-api-key` header Cline sends. Prices are the list prices the Usage page counts with; a
+`x-litellm-api-key` header Cline sends. Prices are the list prices Activity counts with; a
 model without a known price has none, and a model group has none. A key with a `models` list
 sees only the models it may use, on every one of these.
 
-**Add all** in the model picker (Add an API key, and a key's page under Accounts) takes every
+**Add all** in the model picker (**Add an API key**, and **Fetch models** in a key's panel under
+**Sign-in and details**) takes every
 model the server listed, or every one the filter shows; **Remove all** takes them out again.
 
 One name for several models, each taking over when the one before it is out:
@@ -125,9 +126,9 @@ Antigravity. Image models also answer in chat, with the picture as an image part
 
 | To see | Look at |
 |---|---|
-| Each request: model, account, tokens, time, error, every attempt | **Requests** in the dashboard |
-| Quota left per account and when it resets | **Accounts** |
-| Tokens and estimated cost by day, model, client | **Usage** |
+| Each request: model, account, tokens, time, error, every attempt | **Activity → Requests** in the dashboard |
+| Quota left per account and when it resets | **Home**; open an account for all its limits |
+| Tokens and estimated cost by day, model, client | **Activity → Cost and speed** |
 | One line for a status bar | `GET <host>/v1/fusebox/status?format=line` with a client key |
 | The same from inside an agent | the MCP tools `hibox_status`, `hibox_my_usage`, `hibox_accounts`, `hibox_problems` |
 
@@ -156,5 +157,5 @@ All of it, with the reasons, is in [routing](routing.md).
 ## When a sign-in runs out
 
 Tokens are renewed by themselves. When a provider refuses one for good, the account sits out
-and the dashboard (and a notification, if turned on) says to sign in again: **Accounts**, the
-account, **Sign in again**. Nothing else needs changing; its sessions and settings stay.
+and the dashboard (and a notification, if turned on) says to sign in again: on **Home**, open
+the account, **Fix a problem**, sign in again. Nothing else needs changing; its sessions and settings stay.

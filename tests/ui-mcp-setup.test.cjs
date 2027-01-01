@@ -1,26 +1,30 @@
-// A setup's MCP block: how each tool adds this proxy's own tools.
+// A setup's MCP block: how each tool adds this proxy's own tools. The block is HiBox's and
+// lives in ui/clients.js; setupHTML (ui/app.js) ends every setup with it.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
+const { dashboard } = require('./ui-load.cjs');
 
-const source = fs.readFileSync(path.join(__dirname, '../ui/app.js'), 'utf8');
-function piece(start) {
+const read = (name) => fs.readFileSync(path.join(__dirname, '../ui', name), 'utf8');
+const app = read('app.js');
+const clients = read('clients.js');
+function piece(source, start) {
   const at = source.indexOf(start);
   assert.ok(at >= 0, start);
   const end = start.startsWith('function') ? source.indexOf('\n}\n', at) + 2 : source.indexOf(';\n', at) + 1;
-  assert.ok(end > at, `app.js no longer ends ${start}`);
+  assert.ok(end > at, `the source no longer ends ${start}`);
   return source.slice(at, end);
 }
 const KEY = 'fbx_laptop_key';
 const ORIGIN = 'https://hibox.test';
-function load({ keyed = true, hidden = false, values = null, open = true, tool = 'claude' } = {}) {
-  const context = { S: { overview: { client_keys: [], named_clients: keyed ? 1 : 0 }, private: hidden, config: { values }, snippet: tool, mcpOpen: open },
-    location: { origin: ORIGIN }, ICON: { copy: '' }, btoa };
+function load({ keyed = true, hidden = false, values = null, open = true, tool = 'claude', far = null, saved = {} } = {}) {
+  const context = { S: { overview: { client_keys: [], named_clients: keyed ? 1 : 0 }, private: hidden, config: { values }, snippet: tool, mcpOpen: open, setupOrigin: far },
+    location: { origin: ORIGIN }, ICON: { copy: '' }, btoa, store: { get: (k) => saved[k] ?? null } };
   vm.createContext(context);
-  vm.runInContext([piece('const esc ='), piece('const HIDDEN ='), piece('const secret ='), piece('const MCP_PLUGIN_SOURCE ='), piece('const MCP_KEY_ENV ='),
-    piece('function mcpSnippet('), piece('function setupMcpHTML(')].join('\n'), context);
+  vm.runInContext([piece(app, 'const esc ='), piece(app, 'const HIDDEN ='), piece(app, 'const secret ='), piece(clients, 'const MCP_PLUGIN_SOURCE ='), piece(clients, 'const MCP_KEY_ENV ='),
+    piece(clients, 'function mcpSnippet('), piece(clients, 'function setupMcpHTML(')].join('\n'), context);
   const run = (code) => vm.runInContext(code, context);
   return { run, state: context.S, mcp: (kind, key = KEY) => run(`mcpSnippet(${JSON.stringify(kind)}, ${JSON.stringify(key)})`) };
 }
@@ -30,6 +34,16 @@ test('every tool with an MCP client gets the endpoint of this address', () => {
   const page = load();
   for (const kind of TOOLS) assert.ok(page.mcp(kind).text.includes(`${ORIGIN}/mcp`), kind);
   for (const kind of ['sdk', 'aider', 'continue']) assert.equal(page.mcp(kind), null, kind);
+});
+
+test('a setup for another computer gets the address that computer can reach', () => {
+  const page = load({ far: 'http://your-fusebox-computer:8317' });
+  for (const kind of TOOLS) {
+    const sn = page.mcp(kind);
+    assert.ok(sn.text.includes('http://your-fusebox-computer:8317/mcp'), kind);
+    assert.ok(!sn.text.includes(ORIGIN), kind);
+  }
+  assert.match(page.mcp('claude').text, /--config url=http:\/\/your-fusebox-computer:8317 /);
 });
 
 test('a tool that reads a variable is given its name and never the key', () => {
@@ -106,23 +120,51 @@ test('the block stays closed until asked for, and tools without MCP have none', 
   assert.equal(load({ tool: 'sdk' }).run('setupMcpHTML(null)'), '');
 });
 
-test('privacy hides the key on the page and leaves it in what is copied', () => {
+test('a browser that opened the block before finds it open again', () => {
+  const html = (saved) => load({ open: null, saved }).run(`setupMcpHTML(${JSON.stringify(KEY)})`);
+  assert.match(html({ 'setup-mcp': '1' }), /aria-expanded="true"/);
+  assert.match(html({ 'setup-mcp': '0' }), /aria-expanded="false"/);
+  assert.match(html({}), /aria-expanded="false"/);
+});
+
+test('privacy hides the key and the address on the page and leaves them in what is copied', () => {
   const html = load({ hidden: true, tool: 'zed' }).run(`setupMcpHTML(${JSON.stringify(KEY)})`);
   const [, shown] = html.match(/<pre class="code">([\s\S]*?)<\/pre>/);
   assert.ok(!shown.includes(KEY));
-  assert.ok(html.includes(`data-text="`) && html.includes(KEY));
+  assert.ok(!shown.includes('hibox.test'));
+  const [, copied] = html.match(/data-act="copy" data-text="([^"]*)"/);
+  assert.ok(copied.includes(KEY) && copied.includes(`${ORIGIN}/mcp`));
 });
 
-test('it says when the endpoint is off, once the settings are known', () => {
+test('it says when the endpoint is off, once the settings are known, and where to switch it on', () => {
   const html = (values) => load({ values }).run(`setupMcpHTML(${JSON.stringify(KEY)})`);
   assert.doesNotMatch(html(null), /MCP endpoint is off/);
-  assert.match(html({}), /MCP endpoint is off here\. Set mcp: \{ enabled: true \}/);
-  assert.match(html({}), /href="#\/config\/yaml"/);
+  assert.match(html({}), /<span>The MCP endpoint is off here\.<\/span> <a class="linkbtn" href="#\/settings\/mcp\.enabled">Switch it on in Settings<\/a>/);
+  assert.match(html({ mcp: { enabled: false } }), /MCP endpoint is off/);
   assert.doesNotMatch(html({ mcp: { enabled: true } }), /MCP endpoint is off/);
+  // Settings has a setting at that address.
+  const d = dashboard();
+  assert.ok(d.run('settingsIndex().map((s) => s.hash)').includes('#/settings/mcp.enabled'));
 });
 
 test('Cursor offers its link as a button and a file to download', () => {
   const html = load({ tool: 'cursor' }).run(`setupMcpHTML(${JSON.stringify(KEY)})`);
   assert.match(html, /<a class="btn sm" href="cursor:\/\/anysphere\.cursor-deeplink\/mcp\/install\?name=hibox&amp;config=[^"]+">Add to Cursor<\/a>/);
   assert.match(html, /data-act="download-setup" data-filename="mcp\.json"/);
+});
+
+test('every setup ends with the block, with the key of the client it is for', () => {
+  const d = dashboard();
+  d.set({ models: [{ id: 'claude-sonnet-5-6', provider: 'claude', capabilities: {} }], overview: { client_keys: [], named_clients: 1, totals: {}, series: [] }, snippet: 'claude', mcpOpen: true });
+  d.raw(`S.config.values = { mcp: { enabled: true }, 'named-clients': [{ id: 'laptop', label: 'Laptop', key: '${KEY}' }] }`);
+  const html = d.run(`setupHTML('${KEY}', '-side')`);
+  const at = html.indexOf('<div class="setup-mcp">');
+  assert.ok(at > html.indexOf('ANTHROPIC_BASE_URL'), 'after the lines for the tool itself');
+  assert.match(html.slice(at), /claude plugin install hibox [^\n]* --config key=fbx_laptop_key/);
+  // A tool without an MCP client gets its setup and nothing more.
+  d.set({ snippet: 'sdk' });
+  assert.doesNotMatch(d.run(`setupHTML('${KEY}', '-side')`), /setup-mcp/);
+  // With no model to set up, the proxy's own tools can still be added.
+  d.set({ snippet: 'claude', models: [] });
+  assert.match(d.run(`setupHTML('${KEY}', '-side')`), /No models available[\s\S]*<div class="setup-mcp">/);
 });
