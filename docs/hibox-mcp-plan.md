@@ -190,5 +190,5 @@ bearer_token_env_var = "FUSEBOX_KEY"
 
 - Tools that act (clear an error, pause an account), behind their own switch and a list of
   clients allowed to use them.
-- A setup snippet for MCP beside the others under Config, Clients in the dashboard.
+- A setup snippet for MCP beside the others in a client's **Set it up** on Clients in the dashboard.
 - `subscriptions/listen`, so a client hears when an account comes back.

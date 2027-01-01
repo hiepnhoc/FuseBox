@@ -174,7 +174,7 @@ limits is never held up.
 
 ### Reading the use
 
-- Dashboard, Config, Clients: each line with what is used; red when spent, with the reset time.
+- Dashboard, **Clients**: each line with what is used; red when spent, with the reset time.
 - `GET /api/clients/usage` (management key): `windows` has each client's lines with `unit`, `every`,
   `limit`, `used`, `percent`, `reached`, `warn`, `resets_at`, `boost`, `unpriced` and `default`;
   `running` has the requests in flight under a `max-parallel`.
@@ -193,7 +193,7 @@ curl -s -H "authorization: Bearer $HIBOX_KEY" "<host>/v1/hibox/usage?format=line
 Not changed yet: client keys are still stored as plain text in `config.yaml` and shown in the
 dashboard to whoever holds the management key.
 
-The dashboard edits them too: a client's **Limits** form under Config, Clients has the list of
+The dashboard edits them too: on **Clients**, open a client; **More limits** has the list of
 limits, the requests at once and the extra for now. What to write there is in
-[the HiBox dashboard](hibox-dashboard.md#what-to-write-in-the-limits-form). The defaults
+[the HiBox dashboard](hibox-dashboard.md#what-to-write-under-more-limits). The defaults
 (`client-limits`) are still set in `config.yaml`.
