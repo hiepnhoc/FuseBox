@@ -3843,6 +3843,9 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
             break;
         }
         let pin = retry_same.take();
+        // Whose request this is, for `session-affinity-client-cache`.
+        let client_id = crate::usage::capture::client_id(&call.headers).map(String::from);
+        let client = client_id.as_deref();
         // A retry on a temporary detour must stay on that account without
         // replacing the session's long-lived assignment to its original account.
         let retry = pin.as_deref().and_then(|id| app.pool.get(id)).and_then(|account| {
@@ -3894,7 +3897,16 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 tracker.latency_context.as_ref(),
                 parent.as_ref(),
                 codex_client,
+                client,
             )
+        } else if let Some(selected) = pin
+            .is_none()
+            .then(|| {
+                app.sessions.pick_client_cache(&app.pool, &cfg, client, &model, &excluded, only.as_ref(), codex_client)
+            })
+            .flatten()
+        {
+            Ok(selected)
         } else {
             match app.sessions.pick_unbound(
                 &app.pool,
@@ -3905,19 +3917,22 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
                 only.as_ref(),
                 codex_client,
             ) {
-                Pick::Ok(a, m) => Ok(crate::affinity::Selected {
-                    reason: if pin.as_deref() == Some(a.id.as_str()) {
-                        "retry_same"
-                    } else if !cfg.session_affinity {
-                        "affinity_disabled"
-                    } else {
-                        "missing_session"
-                    },
-                    account: a,
-                    model: m,
-                    strategy: cfg.routing,
-                    previous_account: None,
-                }),
+                Pick::Ok(a, m) => {
+                    app.sessions.sent_to(&app.pool, &cfg, client, &model, only.as_ref(), &a.id);
+                    Ok(crate::affinity::Selected {
+                        reason: if pin.as_deref() == Some(a.id.as_str()) {
+                            "retry_same"
+                        } else if !cfg.session_affinity {
+                            "affinity_disabled"
+                        } else {
+                            "missing_session"
+                        },
+                        account: a,
+                        model: m,
+                        strategy: cfg.routing,
+                        previous_account: None,
+                    })
+                }
                 Pick::Cooling(until) => Err((
                     429,
                     format!(

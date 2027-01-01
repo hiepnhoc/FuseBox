@@ -49,6 +49,7 @@ routing: least-used           # new sessions: most quota left; or smart-quota, r
 session-affinity: true        # keep each coding session on one account, for prompt caching
 session-affinity-idle-seconds: 86400 # forget assignments after a day without requests
 session-affinity-subagents: true # a subagent's first request joins its parent session's account
+# session-affinity-client-cache: true # HiBox: a client's new session joins the account it last used for that model (off by default)
 session-affinity-rebind-on: quota # when a session leaves its account: quota | any | never
 session-affinity-rebind-on-models: [] # models whose sessions never leave their account (wildcards work)
 max-concurrent-per-account: 0 # requests in flight per account; 0 = unlimited (`max_concurrent` in a sign-in file, `max-concurrent` on a key)

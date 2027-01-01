@@ -803,6 +803,8 @@
       "Needs attention": "Cần chú ý",
       "Needs restart": "Cần khởi động lại",
       "never": "chưa bao giờ",
+      "Client’s cache": "Cache của client",
+      "This client was last served by this account for the same model, so the request went there to find the prompt cache. A new session stays on it from now on.": "Client này vừa được tài khoản này phục vụ cho cùng model, nên request đi về đó để gặp lại prompt cache. Phiên mới sẽ ở lại tài khoản này từ giờ.",
       "New session": "Phiên mới",
       "New sessions": "Phiên mới",
       "new sessions drain the earliest weekly reset": "phiên mới dùng cạn trước quota tuần nào làm mới sớm nhất",

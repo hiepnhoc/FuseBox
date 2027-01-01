@@ -161,6 +161,7 @@ fn setting_path(doc: &Yaml, field: &str) -> (Vec<Value>, bool) {
         "force-model-prefix" => &["routing", "force-model-prefix"],
         "session-affinity" => &["routing", "session-affinity"],
         "session-affinity-subagents" => &["routing", "session-affinity-subagents"],
+        "session-affinity-client-cache" => &["routing", "session-affinity-client-cache"],
         "session-affinity-rebind-on" => &["routing", "session-affinity-rebind-on"],
         "session-affinity-rebind-on-models" => &["routing", "session-affinity-rebind-on-models"],
         "banked-reset-policy" => &["routing", "banked-reset-policy"],
@@ -573,6 +574,7 @@ fn validate(values: &Value, changes: &Map<String, Value>) -> Result<()> {
             | "banked-resets"
             | "session-affinity"
             | "session-affinity-subagents"
+            | "session-affinity-client-cache"
             | "force-model-prefix"
             | "debug"
             | "latency-routing" => {

@@ -642,6 +642,21 @@ struct Registry {
     /// or when the number of bindings changed without it (tests edit `bindings` directly).
     by_session: HashMap<String, Vec<String>>,
     indexed: Option<usize>,
+    /// Per client and model: the account it was last sent to, and when
+    /// (`session-affinity-client-cache`). Not saved: after a restart it fills again.
+    warm: HashMap<String, (String, i64)>,
+}
+
+/// How long an account is taken to still hold what a client sent it: the shortest of
+/// the providers' prompt cache lifetimes that matter here (30 minutes for current GPT).
+const CLIENT_CACHE_SECONDS: i64 = 30 * 60;
+/// An account past this use of its tightest window takes no more sessions for their cache.
+const CLIENT_CACHE_FULL_PERCENT: f64 = 80.0;
+/// Clients and models remembered at once.
+const MAX_WARM: usize = 4096;
+
+fn warm_key(client: &str, pool: &Pool, model: &str, only: Option<&Only>) -> String {
+    digest(&["client-cache", client, &route_scope(pool, model, only), &model.to_ascii_lowercase()])
 }
 
 /// Takes `key` out of `owner`'s entry in the owner index.
@@ -676,6 +691,63 @@ impl Registry {
 
     fn invalidate_index(&mut self) {
         self.indexed = None;
+    }
+
+    /// The account `client` was last sent to for `model`, when it can take one more
+    /// session now and has room left: the account most likely to hold the client's cache.
+    #[allow(clippy::too_many_arguments)]
+    fn cached_account(
+        &self,
+        pool: &Pool,
+        cfg: &Config,
+        client: Option<&str>,
+        model: &str,
+        only: Option<&Only>,
+        excluded: &[String],
+        codex_client: bool,
+    ) -> Option<(Arc<Account>, String)> {
+        let client = client.filter(|_| cfg.session_affinity_client_cache)?;
+        let (id, seen) = self.warm.get(&warm_key(client, pool, model, only))?;
+        if Utc::now().timestamp() - seen > CLIENT_CACHE_SECONDS || excluded.contains(id) {
+            return None;
+        }
+        let acct = pool.get(id)?;
+        let full = {
+            let state = acct.state.lock();
+            state.disabled || state.quota.pressure(model).is_some_and(|used| used >= CLIENT_CACHE_FULL_PERCENT)
+        };
+        if full
+            || acct.held_out_for(codex_client)
+            || acct.credit_paused()
+            || acct.cooling_until(model).is_some()
+            || acct.exhausted_until(model).is_some()
+            || acct.at_capacity(cfg)
+        {
+            return None;
+        }
+        let upstream = pool.resolve_account(&acct, model, only)?;
+        Some((acct, upstream))
+    }
+
+    /// Remembers where `client` was sent for `model`.
+    fn sent(
+        &mut self,
+        pool: &Pool,
+        cfg: &Config,
+        client: Option<&str>,
+        model: &str,
+        only: Option<&Only>,
+        account: &str,
+    ) {
+        let Some(client) = client.filter(|_| cfg.session_affinity_client_cache) else { return };
+        let now = Utc::now().timestamp();
+        if self.warm.len() >= MAX_WARM {
+            self.warm.retain(|_, (_, seen)| now - *seen <= CLIENT_CACHE_SECONDS);
+            if self.warm.len() >= MAX_WARM {
+                self.warm.clear();
+            }
+        }
+        self.warm.insert(warm_key(client, pool, model, only), (account.to_string(), now));
     }
 
     /// Adds or replaces a binding, keeping the owner index current.
@@ -979,7 +1051,7 @@ impl Sessions {
         exclude: &[String],
         only: Option<&Only>,
     ) -> Result<Selected, (u16, String)> {
-        self.pick_session_with_context(pool, cfg, model, session, inferred, exclude, only, None, None, true)
+        self.pick_session_with_context(pool, cfg, model, session, inferred, exclude, only, None, None, true, None)
     }
 
     /// `codex_client`: the caller is a native Codex client, which decides which of a Sign in
@@ -997,10 +1069,16 @@ impl Sessions {
         context: Option<&crate::latency::Context>,
         parent: Option<&ParentSession>,
         codex_client: bool,
+        client: Option<&str>,
     ) -> Result<Selected, (u16, String)> {
         let Some(session) = session.filter(|_| cfg.session_affinity) else {
+            if let Some(selected) = self.pick_client_cache(pool, cfg, client, model, exclude, only, codex_client) {
+                return Ok(selected);
+            }
+            let requested = model;
             let (account, model) =
                 selection(self.pick_unbound(pool, cfg, model, exclude, None, only, codex_client), model)?;
+            self.sent_to(pool, cfg, client, requested, only, &account.id);
             return Ok(Selected {
                 account,
                 model,
@@ -1060,6 +1138,8 @@ impl Sessions {
                 (Some(acct), Some(upstream)) => {
                     if acct.cooling_until(model).is_none() && !excluded.contains(&acct.id) {
                         registry.dirty = true;
+                        let id = acct.id.clone();
+                        registry.sent(pool, cfg, client, model, only, &id);
                         return Ok(Selected {
                             account: acct.clone(),
                             model: upstream,
@@ -1134,7 +1214,12 @@ impl Sessions {
         let inherited = parent.filter(|_| moving.is_none() && cfg.session_affinity_subagents).and_then(|parent| {
             Self::parent_account(&mut registry, pool, cfg, model, only, &excluded, session, parent, codex_client)
         });
-        let (acct, upstream) = match inherited.clone() {
+        // Otherwise a client's new session starts where its cache most likely is.
+        let cached = match inherited {
+            Some(_) => None,
+            None => registry.cached_account(pool, cfg, client, model, only, &excluded, codex_client),
+        };
+        let (acct, upstream) = match inherited.clone().or_else(|| cached.clone()) {
             Some(found) => found,
             None => {
                 let pick = pool.pick_for_caller(
@@ -1165,6 +1250,7 @@ impl Sessions {
         if let Some(old) = &previous {
             tracing::info!(from = %old.account, to = %acct.id, reason = moving.unwrap_or("quota_exhausted"), "session moved to another account");
         }
+        registry.sent(pool, cfg, client, model, only, &acct.id);
         registry.dirty = true;
         self.schedule_save();
         let new_reason = if crate::banked_resets::priority_expiry(&acct, &upstream, cfg).is_some() {
@@ -1175,6 +1261,7 @@ impl Sessions {
         let reason = match (&previous, &inherited) {
             (Some(_), _) => moving.unwrap_or("quota_exhausted"),
             (None, Some(_)) => "parent_session",
+            (None, None) if cached.is_some() => "client_cache",
             (None, None) => new_reason,
         };
         Ok(Selected {
@@ -1272,6 +1359,46 @@ impl Sessions {
         let mut out: Vec<Pinned> = out.into_values().collect();
         out.sort_by_key(|p| std::cmp::Reverse(p.last_seen));
         out
+    }
+
+    /// For a request without a session: the account its client last used for `model`,
+    /// when `session-affinity-client-cache` is on and that account can take it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pick_client_cache(
+        &self,
+        pool: &Pool,
+        cfg: &Config,
+        client: Option<&str>,
+        model: &str,
+        exclude: &[String],
+        only: Option<&Only>,
+        codex_client: bool,
+    ) -> Option<Selected> {
+        let mut registry = self.registry.lock();
+        let (account, upstream) = registry.cached_account(pool, cfg, client, model, only, exclude, codex_client)?;
+        registry.sent(pool, cfg, client, model, only, &account.id);
+        Some(Selected {
+            account,
+            model: upstream,
+            strategy: cfg.routing,
+            reason: "client_cache",
+            previous_account: None,
+        })
+    }
+
+    /// Remembers where a request without a session was sent, for its client's next one.
+    pub fn sent_to(
+        &self,
+        pool: &Pool,
+        cfg: &Config,
+        client: Option<&str>,
+        model: &str,
+        only: Option<&Only>,
+        account: &str,
+    ) {
+        if client.is_some() && cfg.session_affinity_client_cache {
+            self.registry.lock().sent(pool, cfg, client, model, only, account);
+        }
     }
 
     /// Retries and requests without affinity still respect the reserve and current load.
@@ -2534,7 +2661,7 @@ mod tests {
         session: &str,
         parent: Option<&ParentSession>,
     ) -> Result<Selected, (u16, String)> {
-        sessions.pick_session_with_context(pool, cfg, model, Some(session), false, &[], None, None, parent, true)
+        sessions.pick_session_with_context(pool, cfg, model, Some(session), false, &[], None, None, parent, true, None)
     }
 
     #[test]
@@ -2697,6 +2824,102 @@ mod tests {
         let alone = pick_child(&sessions, &pool, &off, model, "unlinked-child", Some(&link)).unwrap();
         assert_eq!(alone.reason, "new_session");
         assert_eq!(parent_seen(), vec![aged]);
+    }
+
+    #[test]
+    fn a_clients_new_session_starts_on_the_account_that_client_last_used_for_the_model() {
+        let cfg = Config {
+            auth_dir: "/nonexistent".into(),
+            routing: Routing::RoundRobin,
+            session_affinity_client_cache: true,
+            openai_compatibility: vec![crate::config::CompatEntry {
+                name: "local".into(),
+                base_url: "http://127.0.0.1:9/v1".into(),
+                api_keys: vec!["k1".into(), "k2".into(), "k3".into()],
+                models: ["alpha", "beta"]
+                    .map(|name| crate::config::ModelAlias { name: name.into(), alias: None })
+                    .to_vec(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let pool = Pool::default();
+        pool.reload(&cfg);
+        assert_eq!(pool.all().len(), 3);
+        let sessions = Sessions::memory();
+        let pick = |cfg: &Config, session: Option<&str>, client: Option<&str>, model: &str, exclude: &[String]| {
+            let picked = sessions
+                .pick_session_with_context(&pool, cfg, model, session, false, exclude, None, None, None, true, client)
+                .unwrap();
+            (picked.account, picked.reason)
+        };
+        let laptop = Some("laptop");
+
+        // Switched off, a client's sessions take turns over the accounts, as before.
+        let off = Config { session_affinity_client_cache: false, ..cfg.clone() };
+        let (one, why) = pick(&off, Some("off-1"), laptop, "alpha", &[]);
+        let (two, _) = pick(&off, Some("off-2"), laptop, "alpha", &[]);
+        assert_eq!(why, "new_session");
+        assert_ne!(one.id, two.id);
+
+        // Switched on: the first session is placed as usual, the next ones join it.
+        let (first, why) = pick(&cfg, Some("s1"), laptop, "alpha", &[]);
+        assert_eq!(why, "new_session", "nothing was remembered while it was off");
+        for session in ["s2", "s3"] {
+            let (next, why) = pick(&cfg, Some(session), laptop, "alpha", &[]);
+            assert_eq!((next.id.as_str(), why), (first.id.as_str(), "client_cache"));
+        }
+        // So does a request of the client's that names no session.
+        let (loose, why) = pick(&cfg, None, laptop, "alpha", &[]);
+        assert_eq!((loose.id.as_str(), why), (first.id.as_str(), "client_cache"));
+        // An established session is not moved by it.
+        assert_eq!(pick(&cfg, Some("s2"), laptop, "alpha", &[]).1, "session_reused");
+
+        // Another client, another model and a request from nobody in particular are placed on their own.
+        let (other, why) = pick(&cfg, Some("d1"), Some("desktop"), "alpha", &[]);
+        assert_eq!(why, "new_session");
+        assert_ne!(other.id, first.id, "the desktop's turn is the next account");
+        assert_eq!(pick(&cfg, Some("b1"), laptop, "beta", &[]).1, "new_session");
+        assert_eq!(pick(&cfg, Some("n1"), None, "alpha", &[]).1, "new_session");
+        assert_eq!(pick(&cfg, None, None, "alpha", &[]).1, "missing_session");
+
+        // An account that cannot take the request is passed over, and where the client
+        // goes instead is where its next session starts.
+        first.cool(None, Utc::now() + Duration::seconds(60), "temporary");
+        let (moved, why) = pick(&cfg, Some("s4"), laptop, "alpha", &[]);
+        assert_eq!(why, "new_session");
+        assert_ne!(moved.id, first.id);
+        first.state.lock().cooldowns.clear();
+        let (after, why) = pick(&cfg, Some("s5"), laptop, "alpha", &[]);
+        assert_eq!((after.id.as_str(), why), (moved.id.as_str(), "client_cache"));
+        // An account a retry is moving away from is not chosen again.
+        let (retried, _) = pick(&cfg, Some("s6"), laptop, "alpha", std::slice::from_ref(&moved.id));
+        assert_ne!(retried.id, moved.id);
+
+        // An account with little quota left takes no more sessions for their cache.
+        let (now_on, _) = pick(&cfg, Some("s7"), laptop, "alpha", &[]);
+        assert_eq!(now_on.id, retried.id);
+        let used = |percent: f64| crate::quota::Quota {
+            windows: vec![crate::quota::Window { name: "5h".into(), used: percent, resets_at: None, model: None }],
+            updated_at: Some(Utc::now()),
+            ..Default::default()
+        };
+        now_on.state.lock().quota = used(79.0);
+        assert_eq!(pick(&cfg, Some("s8"), laptop, "alpha", &[]).1, "client_cache");
+        now_on.state.lock().quota = used(80.0);
+        assert_eq!(
+            pick(&cfg, Some("s9"), laptop, "alpha", &[]).1,
+            "new_session",
+            "placed by the routing strategy again"
+        );
+        now_on.state.lock().quota = Default::default();
+
+        // After half an hour the cache is taken to be gone, and the session is placed as usual.
+        for (_, seen) in sessions.registry.lock().warm.values_mut() {
+            *seen -= CLIENT_CACHE_SECONDS + 1;
+        }
+        assert_eq!(pick(&cfg, Some("s10"), laptop, "alpha", &[]).1, "new_session");
+        assert_eq!(pick(&cfg, Some("s11"), laptop, "alpha", &[]).1, "client_cache");
     }
 
     #[test]
