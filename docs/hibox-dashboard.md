@@ -83,6 +83,13 @@ added to each limit counted in that unit, until the end of that day.
 
 What each setting does is in [client limits](hibox-client-limits.md).
 
+## Recorded content
+
+**Config → Clients → More → Record content** keeps what that client asks and is answered; its
+line then says **Content recorded**. **Requests → Recorded content** shows the records, newest
+first, for one client or all, and deletes them after a yes. Off for every client until you
+switch it on. See [Recording what a client asks](hibox-content-log.md).
+
 ## Config → Access: tools for agents
 
 A switch turns the MCP endpoint (`/mcp`) on and off, without a restart. Which clients may see

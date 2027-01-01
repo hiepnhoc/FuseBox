@@ -156,6 +156,9 @@ pub struct Config {
     /// HiBox as an MCP server on `/mcp`, for the agents that send their requests here.
     #[serde(skip_serializing_if = "crate::mcp::Config::is_off")]
     pub mcp: crate::mcp::Config,
+    /// How long and how much is kept of the clients whose `record-content` is on.
+    #[serde(skip_serializing_if = "crate::content_log::Config::is_default")]
+    pub content_log: crate::content_log::Config,
     /// CLIProxyAPI settings found in the file that have no effect here.
     #[serde(skip)]
     pub ignored: Vec<String>,
@@ -401,6 +404,10 @@ pub struct NamedClient {
     /// (for Codex's `usage_url` integration). Off by default and omitted when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub codex_usage: bool,
+    /// Keep what this client asks and is answered in the content log. Off by default
+    /// and omitted when false: a prompt can hold secrets and private code.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub record_content: bool,
     /// The last day the key works (`2026-12-31`), in the server's time zone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires: Option<chrono::NaiveDate>,
@@ -632,6 +639,7 @@ impl Default for Config {
             model_capabilities: BTreeMap::new(),
             background_model: None,
             mcp: Default::default(),
+            content_log: Default::default(),
             ignored: vec![],
             legacy_auth_dir: false,
             claude_api_key: vec![],
@@ -768,6 +776,7 @@ named-clients: []
 #    tokens-per-day: 5000000             # input + output; cache reads don't count
 #    usd-per-month: 100                  # estimated at API list prices
 #    codex-usage: true                   # opt in to GET /v1/usage/me for Codex /status
+#    record-content: true                # keep what it asks and is answered (see content-log)
 #    expires: 2026-12-31
 #    addresses: [10.10.0.0/24]           # only from these addresses or ranges
 #    limits:                             # all apply at once; 5h rolls, day/week/month follow the calendar
@@ -790,6 +799,13 @@ named-clients: []
 #   warn-at: [50, 80]            # mark and log a limit past these percentages
 #   unpriced-usd-per-million: 5  # what a usd limit counts for a request without a price
 # allow-query-key: true          # false: refuse client keys in the URL (?key=); headers only
+
+# What is kept of the clients whose record-content is on: the last thing the user wrote
+# and the answer's text, under <auth-dir>/content-log. Tell the people using such a key.
+# content-log:
+#   keep-days: 3      # today included
+#   max-mb: 20        # the oldest days go first when all of it passes this
+#   max-chars: 4000   # of a question and of an answer; the rest is cut
 
 # API keys (optional). Accounts (Claude, Codex, Antigravity, Kimi, xAI, Meta, Devin, Vertex)
 # are added with `fusebox login <provider>` or from the dashboard.
@@ -1386,6 +1402,28 @@ mod tests {
         // Unset, they stay out of the settings the dashboard reads.
         let values = serde_json::to_value(&defaults).unwrap();
         assert!(values.get("trusted-proxies").is_none() && values.get("proxy-protocol-port").is_none());
+    }
+
+    #[test]
+    fn content_is_recorded_for_no_client_until_one_says_so() {
+        let client = "named-clients:\n  - id: laptop\n    label: Laptop\n    key: fbx_laptop\n";
+        let off = Config::parse(client).unwrap();
+        assert!(!off.named_clients[0].record_content && off.content_log.is_default());
+        let saved = serde_json::to_value(&off).unwrap();
+        assert!(
+            saved.get("content-log").is_none() && saved["named-clients"][0].get("record-content").is_none(),
+            "{saved}"
+        );
+
+        let on =
+            Config::parse(&format!("{client}    record-content: true\ncontent-log:\n  keep-days: 7\n  max-mb: 5\n"))
+                .unwrap();
+        assert!(on.named_clients[0].record_content);
+        let saved = serde_json::to_value(&on).unwrap();
+        assert_eq!(saved["named-clients"][0]["record-content"], true);
+        assert_eq!(saved["content-log"], serde_json::json!({"keep-days": 7, "max-mb": 5, "max-chars": 4000}));
+        assert!(Config::parse("content-log:\n  keep-day: 7\n").is_err(), "a misspelt setting is refused");
+        assert!(template().contains("record-content: true") && template().contains("# content-log:"));
     }
 
     #[test]

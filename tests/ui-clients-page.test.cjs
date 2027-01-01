@@ -212,3 +212,20 @@ test('changing the language is remembered and loads the page anew', async () => 
   assert.equal(page.storage.get('fusebox.lang'), 'en');
   assert.equal(page.opened.reloads, 1);
 });
+
+test('a client’s content is recorded after one click, said on its line, and stopped with another', async () => {
+  const page = await clients();
+  const its = '[data-id="laptop"]';
+  assert.doesNotMatch(page.text('#named-clients'), /Content recorded/);
+  await act(page, 'named-more', its);
+  assert.match(page.text(`[data-config-act="named-record-content"]${its}`), /^Record content$/);
+  await act(page, 'named-record-content', its);
+  assert.deepEqual(saved(page), [{ 'named-clients': [{ id: 'laptop', label: 'Laptop', key: 'fbx_abcdefghijklmnopqrstuvwx', 'record-content': true }] }]);
+  assert.match(page.text('#config-foot'), /is now kept\. Tell the people who use its key\./);
+  assert.match(page.text('#named-clients'), /Content recorded/);
+  if (!page.find(`[data-config-act="named-record-content"]${its}`)) await act(page, 'named-more', its);
+  assert.match(page.text(`[data-config-act="named-record-content"]${its}`), /^Stop recording content$/);
+  await act(page, 'named-record-content', its);
+  assert.deepEqual(saved(page), [{ 'named-clients': [{ id: 'laptop', label: 'Laptop', key: 'fbx_abcdefghijklmnopqrstuvwx' }] }], 'the setting is left out, not set to false');
+  assert.doesNotMatch(page.text('#named-clients'), /Content recorded/);
+});

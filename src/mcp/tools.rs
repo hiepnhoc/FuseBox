@@ -115,6 +115,7 @@ const TOOLS: &[Tool] = &[
                         "description": "each limit of this key: unit (usd, tokens, requests), every (5h, day, week, month), limit, used, percent, reached, resets_at",
                     },
                     "windows_state": { "type": "string", "description": "present while the limits' use is not read yet (refreshing, stale, unavailable, disabled): the numbers in `windows` are not to be trusted then" },
+                    "content_recorded": { "type": "boolean", "description": "present and true when the owner keeps what this key asks and is answered: the last user message and the answer's text, for a few days" },
                     "running": { "type": "integer", "description": "this key's model requests in flight right now, whatever its limits: what a restart would cut off. Other keys' requests are not in it" },
                     "recent": {
                         "type": "object",
@@ -456,6 +457,10 @@ pub(crate) fn key_usage(app: &App, identity: Option<&str>, client: Option<&crate
             });
             // Each line of the key's `limits` with its use and when it resets.
             usage["windows"] = json!(app.clients.windows(client));
+            // The people using a key are told when what they send is kept.
+            if client.record_content {
+                usage["content_recorded"] = true.into();
+            }
             // Until the use is read (the first seconds after a start) the lines say 0.
             if !client_windows_known(app, &usage["windows"]) {
                 usage["windows_state"] = json!(app.clients.windows_state());

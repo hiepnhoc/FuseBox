@@ -57,6 +57,8 @@ const S = {
   fresh: new Map(), // request id -> highlight expiry
   filter: '',
   reqChip: 'all',
+  reqContent: false, // the Requests page shows recorded content instead of the log
+  content: { records: null, recorded: [], keep: null, client: '', more: false, busy: false, confirm: false, error: '' },
   reqAcc: null,
   reqSess: null,
   openReq: null,
@@ -3618,12 +3620,94 @@ function reqToolsHTML(base = visibleRequests()) {
     <span class="grow"></span><span class="meta" style="font-size:12.5px">${fmt(shown)} shown</span></div>`;
 }
 
+// ---------------------------------------------------------------- recorded content
+// What the clients with `record-content` asked and were answered (GET /api/content).
+const CONTENT_PAGE = 50;
+
+async function loadContent(older = false) {
+  const c = S.content;
+  if (c.busy) return;
+  c.busy = true; c.error = '';
+  if (!older) c.records = null;
+  patch('req-content', contentHTML);
+  const q = new URLSearchParams({ limit: String(CONTENT_PAGE) });
+  if (c.client) q.set('client', c.client);
+  const last = older && c.records?.length ? c.records[c.records.length - 1] : null;
+  if (last) q.set('before', last.at);
+  try {
+    const data = await api(`/content?${q}`);
+    c.records = last ? c.records.concat(data.records) : data.records;
+    c.recorded = data.recorded || [];
+    c.keep = data.keep || null;
+    c.more = data.records.length >= CONTENT_PAGE;
+  } catch (e) {
+    if (e.message === 'locked') return;
+    c.error = e.message;
+    c.records = c.records || [];
+  } finally {
+    c.busy = false;
+  }
+  patch('req-content', contentHTML);
+}
+
+async function clearContent() {
+  const c = S.content;
+  if (c.busy) return;
+  c.busy = true;
+  try {
+    await api(`/content${c.client ? `?client=${encodeURIComponent(c.client)}` : ''}`, { method: 'DELETE' });
+    c.busy = false; c.confirm = false;
+    toast('Recorded content deleted');
+    return loadContent();
+  } catch (e) {
+    c.busy = false;
+    if (e.message !== 'locked') c.error = e.message;
+    patch('req-content', contentHTML);
+  }
+}
+
+function contentItemHTML(r) {
+  const text = (value, cut) => `<pre class="content-text" data-no-i18n>${esc(hideEmails(value))}${cut ? ' …' : ''}</pre>`;
+  const none = '<p class="content-none">Nothing</p>';
+  return `<article class="card content-item">
+    <div class="content-head"><span class="t" title="${esc(r.at)}">${esc(UsageTools.localTimeText(r.at, 'timestamp'))}</span><span class="mono" data-no-i18n>${esc(r.client)}</span><span class="m">${esc(r.model)}</span><span class="mono ${r.status >= 400 ? 'err' : 'ok'}">${r.status || '—'}</span><span class="grow"></span><span class="n">${ms(r.latency_ms)}</span><span class="n" title="Input and output tokens">${fmt(r.input_tokens)} / ${fmt(r.output_tokens)}</span></div>
+    <div class="content-part"><span class="label">Asked</span>${r.question ? text(r.question, r.question_cut) : none}</div>
+    <div class="content-part"><span class="label">Answered</span>${r.answer ? text(r.answer, r.answer_cut) : none}${r.tools?.length ? `<p class="content-tools"><span>Tools called</span>: <span class="mono">${esc(r.tools.join(', '))}</span></p>` : ''}</div>
+  </article>`;
+}
+
+function contentHTML() {
+  const c = S.content;
+  if (!c.records) return skeletonHTML();
+  const names = [...new Set([...c.recorded, ...c.records.map((r) => r.client), ...(c.client ? [c.client] : [])])].sort();
+  const chips = names.length
+    ? `<div class="chips" role="group" aria-label="Client">${[['', 'All clients'], ...names.map((n) => [n, n])].map(([id, label]) => `<button class="chip" type="button" data-act="content-client" data-id="${esc(id)}" aria-pressed="${c.client === id}"${id ? ' data-no-i18n' : ''}>${esc(label)}</button>`).join('')}</div>`
+    : '';
+  const keep = c.keep ? `<p class="meta content-keep">Kept ${Number(c.keep['keep-days'])} days, up to ${Number(c.keep['max-mb'])} MB; longer text is cut at ${Number(c.keep['max-chars'])} characters.</p>` : '';
+  const clear = !c.records.length ? ''
+    : c.confirm
+      ? `<span class="content-confirm"><span>Delete what is shown here for good?</span><button class="btn sm danger" type="button" data-act="content-clear-yes"${c.busy ? ' disabled' : ''}>Delete</button><button class="btn sm ghost" type="button" data-act="content-clear-no">Keep</button></span>`
+      : '<button class="btn sm ghost" type="button" data-act="content-clear">Delete recorded content</button>';
+  const empty = c.recorded.length
+    ? 'Nothing recorded yet. A request from a recorded client appears here when it ends.'
+    : 'No client is recorded. Open Config, Clients, choose More on a client and turn on Record content.';
+  const list = c.records.map(contentItemHTML).join('') || `<p class="empty-line">${empty}</p>`;
+  const more = c.more ? `<div class="content-more"><button class="btn" type="button" data-act="content-older"${c.busy ? ' disabled' : ''}>Show older</button></div>` : '';
+  return `${c.error ? `<p class="content-error" role="alert">${esc(c.error)}</p>` : ''}<div class="content-tools-row">${chips}<span class="grow"></span>${clear}</div>${keep}<div class="content-list">${list}</div>${more}`;
+}
+
 function requestsHTML() {
+  const toggle = `<button class="btn" type="button" data-act="req-content" aria-pressed="${S.reqContent}"${mob() ? ' style="height:44px;font-size:14px;padding:0 14px"' : ''}>${S.reqContent ? 'Back to requests' : 'Recorded content'}</button>`;
+  if (S.reqContent) {
+    const title = mob() ? `<div style="display:flex;gap:8px;align-items:center"><span class="grow"></span>${toggle}</div>`
+      : `<div class="page-head"><div><h1 class="h-page">Recorded content</h1><p class="meta">What the clients you record asked and were answered, newest first. Only the last user message and the answer's text are kept.</p></div><span class="grow"></span>${toggle}</div>`;
+    return `${title}<div id="req-content">${contentHTML()}</div>`;
+  }
   const search = `<div class="searchbox"${mob() ? ' style="flex:1;height:44px;padding:0 12px"' : ''}>${ICON.search}<label class="sr-only" for="req-filter">Filter requests</label><input id="req-filter" type="text" placeholder="${mob() ? 'Session, account, address…' : 'Filter by session, account, model, address…'}" value="${esc(S.filter)}" autocomplete="off" spellcheck="false"${mob() ? ' style="font-size:14px"' : ''}>${S.filter && !mob() ? '<button class="clear" type="button" data-act="clear-filter" aria-label="Clear filter">×</button>' : ''}</div>`;
   const head = mob()
-    ? `<div style="display:flex;gap:8px">${search}<span id="req-pause" style="display:contents">${pauseHTML()}</span></div>`
+    ? `<div style="display:flex;gap:8px;flex-wrap:wrap">${search}<span id="req-pause" style="display:contents">${pauseHTML()}</span>${toggle}</div>`
     : `<div class="page-head"><div><h1 class="h-page">Requests</h1><p class="meta">The last 300 since the server started, newest first. Click a row to see why it went where it did.</p></div>
-        <span class="grow"></span>${search}<span id="req-pause" style="display:contents">${pauseHTML()}</span></div>`;
+        <span class="grow"></span>${search}${toggle}<span id="req-pause" style="display:contents">${pauseHTML()}</span></div>`;
   const base = visibleRequests();
   return `${head}<div id="req-tools">${reqToolsHTML(base)}</div><div id="req-list">${reqListHTML(base)}</div>`;
 }
@@ -4667,6 +4751,26 @@ document.addEventListener('click', (e) => {
       syncRequestsHash();
       refreshRequests();
       return $('#req-filter')?.focus();
+    case 'req-content':
+      S.reqContent = !S.reqContent;
+      S.content.confirm = false;
+      render();
+      if (S.reqContent) loadContent();
+      return $('[data-act="req-content"]')?.focus();
+    case 'content-client':
+      S.content.client = id || '';
+      S.content.confirm = false;
+      return loadContent();
+    case 'content-older': return loadContent(true);
+    case 'content-clear':
+      S.content.confirm = true;
+      patch('req-content', contentHTML);
+      return $('[data-act="content-clear-no"]')?.focus();
+    case 'content-clear-no':
+      S.content.confirm = false;
+      patch('req-content', contentHTML);
+      return $('[data-act="content-clear"]')?.focus();
+    case 'content-clear-yes': return clearContent();
     case 'req-chip':
       S.reqChip = id;
       S.openReq = null;
