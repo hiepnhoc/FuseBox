@@ -733,6 +733,7 @@ pub fn router(app: Arc<App>) -> Router<Arc<App>> {
         .route("/vertex", post(import_vertex))
         .route("/museai/token", post(import_museai_token))
         .route("/requests", get(requests))
+        .route("/content", get(content).delete(clear_content))
         .route("/faults", get(faults))
         .route("/models", get(models))
         .route("/models/added", post(add_model).delete(remove_model))
@@ -1215,6 +1216,43 @@ async fn requests(State(app): State<Arc<App>>, Query(q): Query<RequestsQuery>) -
     match app.stats.recent_json(q.limit.unwrap_or(usize::MAX)) {
         Ok(body) => ([(axum::http::header::CONTENT_TYPE, "application/json")], body).into_response(),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("Could not encode requests: {e}")),
+    }
+}
+
+#[derive(Deserialize)]
+struct ContentQuery {
+    client: Option<String>,
+    limit: Option<usize>,
+    before: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// What the clients with `record-content` asked and were answered, newest first: at
+/// most `limit` (50, up to 500), of one `client`, older than `before`. `recorded` names
+/// the clients being recorded now, and `keep` what the log holds on to.
+async fn content(State(app): State<Arc<App>>, Query(q): Query<ContentQuery>) -> Response {
+    let cfg = app.cfg();
+    let limit = q.limit.unwrap_or(50).clamp(1, 500);
+    let reader = app.clone();
+    let settings = cfg.content_log.clone();
+    let today = chrono::Utc::now().date_naive();
+    let records = tokio::task::spawn_blocking(move || {
+        reader.content.read(&settings, today, q.client.as_deref(), limit, q.before)
+    })
+    .await;
+    let Ok(records) = records else {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, "Could not read the content log");
+    };
+    let recorded: Vec<&str> = cfg.named_clients.iter().filter(|c| c.record_content).map(|c| c.id.as_str()).collect();
+    Json(json!({ "records": records, "recorded": recorded, "keep": cfg.content_log })).into_response()
+}
+
+/// Removes what was recorded: everything, or one `client`'s.
+async fn clear_content(State(app): State<Arc<App>>, Query(q): Query<ContentQuery>) -> Response {
+    let log = app.clone();
+    match tokio::task::spawn_blocking(move || log.content.clear(q.client.as_deref())).await {
+        Ok(Ok(removed)) => Json(json!({ "removed": removed })).into_response(),
+        Ok(Err(e)) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("Could not clear the content log: {e}")),
+        Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "Could not clear the content log"),
     }
 }
 

@@ -568,6 +568,8 @@ pub struct Tracker {
     headers_ms: Option<u64>,
     /// Time spent on accounts that did not answer: the providers', not HiBox's own.
     earlier_ms: u64,
+    /// Set for a client whose `record-content` is on: its question and the answer so far.
+    content: Option<crate::content_log::Pending>,
     acct: Option<Arc<Account>>,
     /// Stream progress must outlive the suspended generator when its body is dropped.
     stream_usage: Usage,
@@ -643,6 +645,7 @@ impl Tracker {
             prepared_ms: None,
             headers_ms: None,
             earlier_ms: 0,
+            content: None,
             acct: None,
             stream_usage: Usage::default(),
             cache_diagnostics: crate::cache::DiagnosticObserver::default(),
@@ -729,6 +732,9 @@ impl Tracker {
         self.suppress_account_effects = false;
         self.cache_diagnostics.reset();
         self.output_estimate = 0;
+        if let Some(content) = &mut self.content {
+            content.new_attempt();
+        }
         self.load = Some(crate::accounts::RequestLoad::new(acct));
         self.log.attempts += 1;
         self.log.provider = acct.provider.as_str().to_string();
@@ -798,6 +804,10 @@ impl Tracker {
         self.log.source = crate::source::Source::from_headers(headers);
         self.log.key = crate::usage::capture::client_id(headers).filter(|k| !k.is_empty()).map(String::from);
         self.log.key_label = self.log.key.as_deref().map(|k| crate::mgmt::client_label(&self.app.cfg(), k));
+        let cfg = self.app.cfg();
+        self.content = crate::policy::named_client(&cfg, headers)
+            .filter(|client| client.record_content)
+            .map(|client| crate::content_log::Pending::new(&client.id, cfg.content_log.max_chars));
         if let Some(source) = &self.log.source {
             self.connected = Some(self.app.addresses.begin(self.log.key.as_deref().unwrap_or(""), source, false));
         }
@@ -950,7 +960,26 @@ impl Tracker {
         self.input_estimate = Some((bytes as u64 / 4).max(1));
     }
 
+    /// Keeps the last thing the user wrote, for a client whose content is recorded.
+    pub fn question(&mut self, body: &Value, raw: Option<&LazyBody>) {
+        if let Some(content) = &mut self.content {
+            content.asked = true;
+            let asked = match raw {
+                Some(raw) => crate::content_log::question_of(|key| raw.get(key)),
+                None => crate::content_log::question(body),
+            };
+            content.question.push(asked.as_deref().unwrap_or_default());
+        }
+    }
+
     pub(crate) fn observe_stream_event(&mut self, event: &Event) {
+        if let Some(content) = &mut self.content {
+            match event {
+                Event::Text(text) | Event::Commentary(text) => content.answer.push(text),
+                Event::ToolStart { name, .. } => content.tool(name),
+                _ => {}
+            }
+        }
         if let Event::Text(t) | Event::Reasoning(t) | Event::ToolArgs { delta: t, .. } = event {
             self.output_estimate = self.output_estimate.saturating_add(crate::token_count::text_tokens(t));
         }
@@ -1101,6 +1130,13 @@ impl Tracker {
             performance.request(&self.log, captured.as_deref(), self.prepared_ms, self.headers_ms);
         }
         self.app.stats.record(&self.log);
+        // An attempt that falls back to HTTP is recorded by the request that follows it;
+        // embeddings, images and refusals before the body is read are not recorded.
+        if let Some(content) = self.content.take().filter(|content| content.asked && self.logical_final)
+            && let Err(error) = self.app.content.write(&self.app.cfg().content_log, &content.record(&self.log))
+        {
+            tracing::warn!(client = %self.log.key.as_deref().unwrap_or_default(), %error, "content not recorded");
+        }
         crate::diagnostics::record(&self.log, captured.as_deref(), failure.as_ref());
         // Queue the observation before dashboards hear of the request, as it always was.
         drop(captured);
@@ -3701,6 +3737,7 @@ async fn execute_inner(app: Arc<App>, mut call: Call, budget: &mut RetryBudget) 
     let model = app.pool.canonical(&model, only.as_ref());
     let mut tracker = Tracker::new(&app, call.format, call.stream, call.transport, &model);
     tracker.client_app(&call.headers);
+    tracker.question(&call.body, call.raw_body.as_ref());
     let routing_body = call.routing_fields();
     tracker.requested_speed(&routing_body);
     // A body kept unparsed for speed is estimated from its size.

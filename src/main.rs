@@ -12,6 +12,7 @@ mod clients;
 mod compat;
 mod config;
 mod config_editor;
+mod content_log;
 mod device;
 mod devin;
 mod diagnostics;

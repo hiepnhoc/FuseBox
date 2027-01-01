@@ -86,6 +86,8 @@ pub struct App {
     pub key_guesses: crate::mgmt::Guesses,
     /// Where client keys are used from, and what is connected now.
     pub addresses: Arc<crate::addresses::Addresses>,
+    /// What the clients with `record-content` asked and were answered.
+    pub content: crate::content_log::ContentLog,
     /// Live activity reported by collectors (e.g. T3 Code active runs and turns).
     pub collector_live: crate::watch::CollectorLive,
     /// Calls each key made to the MCP endpoint this minute.
@@ -320,6 +322,7 @@ impl App {
         let sessions = Arc::new(crate::affinity::Sessions::load(&cfg.auth_dir(), cfg.session_affinity_idle_seconds));
         let push = crate::push::Push::load(&cfg.auth_dir());
         let addresses = Arc::new(crate::addresses::Addresses::load(&cfg.auth_dir()));
+        let content = crate::content_log::ContentLog::new(&cfg.auth_dir());
         let models = crate::discovery::Store::load(&cfg.auth_dir());
         models.apply(&pool);
         // Tests opt in with an explicit isolated database; never touch a user's default DB.
@@ -400,6 +403,7 @@ impl App {
             admission: Default::default(),
             key_guesses: Default::default(),
             addresses,
+            content,
             collector_live: Default::default(),
             mcp_calls: Default::default(),
         })

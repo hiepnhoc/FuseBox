@@ -331,3 +331,97 @@ async fn a_slow_provider_is_not_counted_as_hiboxs_own_delay() {
     assert!(moved.attempts == 2 && moved.latency_ms >= 900, "{moved:?}");
     assert!(moved.proxy_ms.is_some_and(|ms| ms < 700), "the second spent waiting on `a`: {:?}", moved.proxy_ms);
 }
+
+/// The content log as the dashboard reads it, with a query such as `?client=kept`.
+async fn recorded(s: &Setup, query: &str) -> Value {
+    reqwest::get(format!("{}/api/content{query}", s.proxy.url)).await.unwrap().json().await.unwrap()
+}
+
+#[tokio::test]
+async fn what_a_key_asks_and_is_answered_is_kept_only_when_its_owner_says_so() {
+    let s = setup(|cfg, _| {
+        cfg.named_clients = vec![NamedClient { record_content: true, ..named("kept", None) }, named("free", None)];
+        cfg.content_log.max_chars = 50;
+    })
+    .await;
+    assert_eq!(
+        recorded(&s, "").await,
+        json!({"records": [], "recorded": ["kept"], "keep": {"keep-days": 3, "max-mb": 20, "max-chars": 50}})
+    );
+
+    // A streamed Responses request, one over Chat that is not streamed, one over Anthropic's API.
+    let (status, streamed) = ask(&s, "fbx_kept", "gpt-6-astra", &[]).await;
+    assert_eq!(status, 200, "{streamed}");
+    let kept = ("authorization", "Bearer fbx_kept".to_string());
+    let kept = (kept.0, kept.1.as_str());
+    let long = "What is the capital of Vietnam, and how many people live there today?";
+    let chat = json!({"model": "gpt-6-astra", "messages": [
+        {"role": "system", "content": "be brief"},
+        {"role": "user", "content": "an earlier question"},
+        {"role": "assistant", "content": "an earlier answer"},
+        {"role": "user", "content": long},
+    ]});
+    let (status, _, whole) = send(&s, "POST", "/v1/chat/completions", kept, Some(chat)).await;
+    assert_eq!(status, 200, "{whole}");
+    let message = json!({"model": "gpt-6-astra", "max_tokens": 64, "messages": [
+        {"role": "user", "content": [{"type": "text", "text": "xin chào"}]},
+    ]});
+    let (status, _, claude) = send(&s, "POST", "/v1/messages", ("x-api-key", "fbx_kept"), Some(message)).await;
+    assert_eq!(status, 200, "{claude}");
+    // Another key's requests are nobody's to read.
+    assert_eq!(ask(&s, "fbx_free", "gpt-6-astra", &[]).await.0, 200);
+    assert_eq!(ask(&s, "client", "gpt-6-astra", &[]).await.0, 200);
+
+    let log = recorded(&s, "").await;
+    let records = log["records"].as_array().unwrap();
+    assert_eq!(records.len(), 3, "{log}");
+    assert!(
+        records.iter().all(|r| r["client"] == "kept" && r["status"] == 200 && r["model"] == "gpt-6-astra"),
+        "{log}"
+    );
+    let (anthropic, chat, responses) = (&records[0], &records[1], &records[2]);
+    assert!(responses["question"].as_str().unwrap().starts_with("hello "), "{responses}");
+    assert_eq!(responses["answer"], json!(streamed));
+    assert!(responses.get("question_cut").is_none() && responses.get("answer_cut").is_none(), "{responses}");
+    assert_eq!(chat["question"], json!(long.chars().take(50).collect::<String>()), "the last one, cut at 50");
+    assert_eq!(chat["question_cut"], true);
+    assert_eq!(chat["answer"], whole["choices"][0]["message"]["content"]);
+    assert_eq!(anthropic["question"], "xin chào");
+    assert_eq!(anthropic["answer"], claude["content"][0]["text"]);
+    assert!(anthropic["answer"].as_str().is_some_and(|text| !text.is_empty()), "{anthropic}");
+    // The record is the request log's: the same number, so the two can be read together.
+    assert!(s.app.stats.recent.lock().iter().any(|r| json!(r.id) == responses["id"]));
+
+    // One client's, a page of them, and the page before it.
+    assert_eq!(recorded(&s, "?client=free").await["records"], json!([]));
+    let page = recorded(&s, "?client=kept&limit=1").await;
+    assert_eq!(page["records"], json!([anthropic]));
+    // The key's user is told; a key that is not recorded is told nothing.
+    let (_, _, mine) = send(&s, "GET", "/v1/hibox/usage", kept, None).await;
+    assert_eq!(mine["content_recorded"], true, "{mine}");
+    let (_, _, theirs) = send(&s, "GET", "/v1/hibox/usage", ("authorization", "Bearer fbx_free"), None).await;
+    assert!(theirs.get("content_recorded").is_none(), "{theirs}");
+
+    // Nothing of it is in the request log or on the key's own page.
+    let requests = String::from_utf8_lossy(&s.app.stats.recent_json(usize::MAX).unwrap()).into_owned();
+    assert!(!requests.contains("capital of Vietnam") && !mine.to_string().contains("capital of Vietnam"));
+
+    // Cleared on request, and switched off without a restart.
+    let cleared: Value = reqwest::Client::new()
+        .delete(format!("{}/api/content?client=kept", s.proxy.url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cleared, json!({"removed": 3}));
+    let mut cfg = (*s.app.cfg()).clone();
+    cfg.named_clients[0].record_content = false;
+    s.app.set_config(cfg);
+    assert_eq!(ask(&s, "fbx_kept", "gpt-6-astra", &[]).await.0, 200);
+    assert_eq!(
+        recorded(&s, "").await,
+        json!({"records": [], "recorded": [], "keep": {"keep-days": 3, "max-mb": 20, "max-chars": 50}})
+    );
+}

@@ -1063,6 +1063,7 @@ async fn native_turn(
     sess.upstream_quota_epoch = quota_epoch;
     let mut tracker = Tracker::new(app, Format::Responses, true, "ws", &model);
     tracker.client_app(headers);
+    tracker.question(&payload, None);
     // Codex preparation preserves both requested-speed fields.
     tracker.requested_speed(&payload);
     tracker.session(sess.key.as_deref(), sess.source, &cfg);
