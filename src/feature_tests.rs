@@ -795,7 +795,7 @@ async fn streams_that_fail_or_stall_before_content_move_to_the_next_account() {
     // The stalled account sits out that model for a while.
     let a = s.app.pool.all().into_iter().find(|x| x.label == "a").unwrap();
     assert!(a.cooling_until("gpt-slow").is_some());
-    assert!(a.cooling_until("gpt-up").is_none());
+    assert!(a.cooling_until("gpt-up").is_none() && a.state.lock().last_error(chrono::Utc::now()).is_none());
 }
 
 #[tokio::test]
@@ -2636,7 +2636,7 @@ async fn an_account_without_the_image_tool_passes_the_image_to_the_next() {
     assert_eq!(asked(&s), ["a", "b"]);
     // It still answers chat: the refusal is no fault of the account.
     let a = s.app.pool.all().into_iter().find(|a| a.label == "a").unwrap();
-    assert!(a.cooling_until("gpt-up").is_none());
+    assert!(a.cooling_until("gpt-up").is_none() && a.state.lock().last_error(chrono::Utc::now()).is_none());
 
     // With nobody left to ask, the provider's own words are the answer.
     s.app.pool.all().into_iter().find(|a| a.label == "b").unwrap().state.lock().disabled = true;
