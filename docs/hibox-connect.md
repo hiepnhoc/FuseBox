@@ -122,6 +122,9 @@ curl <host>/v1/images/generations -H "authorization: Bearer <key>" -H "content-t
 `gpt-image-*` runs on a ChatGPT account, `muse-image` on muse.ai, Gemini image models on
 Antigravity. Image models also answer in chat, with the picture as an image part.
 
+A free ChatGPT account makes no images: OpenAI refuses the image tool there. HiBox asks such an
+account only when no other account can make the picture, and passes a refused one to the next account.
+
 ## Check requests and quota
 
 | To see | Look at |

@@ -708,6 +708,38 @@ async fn image_once(
     }
 }
 
+/// ChatGPT accounts on the free plan. OpenAI runs no image tool for them: the request is
+/// refused as one whose tool is missing.
+fn on_free_chatgpt_plan(acct: &Account) -> bool {
+    acct.provider == Provider::Codex
+        && acct.is_oauth()
+        && acct.state.lock().quota.plan.as_deref().is_some_and(|plan| plan.eq_ignore_ascii_case("free"))
+}
+
+/// The accounts an image is not asked of while another one could make it.
+fn without_image_tool(pool: &crate::accounts::Pool, model: &str, only: Option<&crate::accounts::Only>) -> Vec<String> {
+    let (free, others): (Vec<_>, Vec<_>) = pool
+        .all()
+        .into_iter()
+        .filter(|a| pool.resolve_account(a, model, only).is_some())
+        .partition(|a| on_free_chatgpt_plan(a));
+    if others.iter().any(|a| !a.state.lock().disabled && !a.held_out()) {
+        free.iter().map(|a| a.id.clone()).collect()
+    } else {
+        Vec::new()
+    }
+}
+
+/// ChatGPT took the image tool out of the request before running it, so nothing was made
+/// and another account can be asked. It is about the account, not about the prompt.
+fn image_tool_refused(acct: &Account, status: u16, message: &str) -> bool {
+    status == 400
+        && acct.provider == Provider::Codex
+        && acct.is_oauth()
+        && message.contains("image_generation")
+        && message.contains("not found in 'tools'")
+}
+
 /// Shares coding-session assignments with generation and compaction calls.
 async fn with_accounts<F, Fut>(
     app: &Arc<App>,
@@ -746,8 +778,9 @@ where
         app.pool.all().into_iter().filter(|a| crate::siwc::account_enabled(a)).collect()
     };
     let siwc_served = siwc_excluded.iter().any(|a| app.pool.resolve_account(a, &model, only.as_ref()).is_some());
+    let imageless = if kind == "images" { without_image_tool(&app.pool, &model, only.as_ref()) } else { Vec::new() };
     let residency_excluded: Vec<String> =
-        residency_excluded.into_iter().chain(siwc_excluded.iter().map(|a| a.id.clone())).collect();
+        residency_excluded.into_iter().chain(siwc_excluded.iter().map(|a| a.id.clone())).chain(imageless).collect();
     let mut tracker = Tracker::new(app, Format::Chat, false, kind, &model);
     tracker.client_app(client_headers);
     tracker.session(session_key, session.as_ref().map(|s| s.source), &cfg);
@@ -835,6 +868,10 @@ where
                     acct.attempt_error(tracker.epoch, format!("{status}: {msg}"), None);
                     tracker.finish(status, &Usage::default(), Some(msg));
                     return Err((status, body));
+                }
+                if image_tool_refused(&acct, status, &msg) {
+                    last = Some((status, body));
+                    continue;
                 }
                 if failure == MediaFailure::Request || crate::proxy::request_scoped_status(acct.provider, status) {
                     tracker.not_the_accounts_failure();

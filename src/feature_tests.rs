@@ -37,6 +37,8 @@ enum Act {
     BigDelta,
     /// A Codex image generation stream whose image event is 4 KiB.
     BigImage,
+    /// 400: ChatGPT dropped the image tool from a free account's request.
+    NoImageTool,
     /// A normal answer whose headers come only after 1.5 s.
     Late,
 }
@@ -107,6 +109,11 @@ async fn responses(State(mock): State<Arc<Mock>>, headers: HeaderMap, Json(body)
             };
             ([("content-type", "text/event-stream")], axum::body::Body::from_stream(stream)).into_response()
         }
+        Act::NoImageTool => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":{"message":"Tool choice 'image_generation' not found in 'tools' parameter."}})),
+        )
+            .into_response(),
         Act::BigImage => sse(vec![
             created,
             json!({"type":"response.output_item.done","item":{"type":"image_generation_call","result":"x".repeat(4096),"output_format":"png"}}),
@@ -2587,6 +2594,74 @@ async fn codex_images_apply_conversation_identity_extensions_custom_headers_and_
         .unwrap();
     assert_eq!(rejected.status(), 400);
     assert_eq!(s.mock.response_headers.lock().len(), 2);
+}
+
+/// Makes the keys `a` and `b` ChatGPT sign-ins; `a` refuses the image tool and goes first.
+async fn chatgpt_image_setup() -> Setup {
+    let s = setup(|cfg, _| cfg.codex_api_key[0].priority = 10).await;
+    for account in s.app.pool.all() {
+        *account.cred.write() = crate::accounts::Credential::OAuth(crate::accounts::OAuth {
+            access_token: account.label.clone(),
+            account_id: Some(format!("account-{}", account.label)),
+            base_url: Some(format!("{}/v1", s._provider.url)),
+            ..Default::default()
+        });
+        account.state.lock().credential_identity = account.cred.read().identity(account.provider);
+    }
+    s.mock.acts.lock().insert(("a".into(), "gpt-5.4-mini".into()), Act::NoImageTool);
+    s.mock.acts.lock().insert(("b".into(), "gpt-5.4-mini".into()), Act::BigImage);
+    s
+}
+
+async fn draw(s: &Setup) -> (u16, String) {
+    let response = reqwest::Client::new()
+        .post(format!("{}/v1/images/generations", s.proxy.url))
+        .bearer_auth("client")
+        .json(&json!({"model":"gpt-image-2","prompt":"a lighthouse"}))
+        .send()
+        .await
+        .unwrap();
+    (response.status().as_u16(), response.text().await.unwrap())
+}
+
+fn asked(s: &Setup) -> Vec<String> {
+    s.mock.calls.lock().drain(..).map(|(account, _)| account).collect()
+}
+
+#[tokio::test]
+async fn an_account_without_the_image_tool_passes_the_image_to_the_next() {
+    let s = chatgpt_image_setup().await;
+    let (status, text) = draw(&s).await;
+    assert_eq!(status, 200, "{text}");
+    assert_eq!(asked(&s), ["a", "b"]);
+    // It still answers chat: the refusal is no fault of the account.
+    let a = s.app.pool.all().into_iter().find(|a| a.label == "a").unwrap();
+    assert!(a.cooling_until("gpt-up").is_none());
+
+    // With nobody left to ask, the provider's own words are the answer.
+    s.app.pool.all().into_iter().find(|a| a.label == "b").unwrap().state.lock().disabled = true;
+    let (status, text) = draw(&s).await;
+    assert_eq!(status, 400, "{text}");
+    assert!(text.contains("image_generation"), "{text}");
+}
+
+#[tokio::test]
+async fn images_skip_free_chatgpt_accounts_while_another_can_make_them() {
+    let s = chatgpt_image_setup().await;
+    let account = |label: &str| s.app.pool.all().into_iter().find(|a| a.label == label).unwrap();
+    account("a").state.lock().quota.plan = Some("free".into());
+    account("b").state.lock().quota.plan = Some("plus".into());
+    let (status, text) = draw(&s).await;
+    assert_eq!(status, 200, "{text}");
+    assert_eq!(asked(&s), ["b"], "the free account is not asked");
+    // Chat still goes to it.
+    assert_eq!(ask(&s, "client", "gpt-up", &[]).await, (200, "a:gpt-up".into()));
+    asked(&s);
+
+    // The only account there is gets asked all the same.
+    account("b").state.lock().disabled = true;
+    assert_eq!(draw(&s).await.0, 400);
+    assert_eq!(asked(&s), ["a"]);
 }
 
 async fn embed(s: &Setup, model: &str, input: Value) -> (u16, Value) {
