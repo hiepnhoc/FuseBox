@@ -32,7 +32,8 @@ const SNAPSHOT = {
 };
 
 function load() {
-  const context = { S: { private: false, route: 'procs', locked: null }, ICON: { search: '' }, console };
+  // The heading is Activity's (usage.js); the whole-page tests below draw the real one.
+  const context = { S: { private: false, route: 'procs', locked: null }, ICON: { search: '' }, console, activityHeadHTML: (page) => `<h1>Activity</h1><nav data-page="${page}"></nav>` };
   vm.createContext(context);
   const helpers = [piece('const esc = (v) =>'), piece('function fmt(n) {'), piece('const plural = (n, word')].join('\n');
   vm.runInContext(`${helpers}\n${procs}`, context);
@@ -73,6 +74,7 @@ test('the page shows the machine, each agent tree and the other programs', () =>
   const run = load();
   run(`Procs.data = ${JSON.stringify(SNAPSHOT)}`);
   const html = run('procsHTML()');
+  assert.match(html, /<nav data-page="procs">/, 'under Activity’s heading, as its third view');
   assert.match(html, /2 agents · 1 busy · 4 processes in their trees/);
   assert.match(html, /38%<\/b><span>CPU busy/);
   assert.match(html, /16\.0G <span class="meta">\/ 18\.0G<\/span><\/b><span>memory, 89% used/);
@@ -125,4 +127,143 @@ test('when the table cannot be read the page says why', () => {
   assert.match(html, /The process table is only read on macOS\./);
   assert.match(html, /The process table could not be read\./);
   assert.doesNotMatch(html, /Other programs/);
+});
+
+// ---------------------------------------------------------------- the page in the dashboard
+//
+// The whole dashboard (tests/support/dashboard.cjs) opened at Processes: where it is found,
+// what a person sees there, and what pressing a button sends.
+
+const { open, fail } = require('./support/dashboard.cjs');
+const table = () => JSON.parse(JSON.stringify(SNAPSHOT));
+const current = (page, selector) => page.all(selector).filter((a) => a.getAttribute('aria-current') === 'page').map((a) => page.text(a));
+
+test('Processes is the third view of Activity, at its own address, and the old one still opens it', async () => {
+  const page = await open('#/processes', { server: { 'GET /procs': table() } });
+  assert.equal(page.S.route, 'procs');
+  assert.equal(page.text('#view h1'), 'Activity');
+  assert.deepEqual(current(page, '.tabs a'), ['Activity'], 'the rail marks Activity');
+  assert.deepEqual(page.all('#view .activity-head nav a').map((a) => [a.getAttribute('href'), page.text(a)]), [['#/activity', 'Cost and speed'], ['#/requests', 'Requests'], ['#/processes', 'Processes']]);
+  assert.deepEqual(current(page, '#view .activity-head nav a'), ['Processes']);
+  assert.match(page.text('#procs-count'), /2 agents · 1 busy · 4 processes in their trees/);
+  assert.match(page.text('#procs-agents'), /fusebox 10/);
+  assert.match(page.text('#procs-others'), /Arc\.app/);
+
+  await page.go('#/requests');
+  assert.ok(page.has('#view .activity-head nav a[href="#/processes"]'), 'the other views of Activity lead to it');
+  await page.go('#/procs');
+  assert.equal(page.S.route, 'procs', 'the address from before');
+  assert.ok(page.has('#procs-agents .procs-row'));
+});
+
+test('the search lists Processes with the pages and opens it', async () => {
+  const page = await open('#/home', { server: { 'GET /procs': table() } });
+  const pages = () => page.run('paletteItems("")').filter((x) => x.group === 'Pages').map((x) => x.label);
+  assert.ok(pages().includes('Activity: processes'));
+  for (const word of ['processes', 'procs', 'cpu']) assert.ok(page.run(`paletteItems(${JSON.stringify(word)})`).some((x) => x.kind === 'page' && x.ref === 'procs'), word);
+  await page.click('[data-act="palette"]');
+  await page.type('#pal-q', 'processes');
+  await page.key('Enter');
+  assert.equal(page.hash(), '#/processes');
+  assert.equal(page.S.route, 'procs');
+});
+
+test('the table is read again every few seconds, only while the page shows', async () => {
+  const page = await open('#/processes', { server: { 'GET /procs': table() } });
+  const reads = () => page.calls.filter((c) => c.path.startsWith('/procs')).length;
+  const first = reads();
+  assert.ok(first >= 1);
+  assert.match(page.calls.find((c) => c.path.startsWith('/procs')).path, /^\/procs\?others=12$/);
+  const busier = table();
+  busier.agents.push({ key: 'kiro:30', kind: 'kiro', pid: 30, name: 'notes', cwd: '/Users/me/notes', status: 'busy', tool: '', subagents: [], tree_cpu: 3, tree_rss: 2 ** 20, started: '2026-10-29T02:30:00Z', pids: [30], procs: [], alerts: [] });
+  page.answers['GET /procs'] = busier;
+  await page.advance(3000);
+  assert.equal(reads(), first + 1);
+  assert.match(page.text('#procs-count'), /3 agents · 2 busy/);
+  await page.go('#/home');
+  const away = reads();
+  await page.advance(9000);
+  assert.equal(reads(), away, 'nothing is read from another page');
+});
+
+test('sorting, finding and unfolding a tree', async () => {
+  const page = await open('#/processes', { server: { 'GET /procs': table() } });
+  const names = () => page.all('#procs-agents .procs-row .procs-name').map((el) => page.text(el).split(' ')[0]);
+  const pressed = () => page.all('#procs-sorts button').filter((b) => b.getAttribute('aria-pressed') === 'true').map((b) => page.text(b));
+  assert.deepEqual(names(), ['fusebox', 'augur']);
+  assert.deepEqual(pressed(), ['CPU']);
+  await page.click('#procs-sorts [data-id="ram"]');
+  assert.deepEqual(names(), ['augur', 'fusebox']);
+  assert.deepEqual(pressed(), ['RAM'], 'the button shows what the list is sorted by');
+
+  await page.type('#procs-filter', 'rustc');
+  assert.deepEqual(names(), ['fusebox'], 'a child process’s command finds its tree');
+  await page.type('#procs-filter', 'zzz');
+  assert.match(page.text('#procs-agents'), /Nothing matches\./);
+  await page.type('#procs-filter', '');
+
+  assert.doesNotMatch(page.text('#procs-agents'), /rustc --crate-name/);
+  const fold = page.find('.procs-row[data-key="claude:10"] [data-act="procs-fold"]');
+  assert.equal(fold.getAttribute('aria-expanded'), 'false');
+  await page.click(fold);
+  assert.match(page.text('#procs-agents'), /└ rustc --crate-name fusebox/);
+  assert.match(page.text('#procs-agents'), /◆ Explore a7097ec1/);
+  assert.equal(page.find('.procs-row[data-key="claude:10"] [data-act="procs-fold"]').getAttribute('aria-expanded'), 'true');
+});
+
+test('a signal is sent only after the confirmation, to every process of the tree', async () => {
+  const page = await open('#/processes', { server: { 'GET /procs': table(), 'POST /procs/signal': (body) => ({ sent: body.pids.length }) } });
+  page.sent();
+  await page.click('.procs-row[data-key="claude:10"] [data-action="kill"]');
+  assert.deepEqual(page.sent(), [], 'asking sends nothing');
+  assert.match(page.text('.procs-row[data-key="claude:10"] .procs-confirm'), /Kill \(SIGKILL\) fusebox · 3 processes · ends every process in the tree at once/);
+  await page.click('[data-act="procs-cancel"]');
+  assert.deepEqual(page.sent(), []);
+  assert.equal(page.has('.procs-confirm'), false, 'Keep takes the question away');
+
+  await page.click('.procs-row[data-key="claude:10"] [data-action="kill"]');
+  await page.click('[data-act="procs-do"]');
+  assert.deepEqual(page.sent().map((c) => [c.method, c.path, c.body]), [['POST', '/procs/signal', { action: 'kill', pids: [10, 11, 12] }]]);
+  assert.match(page.text('#procs-msg'), /Kill \(SIGKILL\) sent to fusebox: 3 processes\./);
+  assert.equal(page.toast(), 'Kill: fusebox');
+  const before = page.calls.filter((c) => c.path.startsWith('/procs?')).length;
+  await page.advance(400);
+  assert.equal(page.calls.filter((c) => c.path.startsWith('/procs?')).length, before + 1, 'the table is read again once the signal has landed');
+  await page.click('[data-act="procs-dismiss"]');
+  assert.equal(page.text('#procs-msg'), '');
+
+  // A paused tree is resumed; one child can be ended alone; another program's processes go together.
+  await page.click('.procs-row[data-key="hcodex:20"] [data-action="resume"]');
+  await page.click('[data-act="procs-do"]');
+  await page.click('.procs-row[data-key="claude:10"] [data-act="procs-fold"]');
+  await page.click('[data-id="claude:10/12"][data-action="term"]');
+  await page.click('[data-act="procs-do"]');
+  await page.click('[data-id="other:Arc.app"][data-action="pause"]');
+  await page.click('[data-act="procs-do"]');
+  assert.deepEqual(page.sent().map((c) => c.body), [{ action: 'resume', pids: [20] }, { action: 'term', pids: [12] }, { action: 'pause', pids: [100, 101] }]);
+  assert.equal(page.has('[data-id="other:trustd"]'), false, 'a part of the system has no buttons');
+  assert.equal(page.has('[data-id="other:fusebox"]'), false, 'nor has Fusebox itself');
+});
+
+test('a signal that is refused says why, and the tree keeps its buttons', async () => {
+  const page = await open('#/processes', { server: { 'GET /procs': table(), 'POST /procs/signal': () => { throw fail(400, 'pid 10 is not yours to signal'); } } });
+  await page.click('.procs-row[data-key="claude:10"] [data-action="term"]');
+  await page.click('[data-act="procs-do"]');
+  assert.match(page.text('#procs-msg'), /End \(SIGTERM\) fusebox failed: pid 10 is not yours to signal/);
+  assert.ok(page.has('.procs-row[data-key="claude:10"] [data-action="term"]'));
+  assert.equal(page.find('.procs-row[data-key="claude:10"] [data-action="term"]').disabled, false);
+});
+
+test('where the process table cannot be read the page says why; hidden names hide directories', async () => {
+  const page = await open('#/processes');
+  assert.match(page.text('#procs-count'), /The process table could not be read\./);
+  assert.match(page.text('#procs-sys'), /No process data The process table is only read on macOS\./);
+  assert.equal(page.has('.procs-table'), false);
+
+  const shown = await open('#/processes', { server: { 'GET /procs': table() } });
+  assert.match(shown.text('#view'), /\/Users\/me\/github\/Fusebox/);
+  await shown.click('.rail-tools [data-act="privacy"]');
+  assert.doesNotMatch(shown.text('#view'), /github\/Fusebox|Applications\/Arc/);
+  assert.match(shown.text('#procs-agents'), /••••••/);
+  assert.equal(shown.hash(), '#/processes');
 });

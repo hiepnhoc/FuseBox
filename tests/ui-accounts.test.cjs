@@ -1,7 +1,8 @@
 'use strict';
 
-// The Accounts page and an account's own page, clicked through on the whole dashboard
-// (tests/support/dashboard.cjs).
+// An account's panel at the side of Home (#/accounts/{id}), clicked through on the whole
+// dashboard (tests/support/dashboard.cjs). The Accounts page itself is gone: its list is
+// Home's, which tests/ui-home.test.cjs covers.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -11,37 +12,18 @@ const bodies = (page) => plain(page.sent().map((c) => [`${c.method} ${c.path}`, 
 const at = (id) => `/accounts/${encodeURIComponent(id)}`;
 const refuse = (status, message) => () => { throw fail(status, message); };
 
-// ---------------------------------------------------------------- the list
+const panelOf = (id, options) => open(`#/accounts/${encodeURIComponent(id)}`, options);
+const side = (page) => page.text('#side-body');
 
-test('the filters count and show their own accounts', async () => {
-  const page = await open('#/accounts');
-  const shown = () => ['one@', 'two@', 'local mad'].filter((name) => page.text('#acct-list').includes(name));
-  assert.deepEqual(shown(), ['one@', 'two@', 'local mad']);
-  await page.click('[data-act="acct-filter"][data-id="keys"]');
-  assert.deepEqual(shown(), ['local mad']);
-  assert.match(page.text('[data-act="acct-filter"][data-id="subs"]'), /Subscriptions 2/);
-  await page.click('[data-act="acct-filter"][data-id="subs"]');
-  assert.deepEqual(shown(), ['one@', 'two@']);
-});
-
-test('weekly resets stand on one line, the next one named, and open their account', async () => {
-  const page = await open('#/accounts');
-  assert.match(page.text('#acct-timeline'), /Next: two@example\.com/);
-  assert.equal(page.all('#acct-timeline .tl-mark').length, 2);
-  await page.click('#acct-timeline .tl-mark');
-  assert.equal(page.hash(), '#/accounts/codex%3Atwo');
-  await page.go('#/accounts');
-  page.answers['GET /accounts'] = accounts().map((a) => (a.id === 'codex:two' ? { ...a, disabled: true } : a));
-  await page.live('accounts', null);
-  await page.reread();
-  assert.equal(page.text('#acct-timeline'), '', 'one subscription needs no line');
-});
+// ---------------------------------------------------------------- switching, checking, removing
 
 test('the switch takes an account out of rotation and puts it back', async () => {
-  const page = await open('#/accounts', { server: { 'POST /accounts/claude%3Aone/toggle': (body) => { page.answers['GET /accounts'] = accounts().map((a) => (a.id === 'claude:one' ? { ...a, ...body } : a)); return { ok: true }; } } });
-  const toggle = '#acct-list [data-act="toggle"][data-id="claude:one"]';
+  const page = await panelOf('claude:one', { server: { 'POST /accounts/claude%3Aone/toggle': (body) => { page.answers['GET /accounts'] = accounts().map((a) => (a.id === 'claude:one' ? { ...a, ...body } : a)); return { ok: true }; } } });
+  const toggle = '#side-body [data-act="toggle"][data-id="claude:one"]';
   await page.click(toggle);
   assert.equal(page.find(toggle).getAttribute('aria-checked'), 'false');
+  await page.reread();
+  assert.match(page.text('#home-subs'), /Switched off/);
   await page.click(toggle);
   assert.equal(page.find(toggle).getAttribute('aria-checked'), 'true');
   assert.deepEqual(bodies(page), [[`POST ${at('claude:one')}/toggle`, { disabled: true }], [`POST ${at('claude:one')}/toggle`, { disabled: false }]]);
@@ -49,69 +31,97 @@ test('the switch takes an account out of rotation and puts it back', async () =>
 
 test('an action the server refuses says so, and claims nothing', async () => {
   const cooling = account({ cooldowns: { '*': inFuture(HOUR) }, cooldown_kinds: { '*': 'rate_limit' } });
-  const page = await open('#/accounts', { server: {
+  const page = await panelOf('claude:one', { server: {
     'GET /accounts': [cooling, accounts()[1]], [`POST ${at('claude:one')}/toggle`]: refuse(500, 'the disk is full'), [`POST ${at('claude:one')}/refresh`]: refuse(502, 'sign-in server away'),
     [`POST ${at('claude:one')}/reset`]: refuse(500, 'cannot clear'), [`DELETE ${at('claude:one')}`]: refuse(500, 'cannot remove'),
   } });
-  await page.click('#acct-list [data-act="toggle"][data-id="claude:one"]');
+  await page.click('#side-body [data-act="toggle"]');
   assert.equal(page.toast(), 'the disk is full');
   await page.reread();
-  assert.equal(page.find('#acct-list [data-act="toggle"][data-id="claude:one"]').getAttribute('aria-checked'), 'true', 'the switch shows what is so');
-  await page.click('#acct-list [data-act="refresh"][data-id="claude:one"]');
+  assert.equal(page.find('#side-body [data-act="toggle"]').getAttribute('aria-checked'), 'true', 'the switch shows what is so');
+  await page.click('#side-body [data-act="refresh"]');
   assert.equal(page.toast(), 'sign-in server away');
-  await page.click('#acct-list [data-act="reset"][data-id="claude:one"]');
-  assert.equal(page.toast(), 'cannot clear');
-  await page.click('#acct-list [data-act="confirm-delete"][data-id="claude:one"]');
-  await page.click('#acct-list [data-act="delete"][data-id="claude:one"]');
+  await page.click('#side-body [data-act="reset"]');
+  assert.equal(page.toast(), 'cannot clear', 'not “Pause ended”');
+  await page.reread();
+  assert.match(side(page), /The whole account is paused until/, 'the pause is still shown');
+  assert.doesNotMatch(side(page), /cannot clear|the disk is full/, 'a refusal is no error of the account');
+  await page.click('#side-body [data-act="confirm-delete"]');
+  await page.click('#side-body [data-act="delete"]');
   assert.equal(page.toast(), 'cannot remove');
   await page.reread();
-  assert.match(page.text('#acct-list'), /one@example\.com/);
+  assert.equal(page.has('#drawer'), true, 'its panel stays');
+  assert.match(page.text('#home-subs'), /one@example\.com/);
+  await page.click('#drawer [data-act="close-side"]');
   await page.key('k', { ctrlKey: true });
-  await page.type('#pal-q', 'Clear cooldowns');
+  await page.type('#pal-q', 'End the pause');
   await page.key('Enter');
   assert.equal(page.toast(), 'cannot clear', 'from the palette too');
 });
 
-test('cleared cooldowns and a refreshed account are confirmed', async () => {
+test('an ended pause and a checked account are confirmed', async () => {
   const cooling = account({ cooldowns: { '*': inFuture(HOUR) }, cooldown_kinds: { '*': 'rate_limit' } });
-  const page = await open('#/accounts', { server: { 'GET /accounts': [cooling], [`POST ${at('claude:one')}/reset`]: { ok: true }, [`POST ${at('claude:one')}/refresh`]: { ok: true } } });
-  await page.click('#acct-list [data-act="reset"]');
-  assert.equal(page.toast(), 'Cooldowns cleared');
-  await page.click('#acct-list [data-act="refresh"]');
+  const page = await panelOf('claude:one', { server: { 'GET /accounts': [cooling], [`POST ${at('claude:one')}/reset`]: { ok: true }, [`POST ${at('claude:one')}/refresh`]: { ok: true } } });
+  await page.click('#side-body [data-act="reset"]');
+  assert.equal(page.toast(), 'Pause ended');
+  await page.click('#side-body [data-act="refresh"]');
   assert.equal(page.toast(), 'Refreshed one@example.com');
+  assert.deepEqual(bodies(page), [[`POST ${at('claude:one')}/reset`, null], [`POST ${at('claude:one')}/refresh`, null]]);
 });
 
-test('removing an account from its own page returns to the list', async () => {
-  const page = await open('#/accounts/claude%3Aone', { server: { [`DELETE ${at('claude:one')}`]: () => { page.answers['GET /accounts'] = accounts().slice(1); return { ok: true }; } } });
-  await page.click('[data-act="confirm-delete"]');
-  await page.click('[data-act="delete"]');
+test('removing an account closes its panel and takes it off Home', async () => {
+  const page = await panelOf('claude:one', { server: { [`DELETE ${at('claude:one')}`]: () => { page.answers['GET /accounts'] = accounts().slice(1); return { ok: true }; } } });
+  await page.click('#side-body [data-act="confirm-delete"]');
+  assert.equal(page.sent().length, 0, 'asked first');
+  await page.click('#side-body [data-act="delete"]');
   await page.settle();
-  assert.equal(page.hash(), '#/accounts');
+  assert.equal(page.toast(), 'Account removed');
+  assert.equal(page.has('#drawer'), false);
+  assert.equal(page.hash(), '#/home');
   await page.reread();
   assert.doesNotMatch(page.text(), /one@example\.com/);
 });
 
-// ---------------------------------------------------------------- an account's page
+// ---------------------------------------------------------------- an account's panel
 
 test('priority is saved once, and says what it means', async () => {
-  const page = await open('#/accounts/claude%3Aone', { server: { [`POST ${at('claude:one')}/priority`]: (body) => { page.answers['GET /accounts'] = accounts().map((a) => (a.id === 'claude:one' ? { ...a, ...body } : a)); return {}; } } });
+  const page = await panelOf('claude:one', { server: { [`POST ${at('claude:one')}/priority`]: (body) => { page.answers['GET /accounts'] = accounts().map((a) => (a.id === 'claude:one' ? { ...a, ...body } : a)); return {}; } } });
   const press = (value) => page.click(page.all('[data-act="priority"]').find((b) => Math.sign(b.dataset.value) === value));
   await press(0);
   assert.deepEqual(bodies(page), [], 'the one it has already');
   await press(1);
-  assert.equal(page.toast(), 'Takes new sessions first');
+  assert.equal(page.toast(), 'It gets new conversations first');
+  assert.match(side(page), /It gets new conversations before the other accounts/);
   await press(-1);
-  assert.equal(page.toast(), 'Takes new sessions last');
+  assert.equal(page.toast(), 'It is kept for last');
   await press(0);
-  assert.equal(page.toast(), 'Back to normal priority');
+  assert.equal(page.toast(), 'Back to normal');
   assert.equal(page.sent().length, 3);
+});
+
+test('a Kiro account shows its month of credits, on Home and in its panel', async () => {
+  const resets = inFuture(240 * HOUR);
+  const kiro = account({ id: 'kiro:k', provider: 'kiro', label: 'k@example.com', email: 'k@example.com', file: 'kiro-k.json', models: ['claude-sonnet-5-6'],
+    quota: { windows: [{ name: 'month', used: 11.579, resets_at: resets }], plan_name: 'Pro', updated_at: new Date().toISOString(),
+      limits: [{ id: 'kiro:credits', name: 'Monthly credits', scope: { kind: 'account' }, used: 231.58, limit: 2000, unit: 'credits', used_percent: null, resets_at: resets },
+        { id: 'kiro:trial', name: 'Free trial credits', scope: { kind: 'account' }, used: 5, limit: 500, unit: 'credits', used_percent: null, resets_at: inFuture(100 * HOUR) }] } });
+  const page = await open('#/home', { server: { 'GET /accounts': [kiro] } });
+  const row = page.text('#home-subs [data-open="kiro:k"]');
+  assert.match(row, /Kiro Pro/);
+  assert.match(row, /No 5-hour limit Monthly 88% left/);
+  assert.match(row, /231\.58 \/ 2,000 credits/);
+  assert.equal(page.find('#home-subs [data-open="kiro:k"] svg').getAttribute('class').includes('logo-kiro'), true);
+  await page.click('#home-subs [data-act="open-acc"]');
+  assert.match(page.text('#side-head'), /Kiro Pro · OAuth/);
+  assert.match(side(page), /Monthly 88% left .* 231\.58 \/ 2,000 credits/);
+  assert.match(side(page), /Free trial credits 5 \/ 500 credits/, 'the other allowances are listed too');
 });
 
 test('a billing date is set, refused, changed and removed', async () => {
   let error = 'The date is too far away';
   const saved = `POST ${at('claude:one')}/billing`;
   const withBilling = (billing) => accounts().map((a) => (a.id === 'claude:one' ? { ...a, billing, quota: { ...a.quota, plan: 'pro', renewal: billing && { at: inFuture(20 * 24 * HOUR), manual: true, period: billing.period, ends: billing.ends } } } : a));
-  const page = await open('#/accounts/claude%3Aone', { server: { 'GET /accounts': withBilling(null), [saved]: (body) => {
+  const page = await panelOf('claude:one', { server: { 'GET /accounts': withBilling(null), [saved]: (body) => {
     if (error) throw fail(400, error);
     page.answers['GET /accounts'] = withBilling(body.date ? body : null);
     return {};
@@ -129,7 +139,7 @@ test('a billing date is set, refused, changed and removed', async () => {
   assert.equal(page.has('form[data-form="billing"]'), false);
   assert.deepEqual(bodies(page).at(-1), [saved, { date: '2026-12-20', period: 'yearly', ends: false }]);
   await page.reread();
-  assert.match(page.text(), /yearly/);
+  assert.match(side(page), /yearly/);
 
   await page.click('[data-act="billing-edit"]');
   await page.click('[data-act="billing-ends"][data-value="1"]');
@@ -149,12 +159,12 @@ test('a billing date is set, refused, changed and removed', async () => {
 test('the model list of an OpenAI-compatible key is fetched, picked and saved with its aliases', async () => {
   const id = 'compat-local:three';
   let fetchFails = true;
-  const page = await open(`#/accounts/${encodeURIComponent(id)}`, { server: {
+  const page = await panelOf(id, { server: {
     [`POST ${at(id)}/models/fetch`]: () => { if (fetchFails) throw fail(502, 'the server is asleep'); return { models: ['llama-9', 'new-one', 'new-two'] }; },
     [`PUT ${at(id)}/models`]: { ok: true },
   } });
   await page.click('[data-act="acct-fetch-models"]');
-  assert.match(page.text(), /the server is asleep/);
+  assert.match(side(page), /the server is asleep/);
   await page.click('[data-act="acct-cancel-models"]');
   fetchFails = false;
   await page.click('[data-act="acct-fetch-models"]');
@@ -174,10 +184,25 @@ test('the model list of an OpenAI-compatible key is fetched, picked and saved wi
   assert.equal(page.has('.model-pick'), false);
 });
 
+test('only an OpenAI-compatible key offers to fetch its models, and closing the panel drops an edit', async () => {
+  const id = 'compat-local:three';
+  const page = await panelOf('claude:one', { server: { [`POST ${at(id)}/models/fetch`]: { models: ['llama-9'] } } });
+  assert.equal(page.has('[data-act="acct-fetch-models"]'), false);
+  await page.click('#drawer [data-act="close-side"]');
+  await page.click(`#home-other [data-act="open-acc"][data-id="${id}"]`);
+  await page.click('[data-act="acct-fetch-models"]');
+  await page.click('[data-act="acct-pick-model"][data-id="llama-9"]');
+  assert.match(page.text('.model-pick-head'), /1 models · 1 picked/);
+  await page.click('#drawer [data-act="close-side"]');
+  await page.click(`#home-other [data-act="open-acc"][data-id="${id}"]`);
+  assert.equal(page.has('.model-pick'), false);
+  assert.match(side(page), /Serves Fetch models llama-9/);
+});
+
 test('an Antigravity account can be watched by a collector instead, and let go', async () => {
   const id = 'antigravity:g';
   const google = (extra) => [account({ id, provider: 'antigravity', label: 'g@example.com', email: 'g@example.com', ...extra })];
-  const page = await open(`#/accounts/${encodeURIComponent(id)}`, { server: {
+  const page = await panelOf(id, { server: {
     'GET /accounts': google(), 'GET /usage/status': { health: { state: 'ok' }, imports: [], collectors: [{ id: 'c1', label: 'Mac', quota: [{ source: 'antigravity', account_key: 'work', account_label: 'g' }] }, { id: 'c2', label: 'Old', revoked: true }] },
     [`POST ${at(id)}/watch`]: (body) => { page.answers['GET /accounts'] = google(body.collector_id ? { watch: { collector_id: 'c1', collector: 'Mac', account_key: 'work', state: null, read_at: null } } : { disabled: true }); return {}; },
   } });
@@ -185,8 +210,8 @@ test('an Antigravity account can be watched by a collector instead, and let go',
   assert.deepEqual(page.all('#watch-collector option').map((o) => o.textContent), ['Mac · g'], 'a revoked collector is not offered');
   await page.click('[data-act="watch-link"]');
   await page.reread();
-  assert.match(page.text(), /Watch only \(agy\)/);
-  assert.match(page.text(), /Waiting for the first reading/);
+  assert.match(side(page), /Watch only \(agy\)/);
+  assert.match(side(page), /Waiting for the first reading/);
   await page.click('[data-act="watch-unlink-ask"]');
   await page.click('[data-act="watch-cancel"]');
   await page.click('[data-act="watch-unlink-ask"]');
@@ -195,7 +220,7 @@ test('an Antigravity account can be watched by a collector instead, and let go',
 });
 
 test('the sessions of an account lead to their requests', async () => {
-  const page = await open('#/accounts/claude%3Aone', { server: { [`GET ${at('claude:one')}/activity`]: { series: [], sessions: [{ session: 'abcdef0123456789', client_app: 'Claude Code', last_seen: new Date().toISOString(), since: new Date().toISOString(), requests: 4, model: 'claude-sonnet-5-6', cache_tokens: 9000, active: true }] } } });
+  const page = await panelOf('claude:one', { server: { [`GET ${at('claude:one')}/activity`]: { series: [], sessions: [{ session: 'abcdef0123456789', client_app: 'Claude Code', last_seen: new Date().toISOString(), since: new Date().toISOString(), requests: 4, model: 'claude-sonnet-5-6', cache_tokens: 9000, active: true }] } } });
   assert.match(page.text('#det-sess'), /abcdef01 Claude Code/);
   await page.click('#det-sess [data-act="filter-session"]');
   assert.equal(page.hash(), '#/requests?sess=abcdef0123456789');

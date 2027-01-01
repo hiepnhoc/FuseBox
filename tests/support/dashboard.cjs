@@ -14,7 +14,8 @@ const vm = require('node:vm');
 const { createDocument, Target, TestEvent, TestFormData, TestMutationObserver } = require('./dom.cjs');
 
 const ui = (name) => fs.readFileSync(path.join(__dirname, '../../ui', name), 'utf8').replace(/\r\n/g, '\n');
-const SCRIPTS = ['config.js', 'usage.js', 'procs.js', 'playground.js', 'app.js'];
+// Every script index.html names, in its order; the language layer loads on its own.
+const SCRIPTS = [...ui('index.html').matchAll(/<script defer src="\/ui\/([\w.-]+)"/g)].map((m) => m[1]).filter((f) => !f.startsWith('i18n'));
 const plain = (value) => (value === undefined ? undefined : JSON.parse(JSON.stringify(value)));
 const inFuture = (ms) => new Date(Date.now() + ms).toISOString();
 const HOUR = 3600e3;
@@ -88,8 +89,11 @@ const settingsDefaults = () => ({
   'codex-websockets': true, 'claude-cloak': true, 'claude-subscription-fast-mode': false, 'banked-resets': false, 'banked-reset-policy': { 'expiry-priority-hours': 168, 'auto-redeem': false },
   'window-starter': { mode: 'off', accounts: [], model: 'claude-haiku-4-5-20251001', timezone: 'UTC', weekdays: [1, 2, 3, 4, 5], start: '08:00', end: '18:00' }, debug: false, 'log-format': 'text',
   'claude-api-key': [], 'codex-api-key': [], 'gemini-api-key': [], 'vertex-api-key': [], 'kimi-api-key': [], 'xai-api-key': [], 'meta-api-key': [], 'openai-compatibility': [], tls: { enable: false, cert: '', key: '' },
-  notifications: { 'sign-in-expired': true, 'provider-exhausted': true, 'account-used-up': false, 'account-errors': false, 'client-new-address': true, 'banked-resets': true, renewals: true, 'renewals-day-before': false, webhooks: [] },
+  notifications: { 'sign-in-expired': true, 'provider-exhausted': true, 'account-used-up': false, 'runs-out-early': false, 'account-errors': false, 'client-new-address': true, 'banked-resets': true, renewals: true, 'renewals-day-before': false, webhooks: [] },
   'model-groups': {}, 'model-capabilities': {}, 'background-model': null, 'management-allow-remote': null, 'force-model-prefix': false, 'oauth-model-alias': {}, 'oauth-excluded-models': {}, 'extra-models': {},
+  'shutdown-timeout': 30, translation: { 'allow-service-tier': false }, embeddings: { concurrency: 1, 'cache-seconds': 0, 'cache-bytes': 16777216 },
+  'request-limits': { 'text-body-bytes': 268435456, 'media-body-bytes': 268435456, 'max-in-flight': 0, 'max-in-flight-body-bytes': 0 },
+  'stream-limits': { 'event-bytes': 16777216, 'media-event-bytes': 67108864, 'bootstrap-bytes': 2097152, 'pre-output-timeout-seconds': 0 },
 });
 const settings = (values = {}) => ({
   values: { ...settingsDefaults(), 'management-key': 'test-key', 'named-clients': [{ id: 'laptop', label: 'Laptop', key: 'fbx_abcdefghijklmnopqrstuvwx' }],
@@ -98,6 +102,27 @@ const settings = (values = {}) => ({
     'model-groups': { big: ['claude-sonnet-5-6', 'llama-9'] }, ...values },
   defaults: settingsDefaults(), revision: 'r1', path: '/home/me/config.yaml', ignored: [], restart_fields: [], restart_required: false,
 });
+
+// /api/usage/forecast before there is a history to forecast from (src/forecast.rs).
+const forecast = (extra = {}) => ({ ready: false, reason: 'history', limits: {}, clients: {}, ...extra });
+
+// /api/usage/dashboard for today (src/usage/store/dashboard.rs): two models, one client.
+const usageRow = (id, provider, dollars, calls) => ({
+  id, provider, accounts: 1, observations: calls, estimated_cost_nanos: dollars * 1e9, known_cost_nanos: dollars * 1e9, unpriced: 0, partial: 0, missing_usage: 0, models: [],
+  tokens: { input: 1200 * calls, output: 300 * calls, cache_read: 9000 * calls, cache_write: 0 }, cache: { read: 9000 * calls, input: 10200 * calls },
+});
+function usage() {
+  const day = new Date().toLocaleDateString('en-CA');
+  return {
+    range: { start: day, end: day, timezone: 'UTC' }, pricing: { version: 'test' },
+    facets: { models: ['claude-sonnet-5-6', 'gpt-6-luna'], providers: ['claude', 'codex'], accounts: [], clients: [{ id: 'laptop', label: 'Laptop' }] },
+    combined: {
+      totals: { observations: 3, estimated_cost_nanos: 3e9, known_cost_nanos: 3e9, unpriced: 0, partial: 0, missing_usage: 0, tokens: { input: 3600, output: 900, cache_read: 27000, cache_write: 0 }, cache: { read: 27000, input: 30600 } },
+      trend: [], trends: { provider: [], model: [] }, summarized_before_ms: null, proxy_first_event_at_ms: null, stack: 'provider',
+      breakdowns: { model: [usageRow('claude-sonnet-5-6', 'claude', 2, 2), usageRow('gpt-6-luna', 'codex', 1, 1)], provider: [usageRow('claude', 'claude', 2, 2), usageRow('codex', 'codex', 1, 1)], account: [], client: [usageRow('laptop', 'claude', 3, 3)] },
+    },
+  };
+}
 
 // ---------------------------------------------------------------- page
 
@@ -123,6 +148,7 @@ async function open(hash = '#/overview', { server = {}, stored = { key: 'test-ke
     'GET /models': models(), 'GET /routes': routes(), 'GET /config/settings': settings(), 'GET /config': { text: 'port: 8317\n', revision: 'r1' },
     'GET /usage/status': { health: { state: 'disabled', message: null }, imports: [], collectors: [] }, 'GET /clients/usage': { clients: {}, last_used: {}, shared_last_used: [] },
     'GET /client-identities': {}, 'GET /push': { subscriptions: [], public_key: null },
+    'GET /usage/forecast': forecast(), 'GET /usage/dashboard': usage(), 'GET /usage/entrypoints': { breakdown: [], trend: [] }, 'GET /usage/speed': { breakdown: [], trend: [] },
     'GET /procs': { available: false, error: 'The process table is only read on macOS.' }, 'GET /healthz': { ok: true }, ...server,
   };
   const fetch = async (url, options = {}) => {
@@ -179,11 +205,11 @@ async function open(hash = '#/overview', { server = {}, stored = { key: 'test-ke
     reload() { opened.reloads++; },
   };
   const context = Object.assign(window, {
-    document, location, console, URLSearchParams, AbortController, TextDecoder, TextEncoder, Intl, performance, structuredClone, queueMicrotask, DOMException,
+    document, location, console, URLSearchParams, AbortController, TextDecoder, TextEncoder, Intl, performance, structuredClone, queueMicrotask, DOMException, btoa, atob,
     URL: Object.assign(class extends URL {}, { createObjectURL: (blob) => { opened.downloads.push(blob.parts.join('')); return 'blob:test'; }, revokeObjectURL() {} }),
     Blob: class { constructor(parts) { this.parts = parts; } },
     fetch, WebSocket: Socket, FormData: TestFormData, crypto: globalThis.crypto,
-    history: { replaceState: (state, title, url) => { at = url; } },
+    history: { replaceState: (state, title, url) => { at = url; }, pushState: (state, title, url) => { at = url; } },
     localStorage: { getItem: (k) => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, String(v)), removeItem: (k) => storage.delete(k) },
     navigator: { platform: 'Linux', userAgent, languages: ['en'], maxTouchPoints: 0, clipboard: { writeText: async (text) => { copied.push(text); } } },
     matchMedia: (query) => { if (!medias.has(query)) medias.set(query, media(query)); return medias.get(query); },
@@ -244,4 +270,4 @@ function read(el) {
 
 function fail(status, message) { return Object.assign(new Error(message), { status }); }
 
-module.exports = { open, fail, plain, account, accounts, request, overview, models, routes, settings, inFuture, HOUR };
+module.exports = { open, fail, plain, account, accounts, request, overview, models, routes, settings, forecast, usage, inFuture, HOUR };

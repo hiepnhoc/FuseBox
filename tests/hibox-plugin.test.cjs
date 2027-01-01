@@ -64,7 +64,7 @@ test('the skill says when to use it, within what Claude Code reads', () => {
 });
 
 test('the dashboard installs from the repository the plugin names', () => {
-  const [, source] = read('ui/app.js').match(/const MCP_PLUGIN_SOURCE = '([^']+)';/);
+  const [, source] = read('ui/clients.js').match(/const MCP_PLUGIN_SOURCE = '([^']+)';/);
   assert.equal(`https://github.com/${source.split('#')[0]}`, plugin.repository);
 });
 

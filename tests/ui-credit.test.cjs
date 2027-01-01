@@ -1,37 +1,37 @@
-const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
+'use strict';
+
+// An API key whose provider says it is out of credit, on Home and in its panel, on the whole
+// dashboard (tests/support/dashboard.cjs). Upstream's pages say it themselves; this keeps
+// what HiBox relied on: the words, in red, apart from a passing rate limit.
+
 const test = require('node:test');
-const vm = require('node:vm');
+const assert = require('node:assert/strict');
+const { open, account, accounts, inFuture, HOUR } = require('./support/dashboard.cjs');
 
-const source = fs.readFileSync(path.join(__dirname, '../ui/app.js'), 'utf8');
-function piece(start) {
-  const at = source.indexOf(start);
-  assert.ok(at >= 0, start);
-  return source.slice(at, source.indexOf('\n}\n', at) + 2);
-}
-function dashboard() {
-  const context = {
-    liveLeft: (iso) => `<t>${iso}</t>`, esc: (s) => String(s ?? ''),
-    SIGNIN_ERR: /unauthori[sz]ed/i,
-  };
-  vm.createContext(context);
-  vm.runInContext(piece('function acctState('), context);
-  return (a) => vm.runInContext('acctState(a)', Object.assign(context, { a }));
-}
+const key = (extra) => account({ id: 'compat-paid:k', provider: 'openai-compat', label: 'paid mad…', email: null, kind: 'api-key', group: 'paid', file: null, expires_at: null,
+  takes_billing: false, quota: { windows: [], updated_at: null }, models: ['llama-9'], model_map: [{ name: 'llama-9' }], base_url: 'https://api.example.com/v1', ...extra });
+const state = (page) => page.find('#home-other [data-state="compat-paid:k"]');
 
-test('a key its provider says is out of credit reads so, in red, until it is tried again', () => {
-  const state = dashboard();
-  const until = '2026-10-29T12:00:00+00:00';
-  const paused = state({ id: 'k', kind: 'api-key', cooldowns: { '*': until }, cooldown_kinds: { '*': 'credit' }, last_error: 'out of credit: Insufficient credits' });
-  assert.equal(paused.cls, 'cooling');
-  assert.equal(paused.dot, 'err', 'money, not a passing limit');
-  assert.equal(paused.word, 'Out of credit');
-  assert.equal(paused.html, `Out of credit · <t>${until}</t>`, 'how long until it is tried again');
-  assert.equal(paused.kind, 'credit');
-  // A rate limit on the same shape stays an amber cooldown.
-  const limited = state({ id: 'k', kind: 'api-key', cooldowns: { 'gpt-6-sol': until }, cooldown_kinds: { 'gpt-6-sol': 'rate_limit' } });
-  assert.deepEqual([limited.word, limited.dot, limited.kind], ['Cooling', 'warn', 'rate_limit']);
-  // With the pause over, only the error would remain; here it ended with the pause.
-  assert.equal(state({ id: 'k', kind: 'api-key', cooldowns: {}, cooldown_kinds: {} }).word, 'Ready');
+test('a key its provider says is out of credit reads so, in red, until it is tried again', async () => {
+  const until = inFuture(HOUR);
+  const page = await open('#/home', { server: { 'GET /accounts': [accounts()[0], key({ cooldowns: { '*': until }, cooldown_kinds: { '*': 'credit' }, last_error: 'out of credit: Insufficient credits' })] } });
+  assert.equal(state(page).textContent, 'Out of credit');
+  assert.match(state(page).getAttribute('class'), /\berr\b/, 'money, not a passing limit');
+  assert.match(page.text('#home-needs'), /paid mad… is out of credit Add credit with the provider\. Until then Fusebox skips this key\./);
+  await page.click('#home-other [data-act="open-acc"]');
+  assert.match(page.text('#side-body'), /The whole account is paused until .* The key is out of credit\./, 'how long until it is tried again');
+  assert.equal(page.has('#side-body [data-act="reset"]'), true, 'and a way to try it now');
+});
+
+test('a rate limit on the same key stays an amber pause that needs nobody', async () => {
+  const page = await open('#/home', { server: { 'GET /accounts': [accounts()[0], key({ cooldowns: { 'llama-9': inFuture(HOUR) }, cooldown_kinds: { 'llama-9': 'rate_limit' } })] } });
+  assert.match(state(page).textContent, /^llama-9 paused until /);
+  assert.match(state(page).getAttribute('class'), /\bwarn\b/);
+  assert.equal(page.text('#home-needs'), '');
+});
+
+test('with the pause over the key is simply ready', async () => {
+  const page = await open('#/home', { server: { 'GET /accounts': [accounts()[0], key({})] } });
+  assert.equal(state(page).textContent, '');
+  assert.equal(page.text('#home-needs'), '');
 });

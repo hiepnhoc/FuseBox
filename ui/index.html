@@ -1,10 +1,9 @@
 <!doctype html>
 <!--
-Fusebox dashboard. One operator panel for the proxy: the main line (endpoint and key),
-the hour of load, every account's quota meters, live traffic, and what has tripped.
-Design system: DESIGN.md. Warm near-black surfaces, IBM Plex Sans for text, Plex Sans
-Condensed caps for labels, DM Mono for data, 20-segment quota meters, amber (#F3B52F)
-only for the active tab, the live bar and the phone tab indicator.
+Fusebox dashboard. Five pages (Home, Clients, Models, Activity, Settings), named in the
+rail at the left (a tab bar on phones), and one panel at the side that every detail opens
+in. Design system: DESIGN.md. Warm near-black surfaces, IBM Plex Sans for everything
+people read, DM Mono for data, amber (#F3B52F) for where you are and for forecasts.
 Vanilla HTML/CSS/JS, embedded in the binary by src/server.rs. No build step and no
 external requests: fonts, logos and icons are all served from /ui. When the binary is
 built, /ui/ references here gain their file's version (?v=…, see build.rs) so browsers
@@ -15,7 +14,7 @@ may keep them until they change.
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="dark light">
-  <meta name="theme-color" content="#0b0b0a">
+  <meta name="theme-color" content="#0e0e0c">
   <title>HiBox</title>
   <link rel="icon" href="/ui/icon.svg" type="image/svg+xml">
   <link rel="alternate icon" href="/favicon.ico" sizes="16x16 32x32 48x48">
@@ -23,15 +22,18 @@ may keep them until they change.
   <link rel="apple-touch-icon" href="/ui/icons/apple-touch-icon.png">
   <meta name="apple-mobile-web-app-title" content="HiBox">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-  <!-- The faces every page opens with: text, condensed capitals for labels, and data. -->
+  <!-- The faces every page opens with: text and data. -->
   <link rel="preload" href="/ui/fonts/ibm-plex-sans.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="preload" href="/ui/fonts/ibm-plex-sans-condensed-600.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="/ui/fonts/dm-mono-400.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/ui/style.css">
   <!-- Deferred: fetched while the page parses, run in this order once it has. -->
   <script defer src="/ui/i18n.js"></script>
+  <script defer src="/ui/home.js"></script>
+  <script defer src="/ui/models.js"></script>
+  <script defer src="/ui/clients.js"></script>
   <script defer src="/ui/config.js"></script>
   <script defer src="/ui/usage.js"></script>
+  <script defer src="/ui/requests.js"></script>
   <script defer src="/ui/procs.js"></script>
   <script defer src="/ui/playground.js"></script>
   <script defer src="/ui/app.js"></script>
@@ -40,47 +42,45 @@ may keep them until they change.
   <!-- logos -->
   <a class="skip" href="#view">Skip to content</a>
   <header class="bar" id="bar">
-    <a class="brand" href="#/overview" aria-label="HiBox overview">
+    <a class="brand" href="#/home" aria-label="Fusebox home">
       <span class="wordmark" aria-hidden="true"><span class="bkt">[</span>HiBox<span class="bkt">]</span></span>
       <svg class="mark" viewBox="0 0 48 56" aria-hidden="true" focusable="false"><path fill="#F3B52F" d="M0 0H16V8H8V48H16V56H0ZM48 0H32V8H40V48H32V56H48Z"/><path fill="currentColor" d="M16 24H32V32H16Z"/></svg>
     </a>
-    <nav class="tabs" aria-label="Sections">
-      <a href="#/overview" data-tab="overview">Overview</a>
-      <a href="#/accounts" data-tab="accounts">Accounts</a>
-      <a href="#/requests" data-tab="requests">Requests</a>
-      <a href="#/usage" data-tab="usage">Usage</a>
-      <a href="#/models" data-tab="models">Models</a>
-      <a href="#/procs" data-tab="procs">Processes</a>
-      <a href="#/config" data-tab="config">Config</a>
-    </nav>
-    <span class="grow"></span>
-    <button class="search" type="button" data-act="palette" aria-haspopup="dialog">
+    <button class="search" type="button" data-act="palette" aria-haspopup="dialog" aria-label="Find anything">
       <svg viewBox="0 0 14 14" aria-hidden="true"><circle cx="6" cy="6" r="4.25"/><path d="M9.2 9.2l3 3"/></svg>
-      <span class="search-text">Search or run a command</span><kbd class="kbd" data-mod-key="K">⌘K</kbd>
+      <span class="search-text">Find anything</span><kbd class="kbd" data-mod-key="K">⌘K</kbd>
     </button>
-    <span class="faults-slot" data-faults-slot></span>
-    <button class="icon-btn" type="button" data-act="refresh-page" aria-label="Refresh page" title="Refresh page"><svg viewBox="0 0 14 14" aria-hidden="true"><path d="M11.5 7a4.5 4.5 0 1 1-1.3-3.2"/><path d="M11.2 1.8v2.4H8.8"/></svg></button>
-    <button class="icon-btn" type="button" data-act="privacy" data-privacy></button>
-    <div class="live" data-live aria-live="polite"></div>
+    <nav class="tabs" aria-label="Pages">
+      <a href="#/home" data-tab="overview"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 9l7-6 7 6v8h-5v-5H8v5H3z"/></svg><span>Home</span><b class="needs-n" data-needs hidden></b></a>
+      <a href="#/clients" data-tab="clients"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 4h14v9H3zM7 17h6M10 13v4"/></svg><span>Clients</span></a>
+      <a href="#/models" data-tab="models"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5l7 3.7v7.6l-7 3.7-7-3.7V6.2zM3 6.2l7 3.8 7-3.8M10 10v7.5"/></svg><span>Models</span></a>
+      <a href="#/activity" data-tab="usage"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 17V9M8 17V4M13 17v-6M18 17V7"/></svg><span>Activity</span></a>
+      <a href="#/settings" data-tab="config"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 6h7M14 6h3M3 14h3M10 14h7M12 4v4M8 12v4"/></svg><span>Settings</span></a>
+    </nav>
+    <div class="rail-foot">
+      <div class="rail-addr"><span class="meta">Your Fusebox address</span>
+        <span class="rail-url"><span class="mono" data-endpoint></span><button class="linkbtn" type="button" data-act="copy" data-copy-endpoint data-text="" data-toast="Address copied">Copy</button></span></div>
+      <div class="rail-tools"><div class="live" data-live aria-live="polite"></div><span class="grow"></span>
+        <button class="icon-btn" type="button" data-act="refresh-page" aria-label="Refresh page" title="Refresh page"><svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.5 7a4.5 4.5 0 1 1-1.3-3.2"/><path d="M11.2 1.8v2.4H8.8"/></svg></button>
+        <button class="icon-btn" type="button" data-act="privacy" data-privacy></button></div>
+    </div>
   </header>
   <header class="mbar" id="mbar"></header>
   <div id="pull-refresh" class="pull-refresh" role="status" aria-live="polite" aria-atomic="true" hidden><span class="pull-refresh-icon" aria-hidden="true">↻</span><span data-refresh-label></span></div>
   <main id="view" class="view" tabindex="-1"></main>
-  <nav class="mtabs" aria-label="Sections">
-    <a href="#/overview" data-tab="overview"><i aria-hidden="true"></i>Overview</a>
-    <a href="#/accounts" data-tab="accounts"><i aria-hidden="true"></i>Accounts</a>
-    <a href="#/requests" data-tab="requests"><i aria-hidden="true"></i>Requests</a>
-    <a href="#/usage" data-tab="usage"><i aria-hidden="true"></i>Usage</a>
-    <a href="#/models" data-tab="models"><i aria-hidden="true"></i>Models</a>
-    <a href="#/procs" data-tab="procs"><i aria-hidden="true"></i>Procs</a>
-    <a href="#/config" data-tab="config"><i aria-hidden="true"></i>Config</a>
+  <nav class="mtabs" aria-label="Pages">
+    <a href="#/home" data-tab="overview"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 9l7-6 7 6v8h-5v-5H8v5H3z"/></svg><span>Home</span><b class="needs-n" data-needs hidden></b></a>
+    <a href="#/clients" data-tab="clients"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 4h14v9H3zM7 17h6M10 13v4"/></svg><span>Clients</span></a>
+    <a href="#/models" data-tab="models"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5l7 3.7v7.6l-7 3.7-7-3.7V6.2zM3 6.2l7 3.8 7-3.8M10 10v7.5"/></svg><span>Models</span></a>
+    <a href="#/activity" data-tab="usage"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 17V9M8 17V4M13 17v-6M18 17V7"/></svg><span>Activity</span></a>
+    <a href="#/settings" data-tab="config"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 6h7M14 6h3M3 14h3M10 14h7M12 4v4M8 12v4"/></svg><span>Settings</span></a>
   </nav>
   <div id="layer"></div>
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
   <dialog id="banked-reset-modal" class="reset-modal" aria-labelledby="reset-modal-title" aria-describedby="reset-modal-account"></dialog>
   <dialog id="page-refresh-modal" class="reset-modal" aria-labelledby="page-refresh-title" aria-describedby="page-refresh-description">
     <div class="reset-modal-head"><h2 id="page-refresh-title">Reload and discard changes?</h2></div>
-    <div class="reset-modal-body"><p id="page-refresh-description">Refreshing the page will discard your unsaved Config changes.</p></div>
+    <div class="reset-modal-body"><p id="page-refresh-description">Refreshing the page will discard your unsaved settings.</p></div>
     <footer class="reset-modal-footer"><div class="actions"><button class="btn" type="button" data-act="cancel-page-refresh" autofocus>Keep editing</button><button class="btn primary" type="button" data-act="confirm-page-refresh">Reload and discard</button></div></footer>
   </dialog>
 </body>

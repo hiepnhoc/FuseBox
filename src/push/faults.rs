@@ -26,6 +26,9 @@ pub enum Event {
     /// A subscription charges again, or ends, within two days. Sent by its own check,
     /// once for each date, and never listed as a fault.
     Renewal,
+    /// A 5-hour or weekly limit is forecast to run out before it resets. Sent by its own
+    /// check, once for each window, and never listed as a fault.
+    RunsOutEarly,
     /// Counted for the app badge, never sent (rate limits come and go too often).
     #[default]
     Quiet,
@@ -64,8 +67,10 @@ pub struct Fault {
 /// writing when the disk fills, and usage recording with it.
 const LOW_DISK: u64 = 1 << 30;
 
-/// The usage database growing past `warn_mb`, or the disk under it filling up.
+/// The usage database growing past `warn_mb`, failing to meet `max-database-mb`,
+/// or the disk under it filling up.
 pub fn storage(stats: Option<&crate::usage::store::DatabaseStats>, warn_mb: u64) -> Option<Fault> {
+    use crate::usage::store::TrimBlocked;
     let stats = stats?;
     let mb = |b: u64| format!("{} MB", b / 1_000_000);
     let fault = |level, summary: &str, detail: String| Fault {
@@ -89,7 +94,54 @@ pub fn storage(stats: Option<&crate::usage::store::DatabaseStats>, warn_mb: u64)
             format!("{} left where the usage database is; usage recording stops when the disk is full.", mb(free)),
         ));
     }
-    (warn_mb > 0 && stats.bytes > warn_mb << 20).then(|| {
+    // When a size cap is enabled, alerts follow the trimmer's state instead of raw
+    // file size (which fluctuates with WAL frames and free pages).
+    if stats.max_bytes > 0 {
+        if stats.trimming {
+            return None;
+        }
+        return match stats.trim_blocked {
+            Some(TrimBlocked::AtRetentionFloor) => {
+                let days = stats.min_retention_days;
+                let day_word = if days == 1 { "day" } else { "days" };
+                let setting = if stats.retention_days > 0 && days >= stats.retention_days {
+                    "usage.retention-days"
+                } else {
+                    "usage.min-retention-days"
+                };
+                Some(fault(
+                    "warn",
+                    "Usage database is large",
+                    format!(
+                        "It is {} live ({} on disk); keeping the last {days} {day_word} of records exceeds the {} cap. Lower {setting}, or raise usage.max-database-mb.",
+                        mb(stats.live_bytes),
+                        mb(stats.bytes),
+                        mb(stats.max_bytes),
+                    ),
+                ))
+            }
+            Some(TrimBlocked::NeedsVacuum) => Some(fault(
+                "warn",
+                "Usage database cannot shrink on disk",
+                format!(
+                    "It is {} on disk ({} live); growth has stopped, but free space cannot be returned without a one-time vacuum. Free disk space or run fusebox usage compact.",
+                    mb(stats.bytes),
+                    mb(stats.live_bytes),
+                ),
+            )),
+            Some(TrimBlocked::Failed) => Some(fault(
+                "warn",
+                "Usage database trimming stalled",
+                format!(
+                    "It is {}; automatic trimming to the {} cap has not made progress. Check server logs and disk space.",
+                    mb(stats.bytes),
+                    mb(stats.max_bytes),
+                ),
+            )),
+            None => None,
+        };
+    }
+    (warn_mb > 0 && stats.bytes > warn_mb.saturating_mul(1_000_000)).then(|| {
         // Where it levels off says more than daily growth: retention deletes as much.
         let outlook = if stats.retention_days > 0 && stats.settles_near_bytes > 0 {
             format!(
@@ -104,20 +156,25 @@ pub fn storage(stats: Option<&crate::usage::store::DatabaseStats>, warn_mb: u64)
             "warn",
             "Usage database is large",
             format!(
-                "It is {}; {outlook}. Lower usage.retention-days (costs and tokens stay, kept as totals), or raise usage.warn-database-mb.",
+                "It is {}; {outlook}. Set usage.max-database-mb, lower usage.retention-days (costs and tokens stay, kept as totals), or raise usage.warn-database-mb.",
                 mb(stats.bytes),
             ),
         )
     })
 }
 
-/// The app badge's count. A pace warning is not counted: it can hold for days and
-/// asks for no action, only attention.
+/// The app badge's count: what waits for a person, as Home counts it.
 pub fn badge(faults: &[Fault]) -> usize {
-    faults.iter().filter(|f| f.kind != "pace").count()
+    faults.iter().filter(|f| f.needs_someone()).count()
 }
 
 impl Fault {
+    /// Waits for a person, rather than ending by itself as a used-up limit, a rate limit and
+    /// a pace warning do. The dashboard's Home lists the same (`WAITS_ITSELF` in ui/home.js).
+    pub fn needs_someone(&self) -> bool {
+        !matches!(self.kind, "pace" | "quota" | "rate_limit" | "provider")
+    }
+
     /// The management API's form. It has no countdown text, so it only changes when the
     /// fault does: clients count down to `until` themselves.
     pub fn json(&self) -> Value {
@@ -133,7 +190,7 @@ impl Fault {
             "detail": self.detail,
             "until": self.until.map(|t| t.to_rfc3339()),
             "path": self.path,
-            "badge": self.kind != "pace",
+            "badge": self.needs_someone(),
         })
     }
 }
@@ -202,6 +259,11 @@ impl AccountView {
         !self.api_key && !self.account_on_hold && self.last_error.as_deref().is_some_and(signin_error)
     }
 
+    /// Switched on, signed in and not on hold; it may be out of quota for now.
+    pub fn serving(&self) -> bool {
+        !self.disabled && !self.signin_error() && !self.account_on_hold && self.google_hold.is_none()
+    }
+
     /// Can't take any request now: paused whole for a limit, its sign-in expired,
     /// Anthropic put it on hold, or Google holds it out.
     fn unavailable(&self) -> bool {
@@ -211,7 +273,7 @@ impl AccountView {
             || self.google_hold.is_some()
     }
 
-    fn path(&self) -> String {
+    pub fn path(&self) -> String {
         format!("#/accounts/{}", url::form_urlencoded::byte_serialize(self.id.as_bytes()).collect::<String>())
     }
 }
@@ -623,12 +685,12 @@ fn is_hours(name: &str) -> bool {
     name.strip_suffix('h').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn capitalized(text: &str) -> String {
+pub fn capitalized(text: &str) -> String {
     let mut chars = text.chars();
     chars.next().map_or_else(String::new, |c| c.to_uppercase().chain(chars).collect())
 }
 
-fn window_title(name: &str) -> &'static str {
+pub fn window_title(name: &str) -> &'static str {
     match name {
         "5h" => "5-hour",
         "day" => "daily",

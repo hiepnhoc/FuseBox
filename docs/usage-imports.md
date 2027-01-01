@@ -2,11 +2,15 @@
 
 Local history import is opt-in. `usage status` reports configured roots and the current CLI's `CODEX_HOME`/`CLAUDE_CONFIG_DIR`/`ANTIGRAVITY_HOME` candidates (defaulting to `~/.codex`/`~/.claude`/`~/.gemini/antigravity-cli/brain`) without reading those histories or provider configuration. An enabled root is explicit consent to read histories below that directory and retain the configured root path for management. Transcript text, tool payloads, cwd/project metadata, filenames, instructions, provider credentials and account files are never retained as observations or sent by collectors. Checkpoints use hashed file identities and bounded usage-only parser state.
 
+In **Usage history**, Codex offers `sessions` and `archived_sessions` separately under `CODEX_HOME` (normally `~/.codex`). Check the path on the server and enable each folder you want. Enabling the archive reads usage from the entire folder, so older totals may rise. Disable a folder to enter a replacement path. Enabling only active sessions leaves the archive unread. Enabling both picks up the last turns when Codex moves a session between scans. A response already counted in the active file counts once. You can disable either folder independently. If you already enabled the whole Codex home, it covers both folders. Disable that root before switching to individual folders.
+
 Examples (the database must match the service's usage database):
 
 ```sh
 fusebox usage status --database /srv/fusebox/usage.sqlite3
 fusebox usage enable --database /srv/fusebox/usage.sqlite3 --source codex --root "$HOME/.codex/sessions"
+# Optional, if you also want archived sessions
+fusebox usage enable --database /srv/fusebox/usage.sqlite3 --source codex --root "$HOME/.codex/archived_sessions"
 fusebox usage enable --database /srv/fusebox/usage.sqlite3 --source claude_code --root "$HOME/.claude/projects"
 fusebox usage enable --database /srv/fusebox/usage.sqlite3 --source antigravity --root "$HOME/.gemini/antigravity-cli/brain"
 fusebox usage scan --database /srv/fusebox/usage.sqlite3
@@ -27,7 +31,7 @@ Claude imports use assistant `message.id` and separate `requestId` when present,
 
 ## Enroll and run a collector
 
-Create a collector using the management API or Usage page, protected by existing management authentication. Enrollment/rotation returns a `fbxc_` credential once. The server stores only its SHA-256 hash. Each enrollment has a stable UUID; rotating retains that identity and immediately invalidates the old credential. Revocation also invalidates it. Collector credentials are rejected by management and inference routes, even when anonymous loopback access is otherwise enabled.
+Create a collector using the management API or **Settings, Advanced, Usage history**, protected by existing management authentication. Enrollment/rotation returns a `fbxc_` credential once. The server stores only its SHA-256 hash. Each enrollment has a stable UUID; rotating retains that identity and immediately invalidates the old credential. Revocation also invalidates it. Collector credentials are rejected by management and inference routes, even when anonymous loopback access is otherwise enabled.
 
 Install the returned raw credential on the source machine via a protected file or stdin, never an argument or environment variable:
 
@@ -45,6 +49,8 @@ fusebox collector status --state-dir "$HOME/.local/state/fusebox-collector"
 fusebox collector sync --state-dir "$HOME/.local/state/fusebox-collector"
 fusebox collector run --state-dir "$HOME/.local/state/fusebox-collector"
 ```
+
+To include the archive on a collector, add a second `--codex-root "$HOME/.codex/archived_sessions"` to the enrollment command. Each folder must exist. For a custom Codex home, use its paths on the collector machine.
 
 A collector can also integrate directly with T3 Code (`run --t3-dir /path/to/t3/userdata --antigravity-quota`) to automatically discover all enabled Antigravity accounts (reading each account's quota, plan and email via Google's `agy acp` `/usage` against T3 Code's `antigravity-acp` profile, falling back to `agy usage --json`, streaming live activity and per-account turns from `statev2.sqlite`, and attributing `providers/antigravity` history per account), or read a standalone `statev2.sqlite` (`run --t3-db /path/to/statev2.sqlite`, `--t3-providers` defaults to `antigravity`, `--t3-every` defaults to 3 seconds, `--t3-usage` forces persistent Usage ledger observations): see [Antigravity quota through a collector](antigravity-quota.md).
 

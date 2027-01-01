@@ -152,6 +152,7 @@ fn setting_path(doc: &Yaml, field: &str) -> (Vec<Value>, bool) {
     let nested: &[&str] = match field {
         "host" => &["server", "host"],
         "port" => &["server", "port"],
+        "shutdown-timeout" => &["server", "shutdown-timeout"],
         "tls" => &["server", "tls"],
         "api-keys" => &["access", "api-keys"],
         "auth-dir" => &["oauth", "auth-dir"],
@@ -453,7 +454,8 @@ fn check_url(value: &str, label: &str) -> Result<()> {
 
 /// Settings left out of `values` while unset, so the settings a dashboard reads don't
 /// change for those who never use them, but that can still be set.
-const OPTIONAL: &[&str] = &["trusted-proxies", "proxy-protocol-port", "upstream-header-allowlist", "mcp"];
+const OPTIONAL: &[&str] =
+    &["trusted-proxies", "proxy-protocol-port", "upstream-header-allowlist", "mcp", "session-affinity-client-cache"];
 
 fn validate(values: &Value, changes: &Map<String, Value>) -> Result<()> {
     for (field, value) in changes {
@@ -462,6 +464,10 @@ fn validate(values: &Value, changes: &Map<String, Value>) -> Result<()> {
             "port" => {
                 ensure!(value.as_u64().is_some_and(|p| (1..=65535).contains(&p)), "Port must be between 1 and 65535")
             }
+            "shutdown-timeout" => ensure!(
+                value.as_u64().is_some_and(|n| n <= 3600),
+                "Shutdown timeout must be a whole number between 0 and 3600"
+            ),
             "request-retry" => ensure!(
                 value.as_u64().is_some_and(|n| n <= u32::MAX as u64),
                 "Account attempts must be a nonnegative whole number"
@@ -997,6 +1003,16 @@ mod tests {
         assert!(!cfg.session_affinity);
         assert_eq!(yaml(&out).unwrap()["routing"]["session-affinity"].as_bool(), Some(false));
         assert!(apply("", json!({"session-affinity-idle-seconds": 5}).as_object().unwrap()).is_err());
+    }
+
+    #[test]
+    fn the_client_cache_can_be_switched_on_though_the_file_leaves_it_out() {
+        let (out, cfg) = edit(
+            "config-version: 8\nrouting:\n  strategy: fill-first\n",
+            json!({"session-affinity-client-cache": true}),
+        );
+        assert_eq!(yaml(&out).unwrap()["routing"]["session-affinity-client-cache"].as_bool(), Some(true));
+        assert!(cfg.session_affinity_client_cache);
     }
 
     #[test]

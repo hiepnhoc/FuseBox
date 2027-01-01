@@ -1,11 +1,17 @@
 'use strict';
 
-// The Processes page: every AI agent on this machine (Claude Code, Codex, Kiro, desktop
+// Processes, the third view of Activity (#/processes): every AI agent on this machine (Claude Code, Codex, Kiro, desktop
 // apps, local model runtimes…) with its subagents and child processes, the heaviest other
 // programs, and CPU and RAM for each, read from agents-monitor through /api/procs. Any tree
 // can be paused, resumed, ended or killed, after a confirmation, so a build can have the
 // machine. Fusebox reads the process table itself (src/procs); polled every few seconds
 // while the page shows.
+//
+// Loaded after usage.js (the Activity heading) and before app.js; everything here runs only
+// after app.js has defined S, esc, patch and the other helpers it uses.
+
+// The page's own address (see PAGE_HASH in home.js); #/procs, its address before, still opens it.
+if (typeof PAGE_HASH !== 'undefined') PAGE_HASH.procs = '#/processes';
 
 const Procs = {
   data: null, // the last /api/procs answer
@@ -67,15 +73,17 @@ function procsStatusClass(a) {
 
 function procsHTML() {
   const d = Procs.data;
-  const search = `<div class="searchbox" style="flex:0 1 260px">${ICON.search}<label class="sr-only" for="procs-filter">Find a process</label><input id="procs-filter" type="text" placeholder="Find a process" value="${esc(Procs.filter)}" autocomplete="off" spellcheck="false">${Procs.filter ? '<button class="clear" type="button" data-act="procs-clear-filter" aria-label="Clear">×</button>' : ''}</div>`;
-  const sorts = ['cpu', 'ram', 'start'].map((s) => `<button type="button" data-act="procs-sort" data-id="${s}" aria-pressed="${Procs.sort === s}">${{ cpu: 'CPU', ram: 'RAM', start: 'Newest' }[s]}</button>`).join('');
-  return `<div class="page-head"><div><h1 class="h-page">Processes</h1><p class="meta" id="procs-count">${procsCountText()}</p></div><span class="grow"></span><div class="seg" role="group" aria-label="Sort">${sorts}</div>${search}</div>
-    <div id="procs-sys">${procsSystemHTML()}</div>
-    <div id="procs-msg">${procsMsgHTML()}</div>
-    <div id="procs-agents">${procsAgentsHTML()}</div>
-    <div id="procs-others">${procsOthersHTML()}</div>
-    ${d?.available ? '<p class="meta">Read from the process table every few seconds. CPU is percent of one core, summed over each tree. RAM is resident memory.</p>' : ''}`;
+  const search = `<div class="searchbox procs-find">${ICON.search}<label class="sr-only" for="procs-filter">Find a process</label><input id="procs-filter" type="text" placeholder="Find a process" value="${esc(Procs.filter)}" autocomplete="off" spellcheck="false">${Procs.filter ? '<button class="clear" type="button" data-act="procs-clear-filter" aria-label="Clear">×</button>' : ''}</div>`;
+  return `<div class="activity-page procs-page">${activityHeadHTML('procs')}
+    <section class="sec"><div class="sec-head"><p class="meta" id="procs-count" role="status">${procsCountText()}</p><span class="grow"></span><div class="seg" id="procs-sorts" role="group" aria-label="Sort">${procsSortsHTML()}</div>${search}</div>
+      <div id="procs-sys">${procsSystemHTML()}</div>
+      <div id="procs-msg">${procsMsgHTML()}</div></section>
+    <section class="sec" id="procs-agents">${procsAgentsHTML()}</section>
+    <section class="sec" id="procs-others">${procsOthersHTML()}</section>
+    ${d?.available ? '<p class="note">Read from the process table every few seconds. CPU is percent of one core, summed over each tree. RAM is resident memory.</p>' : ''}</div>`;
 }
+
+const procsSortsHTML = () => ['cpu', 'ram', 'start'].map((s) => `<button type="button" data-act="procs-sort" data-id="${s}" aria-pressed="${Procs.sort === s}">${{ cpu: 'CPU', ram: 'RAM', start: 'Newest' }[s]}</button>`).join('');
 
 function procsCountText() {
   const d = Procs.data;
@@ -90,7 +98,7 @@ function procsSystemHTML() {
   if (!d?.available) {
     if (!d && !Procs.error) return '<div class="card pad"><p class="meta">Reading the process table…</p></div>';
     const reason = d?.error || Procs.error || '';
-    return `<div class="card pad empty" style="border-top:1px solid var(--line)"><h3>No process data</h3><p>${esc(reason)}</p></div>`;
+    return `<div class="card pad"><div class="empty procs-none"><h3>No process data</h3><p>${esc(reason)}</p></div></div>`;
   }
   const s = d.system || {};
   const memPct = s.mem_total ? (s.mem_used / s.mem_total) * 100 : 0;
@@ -105,7 +113,7 @@ function procsSystemHTML() {
     ${fig(procsPct(agentCpu), 'agent trees, CPU of one core')}
     ${fig(procsBytes(agentRss), 'agent trees, RAM')}
     ${fig(String(d.agents.length), d.hook_seen ? 'agents · hooks on' : 'agents · no hooks')}
-  </div>${alerts ? `<p class="small" style="margin:10px 0 0">${alerts}</p>` : ''}</div>`;
+  </div>${alerts ? `<p class="procs-alerts">${alerts}</p>` : ''}</div>`;
 }
 
 function procsMsgHTML() {
@@ -145,7 +153,7 @@ function procsAgentRowHTML(a) {
   const cwd = S.private || a.cwd === '/' ? '' : a.cwd || '';
   const tool = a.tool ? `${a.tool}${a.tool_since ? ` ${procsUp(a.tool_since)}` : ''}` : '';
   const alerts = (a.alerts || []).map((t) => `⚠ ${t}`).join(' · ');
-  const status = `<span class="status ${procsStatusClass(a)}"><span class="dot s7 ${a.alerts?.length ? 'err' : a.paused ? 'idle' : a.status === 'busy' || a.status === 'running' ? 'ok' : a.status === 'waiting' ? 'warn' : 'idle'}"></span><span class="cell2"><span>${esc(a.paused ? 'paused' : a.status)}${a.subagents?.length ? '' : ''}</span>${tool || alerts ? `<span class="sub">${esc(alerts || tool)}</span>` : ''}</span></span>`;
+  const status = `<span class="status ${procsStatusClass(a)}"><span class="dot s7 ${a.alerts?.length ? 'err' : a.paused ? 'idle' : a.status === 'busy' || a.status === 'running' ? 'ok' : a.status === 'waiting' ? 'warn' : 'idle'}"></span><span class="cell2"><span>${esc(a.paused ? 'paused' : a.status)}</span>${tool || alerts ? `<span class="sub">${esc(alerts || tool)}</span>` : ''}</span></span>`;
   const subs = a.subagents?.length || 0;
   const kids = a.procs?.length || 0;
   const fold = kids || subs ? `<button class="procs-fold" type="button" data-act="procs-fold" data-id="${esc(a.key)}" aria-expanded="${open}" aria-label="${open ? 'Hide' : 'Show'} ${plural(kids, 'child process', 'child processes')}">${open ? '▾' : '▸'} ${kids}</button>` : '<span class="meta">—</span>';
@@ -160,11 +168,11 @@ function procsAgentRowHTML(a) {
     <span class="r procs-cell-actions">${fold}${procsActionsHTML(a.key, a.pids || [], !!a.paused, a.name || a.kind)}</span></div>`;
   if (open) {
     for (const s of a.subagents || []) {
-      out += `<div class="tr procs-child procs-sub"><span></span><span class="cell2" style="grid-column:2 / span 2"><span>◆ ${esc(s.type || 'subagent')} <span class="meta mono">${esc(String(s.id || '').slice(0, 8))}</span></span>${s.tool ? `<span class="sub">${esc(s.tool)}</span>` : ''}</span><span></span><span></span><span></span><span class="r n">${procsUp(s.since)}</span><span></span></div>`;
+      out += `<div class="tr procs-child procs-sub"><span></span><span class="cell2 procs-wide"><span>◆ ${esc(s.type || 'subagent')} <span class="meta mono">${esc(String(s.id || '').slice(0, 8))}</span></span>${s.tool ? `<span class="sub">${esc(s.tool)}</span>` : ''}</span><span></span><span></span><span></span><span class="r n">${procsUp(s.since)}</span><span></span></div>`;
     }
     for (const p of a.procs || []) {
       const cmd = S.private ? p.name : p.cmd || p.name;
-      out += `<div class="tr procs-child" style="--depth:${p.depth || 0}"><span></span><span class="cell2" style="grid-column:2 / span 2"><span class="mono procs-cmd" title="${esc(cmd)}">${'└ '}${esc(cmd)}</span><span class="sub mono">${p.pid}${p.stopped ? ' · stopped' : ''}</span></span><span></span><span class="r n">${procsPct(p.cpu)}</span><span class="r n">${procsBytes(p.rss)}</span><span></span><span class="r procs-cell-actions">${procsChildActionsHTML(a.key, p)}</span></div>`;
+      out += `<div class="tr procs-child" style="--depth:${p.depth || 0}"><span></span><span class="cell2 procs-wide"><span class="mono procs-cmd" title="${esc(cmd)}">${'└ '}${esc(cmd)}</span><span class="sub mono">${p.pid}${p.stopped ? ' · stopped' : ''}</span></span><span></span><span class="r n">${procsPct(p.cpu)}</span><span class="r n">${procsBytes(p.rss)}</span><span></span><span class="r procs-cell-actions">${procsChildActionsHTML(a.key, p)}</span></div>`;
     }
   }
   return out;
@@ -283,7 +291,7 @@ if (typeof document !== 'undefined') {
       case 'procs-do': return procsDo();
       case 'procs-dismiss': Procs.msg = null; return patch('procs-msg', procsMsgHTML);
       case 'procs-fold': Procs.open.has(id) ? Procs.open.delete(id) : Procs.open.add(id); return patch('procs-agents', procsAgentsHTML);
-      case 'procs-sort': Procs.sort = id; return patch('procs-agents', procsAgentsHTML);
+      case 'procs-sort': Procs.sort = id; patch('procs-sorts', procsSortsHTML); return patch('procs-agents', procsAgentsHTML);
       case 'procs-others': Procs.others = Number(id); procsLoad(); return patch('procs-others', procsOthersHTML);
       case 'procs-clear-filter': Procs.filter = ''; { const input = document.getElementById('procs-filter'); if (input) input.value = ''; } return procsRepaintRows();
       default: return undefined;

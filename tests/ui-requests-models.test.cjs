@@ -1,11 +1,12 @@
 'use strict';
 
-// The Requests, Models and Processes pages, clicked through on the whole dashboard
-// (tests/support/dashboard.cjs).
+// Activity's requests (the live list, a request's side panel, recorded content), and the
+// playground and Processes pages, clicked through on the whole dashboard
+// (tests/support/dashboard.cjs). The Models page is in ui-models-page.test.cjs.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { open, fail, request, models, routes, plain } = require('./support/dashboard.cjs');
+const { open, fail, request, plain } = require('./support/dashboard.cjs');
 
 const bodies = (page) => plain(page.sent().map((c) => [`${c.method} ${c.path}`, c.body ?? null]));
 
@@ -15,21 +16,27 @@ const log = () => [
   request({ model: 'good-one' }),
   request({ model: 'broken-one', status: 500, error: 'it broke', session_id: 'ffff000011112222' }),
   request({ model: 'stopped-one', status: 499, failure_kind: 'client_cancelled' }),
-  request({ model: 'moved-one', attempts: 2, account_id: 'codex:two', account: 'two@example.com', provider: 'codex',
+  request({ model: 'moved-one', attempts: 2, account_id: 'codex:two', account: 'two@example.com', provider: 'codex', routing_reason: 'quota_exhausted',
     routing_attempts: [{ account: 'one@example.com', reason: 'rate_limited' }, { account: 'two@example.com', reason: 'least_used' }] }),
 ];
-const shown = (page) => page.all('#req-body [data-req]').map((r) => r.querySelector('.m, .l2').textContent);
+const shown = (page) => page.all('#req-body [data-req]').map((r) => r.querySelector('.q-model').textContent);
+const row = (page, n) => `#req-body [data-req="${page.S.requests[n].id}"]`;
+const panel = (page) => page.text('#drawer');
 
 for (const phone of [false, true]) {
-  test(`requests: the chips count and narrow the list (${phone ? 'phone' : 'desktop'})`, async () => {
+  test(`requests: Show counts and narrows the list, and the search finds by name (${phone ? 'phone' : 'desktop'})`, async () => {
     const page = await open('#/requests', { phone, server: { 'GET /requests': log() } });
     assert.deepEqual(shown(page), ['good-one', 'broken-one', 'stopped-one', 'moved-one']);
+    assert.match(page.text('.q-show'), /All 4 Failed 1 Cancelled 1 Moved(?: to another account)? 1/);
     const chip = (id) => page.click(`[data-act="req-chip"][data-id="${id}"]`);
     await chip('errors');
     assert.deepEqual(shown(page), ['broken-one']);
     assert.match(page.text('#req-list'), /it broke/);
     await chip('cancelled');
     assert.deepEqual(shown(page), ['stopped-one']);
+    await chip('rerouted');
+    assert.deepEqual(shown(page), ['moved-one']);
+    assert.match(page.text('#req-list'), /Moved: limit used up/);
     await chip('all');
     await page.type('#req-filter', 'MOVED');
     assert.deepEqual(shown(page), ['moved-one']);
@@ -38,29 +45,32 @@ for (const phone of [false, true]) {
     assert.match(page.text('#req-list'), /No requests match/);
   });
 
-  test(`requests: a row opens to say why, one at a time, and narrows to its session (${phone ? 'phone' : 'desktop'})`, async () => {
+  test(`requests: a row opens to say why, one at a time, and narrows to its conversation (${phone ? 'phone' : 'desktop'})`, async () => {
     const page = await open('#/requests', { phone, server: { 'GET /requests': log() } });
-    const row = (n) => `#req-body [data-req="${page.S.requests[n].id}"]`;
-    await page.click(`${row(0)} .req-toggle`);
-    assert.match(page.text(row(0)), /1,200 in|1\.2k in/i);
-    await page.click(`${row(1)} .req-toggle`);
-    assert.equal(page.all('#req-body .open').length, 1);
-    await page.click(`${row(1)} [data-act="filter-session"]`);
+    await page.click(row(page, 0));
+    assert.match(panel(page), /good-one .*Answered by one@example\.com .*Tokens 1\.2k in · 300 out · 9k cached/);
+    await page.click(row(page, 1));
+    assert.match(panel(page), /broken-one .*Failed 500 .*it broke/);
+    assert.doesNotMatch(panel(page), /good-one/, 'one request at a time');
+    await page.click('#drawer [data-act="filter-session"]');
     assert.deepEqual(shown(page), ['broken-one']);
     assert.equal(page.hash(), '#/requests?sess=ffff000011112222');
-    await page.click('[data-act="clear-pill"]');
+    assert.match(page.text('.only-chips'), /Only conversation ffff0000/);
+    await page.click('[data-req-clear="reqSess"]');
     assert.equal(page.hash(), '#/requests');
     assert.equal(shown(page).length, 4);
-    await page.click(`${row(3)} .req-toggle`);
-    await page.click(`${row(3)} [data-act="open-acc"]`);
-    assert.equal(page.hash(), '#/accounts/codex%3Atwo');
+    await page.click(row(page, 3));
+    assert.match(panel(page), /The conversation’s account ran out, so the conversation moved here and stays here\. .*It took two tries\./);
+    await page.click('#drawer [data-act="open-acc"]');
+    assert.match(panel(page), /two@example\.com/);
+    assert.doesNotMatch(panel(page), /How it was sent/, 'the account took the request’s place');
   });
 }
 
 test('requests: an account in the address narrows the list', async () => {
   const page = await open('#/requests?acc=codex%3Atwo', { server: { 'GET /requests': log() } });
   assert.deepEqual(shown(page), ['moved-one']);
-  assert.match(page.text('.pill'), /two@example\.com/);
+  assert.match(page.text('.only-chip'), /Only two@example\.com/);
 });
 
 test('requests: Pause holds new ones back and counts them', async () => {
@@ -77,121 +87,41 @@ test('requests: Pause holds new ones back and counts them', async () => {
   assert.equal(shown(page)[0], 'next-one', 'and they come in live again');
 });
 
-test('requests: clearing the filter empties its box too', async () => {
+test('requests: what was searched for is still there after a visit to another page', async () => {
   const page = await open('#/requests', { server: { 'GET /requests': log() } });
   await page.type('#req-filter', 'broken');
   await page.go('#/models');
   await page.go('#/requests');
   assert.equal(page.find('#req-filter').value, 'broken');
-  await page.click('[data-act="clear-filter"]');
+  assert.deepEqual(shown(page), ['broken-one']);
+  await page.type('#req-filter', '');
   assert.equal(shown(page).length, 4);
-  assert.equal(page.find('#req-filter').value, '');
 });
 
-// ---------------------------------------------------------------- models
-
-test('models: the filter keeps what matches and can be cleared', async () => {
-  const page = await open('#/models');
-  await page.type('#model-filter', 'llama');
-  assert.match(page.text('#models-root'), /llama-9/);
-  assert.doesNotMatch(page.text('#models-root'), /gpt-6-luna/);
-  await page.type('#model-filter', 'zzz');
-  assert.match(page.text('#models-root'), /No model matches “zzz”/);
-});
-
-test('models: one is added for the provider its name points to, and taken off again', async () => {
-  let taken = true;
-  const page = await open('#/models', { server: {
-    'POST /models/added': () => { if (taken) throw fail(409, 'gpt-8 is listed already'); return { ok: true }; }, 'DELETE /models/added': { ok: true },
-  } });
-  await page.click('#add-model-btn');
-  const input = '#models-panel input[name="model"]';
-  await page.type(input, 'gpt-8');
-  assert.equal(page.find('[data-act="add-model-provider"][aria-pressed="true"]').dataset.id, 'codex');
-  await page.submit('#models-panel form');
-  assert.match(page.text('#models-panel'), /gpt-8 is listed already/);
-  assert.equal(page.find(input).value, 'gpt-8');
-  await page.click('[data-act="add-model-provider"][data-id="claude"]');
-  await page.type(input, 'gpt-9');
-  assert.equal(page.find('[data-act="add-model-provider"][aria-pressed="true"]').dataset.id, 'claude', 'a choice by hand stands');
-  taken = false;
-  await page.submit('#models-panel form');
-  assert.equal(page.toast(), 'Added gpt-9');
-  assert.equal(page.has('#models-panel form'), false);
-  await page.click('[data-act="remove-model"][data-id="gpt-7"]');
-  assert.deepEqual(bodies(page).slice(1), [['POST /models/added', { provider: 'claude', model: 'gpt-9' }], ['DELETE /models/added', { provider: 'codex', model: 'gpt-7' }]]);
-  assert.equal(page.toast(), 'Removed gpt-7');
-});
-
-test('models: Refresh model lists says what changed, or why not', async () => {
-  let answer = { asked: 2, new: ['gpt-8'], gone: ['gpt-5'] };
-  const page = await open('#/models', { server: { 'POST /models/check': () => { if (!answer) throw fail(502, 'no answer'); return answer; } } });
-  const check = async () => { await page.click('[data-act="check-models"]'); return page.toast(); };
-  assert.equal(await check(), 'New: gpt-8. No longer listed: gpt-5.');
-  answer = { asked: 2, new: [] };
-  assert.equal(await check(), 'Asked 2 accounts; nothing new.');
-  answer = { asked: 0, new: [] };
-  assert.equal(await check(), 'Every account was checked in the last 10 minutes.');
-  answer = null;
-  assert.equal(await check(), 'no answer');
-  assert.equal(page.find('[data-act="check-models"]').disabled, false);
-});
-
-test('models: one that keeps failing is marked as it happens, and leads to its errors', async () => {
-  const page = await open('#/models');
-  const broken = () => request({ model: 'llama-9', provider: 'openai-compat', account_id: 'compat-local:three', status: 503, error: 'overloaded' });
-  for (let i = 0; i < 3; i++) await page.live('request', broken());
-  await page.advance(1000);
-  assert.match(page.text('#models-root'), /llama-9 failed 3 times in the last hour: 503, overloaded/);
-  await page.click('[data-act="view-model"]');
-  assert.equal(page.hash(), '#/requests');
-  assert.equal(page.S.reqChip, 'errors');
-  assert.equal(page.S.filter, 'llama-9');
-});
-
-test('models: a note about a model that is known by now stays away once dismissed', async () => {
-  const at = new Date(Date.now() - 1000).toISOString();
-  const page = await open('#/models', { server: { 'GET /routes': { ...routes(), removed_models: [{ model: 'gpt-7', at }] }, 'GET /models': models() } });
-  assert.match(page.text('#models-panel'), /now knows gpt-7, so it was removed/);
-  await page.click('[data-act="dismiss-removed"]');
-  assert.equal(page.text('#models-panel'), '');
-  assert.equal(page.storage.get('fusebox.removedSeen'), at);
-});
-
-// ---------------------------------------------------------------- playground
-
-const stream = (chunks) => ({ headers: { 'x-fusebox-account': 'one@example.com' }, body: { getReader: () => ({ read: async () => (chunks.length ? { done: false, value: new TextEncoder().encode(chunks.shift()) } : { done: true }) }) } });
-
-test('playground: an answer arrives in pieces, with who answered and what it used', async () => {
-  const page = await open('#/models', { server: { 'POST /playground': () => stream([
-    'data: {"choices":[{"delta":{"content":"Hel', 'lo"}}]}\n\ndata: not json\n\n', 'data: {"choices":[{"delta":{"content":" <b>there</b>"}}]}\n\ndata: {"usage":{"prompt_tokens":12,"completion_tokens":3}}\n\ndata: [DONE]\n\n'])  } });
-  await page.click('[data-act="open-play"]');
-  await page.type('#play-prompt', 'Hi');
-  await page.submit('#play-form');
-  assert.equal(page.find('#play-out').textContent, 'Hello <b>there</b>');
-  assert.match(page.text('#play-meta'), /Answered by one@example\.com .*12 in · 3 out/);
-  assert.deepEqual(bodies(page), [['POST /playground', { model: 'claude-sonnet-5-6', prompt: 'Hi' }]]);
-});
-
-test('playground: a refusal and a failure half way are both shown', async () => {
-  let answer = () => { throw fail(429, 'no quota left'); };
-  const page = await open('#/models', { server: { 'POST /playground': () => answer() } });
-  await page.click('[data-act="open-play"]');
-  await page.submit('#play-form');
-  assert.match(page.text('#models-play'), /no quota left/);
-  answer = () => stream(['data: {"error":{"message":"the stream broke"}}\n\n']);
-  await page.submit('#play-form');
-  assert.match(page.text('#models-play'), /the stream broke/);
-});
-
-test('playground: Stop ends the wait', async () => {
-  const page = await open('#/models', { server: { 'POST /playground': (body, url, { signal }) => new Promise((_, no) => signal.addEventListener('abort', () => no(new DOMException('Stopped', 'AbortError')))) } });
-  await page.click('[data-act="open-play"]');
-  await page.submit('#play-form');
-  await page.click('[data-act="stop-play"]');
-  assert.match(page.text('#play-meta'), /Stopped\./);
-  await page.click('[data-act="close-play"]');
-  assert.equal(page.S.play, null);
+// HiBox's own routing reasons and Kiro's credits, in the list and in a request's panel.
+test('requests: a request sent to the client’s cache says so, and one that left a key without credit counts as moved', async () => {
+  const page = await open('#/requests', { server: { 'GET /requests': [
+    request({ model: 'cache-one', routing_reason: 'client_cache', credits: 1.25 }),
+    request({ model: 'credit-one', routing_reason: 'out_of_credit', account_id: 'codex:two', account: 'two@example.com', provider: 'codex' }),
+    request({ model: 'plain-one', routing_reason: 'new_session' }),
+  ] } });
+  assert.match(page.text('[data-act="req-chip"][data-id="rerouted"]'), /1$/);
+  await page.click('[data-act="req-chip"][data-id="rerouted"]');
+  assert.deepEqual(shown(page), ['credit-one']);
+  assert.match(page.text('#req-list'), /Moved: key out of credit/);
+  await page.click(row(page, 1));
+  assert.match(panel(page), /The conversation’s key has no credit left at its provider, so the conversation moved here and stays here\./);
+  assert.match(panel(page), /Reason Moved: key out of credit/);
+  await page.click('[data-act="req-chip"][data-id="all"]');
+  await page.click(row(page, 0));
+  assert.match(panel(page), /This client was last answered by this account for the same model, so the request went there to find the provider’s cache\. A new conversation stays there from now on\./);
+  assert.match(panel(page), /Reason Client’s cache/);
+  assert.match(panel(page), /9k cached · 1\.25 credits/);
+  await page.click(row(page, 2));
+  assert.doesNotMatch(panel(page), /credits|Client’s cache/);
+  // The search finds a reason by its words.
+  await page.type('#req-filter', 'client’s cache');
+  assert.deepEqual(shown(page), ['cache-one']);
 });
 
 // ---------------------------------------------------------------- processes
@@ -235,6 +165,7 @@ test('processes: the table is read only while its page is open', async () => {
 
 const kept = (over = {}) => ({ at: '2027-01-01T03:04:05Z', id: 7, client: 'laptop', provider: 'codex', model: 'gpt-x', status: 200,
   latency_ms: 1200, input_tokens: 10, output_tokens: 20, question: 'is <b>this</b> safe?', answer: 'It is.', ...over });
+const mode = (page) => page.all('.q-modes [aria-pressed="true"]').map((el) => el.textContent).join();
 
 for (const phone of [false, true]) {
   test(`requests: recorded content is read, narrowed to a client and deleted after a yes (${phone ? 'phone' : 'desktop'})`, async () => {
@@ -250,32 +181,45 @@ for (const phone of [false, true]) {
       'DELETE /content': (_, url) => { const n = stored.length; stored = url.includes('client=laptop') ? stored.filter((r) => r.client !== 'laptop') : []; return { removed: n - stored.length }; },
     } });
     assert.equal(asked.length, 0, 'nothing is read until it is asked for');
-    await page.click('[data-act="req-content"]');
+    assert.equal(mode(page), 'Live');
+    await page.click('[data-history="content"]');
     assert.deepEqual(asked, ['/content?limit=50']);
+    assert.equal(mode(page), 'Recorded content');
     assert.equal(page.find('#req-list'), null, 'the request log makes way');
-    const items = () => page.all('.content-item').map((el) => page.text(el));
+    assert.match(page.text('.q-modes'), /What the clients you record asked and were answered, newest first\./);
+    const items = () => page.all('.rc-item').map((el) => page.text(el));
     assert.equal(items().length, 2);
-    assert.match(items()[0], /laptop gpt-x 200 .*Asked is <b>this<\/b> safe\? Answered It is\./);
-    assert.equal(page.all('.content-item b').length, 0, 'what was asked is shown as text, never run as a page');
-    assert.match(items()[1], /desktop gpt-x 502 .*Asked x{40} … Answered Nothing Tools called ?: shell, read/);
+    assert.match(items()[0], /laptop gpt-x Done .*1\.2s 10 \/ 20 Asked is <b>this<\/b> safe\? Answered It is\./);
+    assert.equal(page.all('.rc-item b').length, 0, 'what was asked is shown as text, never run as a page');
+    assert.match(items()[1], /desktop gpt-x Failed 502 .*Asked x{40} … Answered Nothing Tools called ?: shell, read/);
     assert.match(page.text('#req-content'), /Kept 3 days, up to 20 MB; longer text is cut at 4000 characters\./);
-    assert.equal(page.find('[data-act="content-older"]'), null, 'a short page has nothing older');
+    assert.equal(page.find('[data-content="older"]'), null, 'a short page has nothing older');
+    assert.deepEqual(page.all('[data-content="client"]').map((el) => [el.textContent, el.getAttribute('aria-pressed')]), [['All clients', 'true'], ['desktop', 'false'], ['laptop', 'false']]);
 
-    await page.click('[data-act="content-client"][data-id="laptop"]');
+    await page.click('[data-content="client"][data-id="laptop"]');
     assert.equal(asked.at(-1), '/content?limit=50&client=laptop');
+    assert.equal(page.find('[data-content="client"][data-id="laptop"]').getAttribute('aria-pressed'), 'true');
     assert.equal(items().length, 1);
-    await page.click('[data-act="content-clear"]');
+    await page.click('[data-content="clear"]');
+    assert.match(page.text('.rc-confirm'), /Delete what is shown here for good\?/);
+    assert.equal(page.document.activeElement.dataset.content, 'clear-no', 'the safe answer has the focus');
     assert.deepEqual(page.sent(), [], 'asking is not deleting');
-    await page.click('[data-act="content-clear-no"]');
-    await page.click('[data-act="content-clear"]');
-    await page.click('[data-act="content-clear-yes"]');
+    await page.click('[data-content="clear-no"]');
+    assert.equal(page.find('.rc-confirm'), null);
+    assert.equal(items().length, 1);
+    await page.click('[data-content="clear"]');
+    await page.click('[data-content="clear-yes"]');
     assert.deepEqual(bodies(page), [['DELETE /content?client=laptop', null]]);
+    assert.equal(page.toast(), 'Recorded content deleted');
     assert.match(page.text('#req-content'), /Nothing recorded yet/);
-    await page.click('[data-act="content-client"][data-id=""]');
+    assert.equal(page.find('[data-content="clear"]'), null, 'nothing is left to delete');
+    await page.click('[data-content="client"][data-id=""]');
     assert.equal(items().length, 1, 'the other client’s stays');
+    assert.equal(page.document.markupErrors.length, 0);
 
-    await page.click('[data-act="req-content"]');
+    await page.click('[data-history="live"]');
     assert.equal(shown(page).length, 4, 'and back to the log');
+    assert.equal(page.find('#req-content'), null);
   });
 }
 
@@ -291,18 +235,45 @@ test('requests: recorded content pages back, says when nobody is recorded, and s
       return url.includes('before=') ? { records: [kept({ id: 1, at: '2026-12-31T00:00:00Z', answer: 'the oldest' })], recorded: ['laptop'], keep: null } : { records: full, recorded: ['laptop'], keep: null };
     },
   } });
-  await page.click('[data-act="req-content"]');
-  await page.click('[data-act="content-older"]');
+  await page.click('[data-history="content"]');
+  await page.click('[data-content="older"]');
   assert.equal(asked.at(-1), `/content?limit=50&before=${encodeURIComponent('2027-01-01T03:00:10Z')}`);
-  assert.equal(page.all('.content-item').length, 51);
-  assert.match(page.text(page.all('.content-item').at(-1)), /the oldest/);
-  assert.equal(page.find('[data-act="content-older"]'), null);
+  assert.equal(page.all('.rc-item').length, 51);
+  assert.match(page.text(page.all('.rc-item').at(-1)), /the oldest/);
+  assert.equal(page.find('[data-content="older"]'), null);
   broken = true;
-  await page.click('[data-act="content-client"][data-id="laptop"]');
-  assert.match(page.text('.content-error'), /Could not read the content log/);
+  await page.click('[data-content="client"][data-id="laptop"]');
+  assert.match(page.text('.rc-error'), /Could not read the content log/);
+  assert.equal(page.find('.rc-error').getAttribute('role'), 'alert');
 
   const empty = await open('#/requests', { server: { 'GET /requests': log(), 'GET /content': { records: [], recorded: [], keep: null } } });
-  await empty.click('[data-act="req-content"]');
-  assert.match(empty.text('#req-content'), /No client is recorded\. Open Config, Clients/);
-  assert.equal(empty.find('[data-act="content-clear"]'), null);
+  await empty.click('[data-history="content"]');
+  assert.match(empty.text('#req-content'), /No client is recorded\. Open a client on the Clients page and turn on Record content\./);
+  assert.equal(empty.find('#req-content a').getAttribute('href'), '#/clients');
+  assert.equal(empty.find('[data-content="clear"]'), null);
+});
+
+test('requests: recorded content makes way for the saved history and for another page, and privacy hides who asked', async () => {
+  const page = await open('#/requests', { server: {
+    'GET /requests': log(),
+    'GET /content': { records: [kept({ question: 'write to maya@example.com with key sk-abcdefgh12345678' })], recorded: ['laptop'], keep: null },
+    'POST /usage/requests': { items: [], total: 0, accounts: [], failures: [], next: null, dropped: 0, outcomes: {} },
+  } });
+  await page.click('[data-history="content"]');
+  assert.match(page.text('.rc-item'), /laptop .*maya@example\.com/);
+  page.run('togglePrivacy()');
+  await page.settle();
+  assert.doesNotMatch(page.text('#req-content'), /laptop|maya@example\.com|sk-abcdefgh12345678/);
+  assert.match(page.text('.rc-item'), /Asked write to /);
+  page.run('togglePrivacy()');
+  await page.settle();
+  await page.click('[data-history="saved"]');
+  assert.equal(mode(page), 'Saved history');
+  assert.equal(page.find('#req-content'), null);
+  await page.click('[data-history="content"]');
+  assert.equal(page.all('.rc-item').length, 1);
+  await page.go('#/models');
+  await page.go('#/requests');
+  assert.equal(mode(page), 'Live', 'coming back starts at the live list');
+  assert.equal(shown(page).length, 4);
 });
