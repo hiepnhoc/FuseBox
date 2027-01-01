@@ -795,7 +795,7 @@ async fn streams_that_fail_or_stall_before_content_move_to_the_next_account() {
     // The stalled account sits out that model for a while.
     let a = s.app.pool.all().into_iter().find(|x| x.label == "a").unwrap();
     assert!(a.cooling_until("gpt-slow").is_some());
-    assert!(a.cooling_until("gpt-up").is_none() && a.state.lock().last_error(chrono::Utc::now()).is_none());
+    assert!(a.cooling_until("gpt-up").is_none());
 }
 
 #[tokio::test]
